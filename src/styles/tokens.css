@@ -1,0 +1,243 @@
+/* Stitch Design System — Mihomo Client exact light & dark tokens */
+:root {
+  --font-display: "Alata", "Instrument Sans", "PingFang SC", "Noto Sans CJK SC",
+    "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-sans: "Instrument Sans", "PingFang SC", "Noto Sans CJK SC",
+    "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "Source Code Pro", "JetBrains Mono", ui-monospace, SFMono-Regular,
+    Menlo, Consolas, monospace;
+
+  /* Light Palette (exact Stitch tailwind.config.js) */
+  --bg: #f4f6fa;
+  --surface-bright: #ffffff;
+  --surface-card: #ffffff;
+  --surface-low: #f8f9fc;
+  --surface-container: #eef1f7;
+  --surface-high: #e6e9f2;
+  --surface-highest: #dce0ec;
+
+  --text: #191b23;
+  --text-sub: #424754;
+  --text-muted: #727785;
+
+  --border: #d5dae6;
+  --border-strong: #b8c0d4;
+
+  --primary: #0057c0;
+  --on-primary: #ffffff;
+  --primary-container: #1d6fe8;
+  --on-primary-container: #fdfbff;
+  --primary-tint: #edf0ff;
+  --on-primary-tint: #004397;
+
+  --success: #059669;
+  --success-bg: #d1fae5;
+  --success-fg: #065f46;
+
+  --warning: #d97706;
+  --warning-bg: #fef3c7;
+  --warning-fg: #92400e;
+
+  --error: #ba1a1a;
+  --on-error: #ffffff;
+  --error-bg: #ffdad6;
+  --error-fg: #93000a;
+
+  --download: #1d6fe8;
+  --upload: #c2410c;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius: 10px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-full: 9999px;
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-hover: 0 6px 16px -4px rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 20px 44px -10px rgba(15, 23, 42, 0.18),
+    0 4px 12px -2px rgba(15, 23, 42, 0.08);
+
+  --ease-state: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+:root[data-theme="dark"] {
+  --bg: #10131a;
+  --surface-bright: #191b23;
+  --surface-card: #161922;
+  --surface-low: #191b23;
+  --surface-container: #1d1f27;
+  --surface-high: #272a32;
+  --surface-highest: #32353d;
+
+  --text: #e1e2ec;
+  --text-sub: #c2c6d6;
+  --text-muted: #8c90a0;
+
+  --border: #2e3342;
+  --border-strong: #424754;
+
+  --primary: #aec6ff;
+  --on-primary: #002e6c;
+  --primary-container: #1d6fe8;
+  --on-primary-container: #fdfbff;
+  --primary-tint: #1e293b;
+  --on-primary-tint: #aec6ff;
+
+  --success: #10b981;
+  --success-bg: rgba(16, 185, 129, 0.16);
+  --success-fg: #6ee7b7;
+
+  --warning: #f59e0b;
+  --warning-bg: rgba(245, 158, 11, 0.16);
+  --warning-fg: #fcd34d;
+
+  --error: #ef4444;
+  --on-error: #ffffff;
+  --error-bg: rgba(239, 68, 68, 0.18);
+  --error-fg: #fca5a5;
+
+  --download: #60a5fa;
+  --upload: #fb923c;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-hover: 0 8px 20px -4px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 24px 56px -12px rgba(0, 0, 0, 0.65);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+}
+
+input,
+textarea,
+pre,
+code,
+.selectable {
+  user-select: text;
+  font-family: inherit;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle local scrollbars (exact Stitch scrollbar spec) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(114, 119, 133, 0.45) rgba(220, 224, 236, 0.45);
+}
+
+:root[data-theme="dark"] * {
+  scrollbar-color: rgba(140, 144, 160, 0.35) rgba(29, 31, 39, 0.5);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(220, 224, 236, 0.45);
+  border-radius: 9999px;
+}
+
+:root[data-theme="dark"] ::-webkit-scrollbar-track {
+  background: rgba(29, 31, 39, 0.5);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(114, 119, 133, 0.45);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 87, 192, 0.65);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Keyframes (exact Stitch motion spec) */
+@keyframes status-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(5, 150, 105, 0);
+  }
+}
+
+@keyframes panel-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modal-pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes spin-smooth {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.is-spinning {
+  animation: spin-smooth 650ms linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot,
+  .workspace > section,
+  .modal-card,
+  .is-spinning {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

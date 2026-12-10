@@ -1,0 +1,679 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+fn default_true() -> bool {
+    true
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
+fn default_tun_stack() -> String {
+    "mixed".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub mixed_port: u16,
+    pub controller_port: u16,
+    pub controller_secret: String,
+    pub mode: String, // "rule" | "global" | "direct"
+    pub allow_lan: bool,
+    pub ipv6: bool,
+    pub enable_tun: bool,
+    pub system_proxy: bool,
+    #[serde(default = "default_true")]
+    pub auto_start_core: bool,
+    pub test_url: String,
+    pub theme: String, // "light" | "dark"
+    pub bypass_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_client_rules: bool,
+    #[serde(default)]
+    pub active_single_sub_id: Option<String>,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String,
+    #[serde(default = "default_true")]
+    pub dns_fake_ip: bool,
+    #[serde(default)]
+    pub single_sub_group_orders: HashMap<String, Vec<String>>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            mixed_port: 7897,
+            controller_port: 19097,
+            controller_secret: "kaze-local-token".to_string(),
+            mode: "rule".to_string(),
+            allow_lan: false,
+            ipv6: false,
+            enable_tun: false,
+            system_proxy: false,
+            auto_start_core: true,
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            theme: "light".to_string(),
+            bypass_domains: vec![
+                "localhost".into(),
+                "127.0.0.0/8".into(),
+                "10.0.0.0/8".into(),
+                "172.16.0.0/12".into(),
+                "192.168.0.0/16".into(),
+                "*.local".into(),
+            ],
+            use_client_rules: true,
+            active_single_sub_id: None,
+            log_level: "info".to_string(),
+            tun_stack: "mixed".to_string(),
+            dns_fake_ip: true,
+            single_sub_group_orders: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subscription {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "http" | "file"
+    pub url: String,
+    pub role: String, // "primary" | "backup"
+    pub enabled: bool,
+    pub interval: u64,
+    pub prefix: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProxyGroup {
+    pub id: String,
+    pub name: String,
+    pub group_type: String, // "select" | "url-test" | "fallback" | "load-balance"
+    pub test_url: String,
+    pub interval: u64,
+    #[serde(default)]
+    pub subscription_ids: Vec<String>, // empty = all enabled subscriptions
+    #[serde(default)]
+    pub filter: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
+    vec![
+        CustomProxyGroup {
+            id: "grp-proxy".to_string(),
+            name: "Proxy 节点选择".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: String::new(),
+            comment: "主出站总开关，默认走自动测速，也可随时手选具体节点或切自动容灾".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-auto".to_string(),
+            name: "Auto 自动测速".to_string(),
+            group_type: "url-test".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: String::new(),
+            comment: "合并全部已启用订阅节点池，每 300s 自动优选最低延迟节点".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-ai".to_string(),
+            name: "AI 服务".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: "(?i)(美国|日本|新加坡|台湾|US|JP|SG|TW|America|Japan|Singapore|Taiwan|AI|GPT|🇺🇸|🇯🇵|🇸🇬|🇹🇼)"
+                .to_string(),
+            comment: "ChatGPT / Claude / Gemini / Copilot 海外原生线路（已过滤香港及冷门地区）".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-streaming".to_string(),
+            name: "Streaming 流媒体".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: "(?i)(香港|台湾|日本|新加坡|美国|HK|TW|JP|SG|US|Hong\\s*Kong|Taiwan|Japan|Singapore|America|流媒体|解锁|家宽|原生|NF|Disney|🇭🇰|🇹🇼|🇯🇵|🇸🇬|🇺🇸)"
+                .to_string(),
+            comment: "YouTube / Netflix / Disney+ / TikTok / Spotify 解锁主力地区（港台日新美及原生家宽）".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-social".to_string(),
+            name: "社交与通讯".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: "(?i)(香港|新加坡|台湾|日本|HK|SG|TW|JP|Hong\\s*Kong|Singapore|Taiwan|Japan|🇭🇰|🇸🇬|🇹🇼|🇯🇵)"
+                .to_string(),
+            comment: "Telegram / Discord / X (Twitter) 亚太低延迟线路（仅展示港新台日节点）".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-dev".to_string(),
+            name: "开发与 GitHub".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: "(?i)(香港|日本|新加坡|美国|HK|JP|SG|US|Hong\\s*Kong|Japan|Singapore|America|🇭🇰|🇯🇵|🇸🇬|🇺🇸)"
+                .to_string(),
+            comment: "GitHub / 开源仓库与开发基础设施（仅展示港日新美高速线路）".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-apple-ms".to_string(),
+            name: "苹果与微软".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: "(?i)(香港|台湾|新加坡|日本|HK|TW|SG|JP|Hong\\s*Kong|Taiwan|Singapore|Japan|🇭🇰|🇹🇼|🇸🇬|🇯🇵)"
+                .to_string(),
+            comment: "Apple / iCloud / Microsoft / OneDrive 服务（默认直连，代理仅展示亚太近源节点）"
+                .to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-games".to_string(),
+            name: "游戏平台".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: "(?i)(香港|日本|韩国|新加坡|台湾|HK|JP|KR|SG|TW|Hong\\s*Kong|Japan|Korea|Singapore|Taiwan|🇭🇰|🇯🇵|🇰🇷|🇸🇬|🇹🇼)"
+                .to_string(),
+            comment: "Steam 商店与国际游戏服务（仅展示港日韩新台低延迟节点，国内下载 CDN 优先直连）".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-reject".to_string(),
+            name: "广告拦截".to_string(),
+            group_type: "select".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            subscription_ids: Vec::new(),
+            filter: String::new(),
+            comment: "默认拦截常见广告与追踪域名，支持一键放行 DIRECT".to_string(),
+        },
+        CustomProxyGroup {
+            id: "grp-failover".to_string(),
+            name: "自动容灾".to_string(),
+            group_type: "fallback".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 180,
+            subscription_ids: Vec::new(),
+            filter: String::new(),
+            comment: "主力机场节点全挂时自动无缝切换至备用订阅".to_string(),
+        },
+    ]
+}
+
+pub fn default_rules() -> Vec<CustomRule> {
+    vec![
+        CustomRule {
+            id: "default-cloudonward".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "cloudonward.net".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "全局直连，不经任何订阅".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-private-domain".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "private-domain".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "本地域名与局域网设备直连".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-private-ip".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "private-ip".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "局域网私有 IP 网段直连（跳过 DNS）".to_string(),
+            no_resolve: true,
+        },
+        CustomRule {
+            id: "builtin-ads".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "reject-ads".to_string(),
+            action: "广告拦截".to_string(),
+            enabled: true,
+            comment: "MetaCubeX 全量广告与追踪域名拦截集".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-ai-set".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "ai-intl".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "海外 AI 平台合集 (ChatGPT / Claude / Gemini / Copilot / Cursor)".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-openai".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "openai.com".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "OpenAI API 与 Web 优先走美日新原生节点".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-claude".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "claude.ai".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "Anthropic Claude 防风控走非港原生节点".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-github".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "github".to_string(),
+            action: "开发与 GitHub".to_string(),
+            enabled: true,
+            comment: "GitHub 代码拉取、Releases 与 Raw 镜像".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-youtube".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "youtube".to_string(),
+            action: "Streaming 流媒体".to_string(),
+            enabled: true,
+            comment: "YouTube 视频流量分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-netflix".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "netflix".to_string(),
+            action: "Streaming 流媒体".to_string(),
+            enabled: true,
+            comment: "Netflix 解锁专线分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-disney".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "disney".to_string(),
+            action: "Streaming 流媒体".to_string(),
+            enabled: true,
+            comment: "Disney+ 流媒体解锁分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-tiktok".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "tiktok".to_string(),
+            action: "Streaming 流媒体".to_string(),
+            enabled: true,
+            comment: "TikTok 国际版解锁分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-spotify".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "spotify".to_string(),
+            action: "Streaming 流媒体".to_string(),
+            enabled: true,
+            comment: "Spotify 音乐流媒体分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-tg-domain".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "telegram-domain".to_string(),
+            action: "社交与通讯".to_string(),
+            enabled: true,
+            comment: "Telegram 域名走低抖动线路".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-tg-ip".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "telegram-ip".to_string(),
+            action: "社交与通讯".to_string(),
+            enabled: true,
+            comment: "Telegram DC IP 段（跳过本地 DNS）".to_string(),
+            no_resolve: true,
+        },
+        CustomRule {
+            id: "builtin-discord".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "discord".to_string(),
+            action: "社交与通讯".to_string(),
+            enabled: true,
+            comment: "Discord 语音与社区分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-twitter".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "twitter".to_string(),
+            action: "社交与通讯".to_string(),
+            enabled: true,
+            comment: "X (Twitter) 社交平台分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-apple-cn".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "apple-cn".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "Apple 国内 CDN / App Store 直连".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-ms-cn".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "microsoft-cn".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "Microsoft 国内 CDN / 更新直连".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-apple".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "apple".to_string(),
+            action: "苹果与微软".to_string(),
+            enabled: true,
+            comment: "Apple 全球服务与 iCloud".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-ms".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "microsoft".to_string(),
+            action: "苹果与微软".to_string(),
+            enabled: true,
+            comment: "Microsoft 全球服务与 OneDrive".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-steam-cn".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "steam-cn".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "Steam 国内游戏下载 CDN 直连".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-steam".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "steam".to_string(),
+            action: "游戏平台".to_string(),
+            enabled: true,
+            comment: "Steam 商店与国际社区分流".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-bilibili".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "bilibili".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "Bilibili 国内视频直连".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-google".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "google".to_string(),
+            action: "Proxy 节点选择".to_string(),
+            enabled: true,
+            comment: "Google 搜索与云端全家桶".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-gfw".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "gfw".to_string(),
+            action: "Proxy 节点选择".to_string(),
+            enabled: true,
+            comment: "常见受限海外域名走主代理".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-cn-domain".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "geosite-cn".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "中国大陆常见站点与服务直连".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-cn-ip".to_string(),
+            rule_type: "RULE-SET".to_string(),
+            payload: "geoip-cn".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "中国大陆 IP 段默认直连（跳过 DNS）".to_string(),
+            no_resolve: true,
+        },
+    ]
+}
+
+pub fn is_builtin_group_id(id: &str) -> bool {
+    matches!(
+        id,
+        "grp-proxy"
+            | "grp-auto"
+            | "grp-failover"
+            | "grp-ai"
+            | "grp-streaming"
+            | "grp-social"
+            | "grp-telegram"
+            | "grp-dev"
+            | "grp-apple-ms"
+            | "grp-games"
+            | "grp-reject"
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRule {
+    pub id: String,
+    pub rule_type: String, // "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN" | "GEOSITE" | "GEOIP" | "IP-CIDR" | "PROCESS-NAME"
+    pub payload: String,
+    pub action: String, // group name | "DIRECT" | "REJECT"
+    pub enabled: bool,
+    pub comment: String,
+    #[serde(default)]
+    pub no_resolve: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub settings: AppSettings,
+    pub subscriptions: Vec<Subscription>,
+    #[serde(default)]
+    pub proxy_groups: Vec<CustomProxyGroup>,
+    pub rules: Vec<CustomRule>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            settings: AppSettings::default(),
+            subscriptions: Vec::new(),
+            proxy_groups: Vec::new(),
+            rules: default_rules(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunPermissionInfo {
+    pub ready: bool,
+    pub platform: String,
+    pub message: String,
+    pub hint_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreStatus {
+    pub running: bool,
+    pub version: Option<String>,
+    pub binary_path: Option<String>,
+    pub config_path: String,
+    pub data_dir: String,
+    pub pid: Option<u32>,
+    pub started_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub tun_permission: TunPermissionInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStateSnapshot {
+    pub config: AppConfig,
+    pub core: CoreStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub time: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyNodeItem {
+    pub name: String,
+    pub node_type: String,
+    pub delay: Option<u64>,
+    pub alive: bool,
+    #[serde(default)]
+    pub subscription_id: Option<String>,
+    #[serde(default)]
+    pub subscription_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGroupItem {
+    pub name: String,
+    pub group_type: String,
+    pub now: Option<String>,
+    pub nodes: Vec<ProxyNodeItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionTrafficInfo {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    pub expire: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxiesOverview {
+    pub groups: Vec<ProxyGroupItem>,
+    pub total_nodes: usize,
+    pub providers: HashMap<String, usize>,
+    #[serde(default)]
+    pub subscription_infos: HashMap<String, SubscriptionTrafficInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficSnapshot {
+    pub up: u64,
+    pub down: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionItem {
+    pub id: String,
+    pub host: String,
+    pub dst_port: String,
+    pub network: String,
+    pub conn_type: String,
+    pub process: String,
+    pub rule: String,
+    pub rule_payload: String,
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub start: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionsSnapshot {
+    pub download_total: u64,
+    pub upload_total: u64,
+    pub memory: u64,
+    pub connections: Vec<ConnectionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionYamlPayload {
+    pub subscription: Subscription,
+    pub file_path: String,
+    pub content: String,
+    pub size_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedSubscriptionGroup {
+    pub name: String,
+    pub group_type: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedSubscriptionRule {
+    pub rule_type: String,
+    pub payload: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionInspection {
+    pub groups: Vec<InspectedSubscriptionGroup>,
+    pub rules: Vec<InspectedSubscriptionRule>,
+    pub total_rules: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleProviderItem {
+    pub name: String,
+    pub behavior: String,
+    pub rule_count: usize,
+    pub updated_at: Option<String>,
+    pub vehicle_type: String,
+}

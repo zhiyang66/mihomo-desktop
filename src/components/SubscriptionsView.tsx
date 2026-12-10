@@ -1,0 +1,493 @@
+import { useState } from "react";
+import {
+  Code2,
+  Download,
+  FolderOpen,
+  Link2,
+  RefreshCw,
+  Rss,
+  Trash2,
+} from "lucide-react";
+import type { Subscription, SubscriptionTrafficInfo } from "../types";
+
+interface SubscriptionsViewProps {
+  subscriptions: Subscription[];
+  providerCounts: Record<string, number>;
+  subscriptionInfos?: Record<string, SubscriptionTrafficInfo>;
+  useClientRules: boolean;
+  activeSingleSubId?: string | null;
+  searchQuery: string;
+  refreshing: boolean;
+  onImportUrl: (url: string) => Promise<void>;
+  onOpenLocalImport: () => void;
+  onRefreshAll: () => void;
+  onToggleMultiSub: (id: string, enabled: boolean) => void;
+  onActivateSingleSub: (id: string) => void;
+  onEditYaml: (sub: Subscription) => void;
+  onRequestDelete: (sub: Subscription) => void;
+  onGoSettings: () => void;
+}
+
+function maskUrl(raw: string): string {
+  if (!raw) return "";
+  if (!raw.startsWith("http")) return raw;
+  const idx = raw.indexOf("?");
+  if (idx > 0) return `${raw.slice(0, Math.min(idx + 12, raw.length))}••••`;
+  return raw;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function formatExpire(expireSec: number): string {
+  if (!expireSec || expireSec <= 0) return "长期有效";
+  const days = Math.ceil((expireSec * 1000 - Date.now()) / 86_400_000);
+  if (days < 0) return "已过期";
+  return `有效期剩余 ${days} 天`;
+}
+
+export function SubscriptionsView({
+  subscriptions,
+  providerCounts,
+  subscriptionInfos = {},
+  useClientRules,
+  activeSingleSubId,
+  searchQuery,
+  refreshing,
+  onImportUrl,
+  onOpenLocalImport,
+  onRefreshAll,
+  onToggleMultiSub,
+  onActivateSingleSub,
+  onEditYaml,
+  onRequestDelete,
+  onGoSettings,
+}: SubscriptionsViewProps) {
+  const [urlInput, setUrlInput] = useState("");
+  const [importing, setImporting] = useState(false);
+
+  const effectiveSingleId =
+    activeSingleSubId ||
+    subscriptions.find((s) => s.enabled)?.id ||
+    subscriptions[0]?.id;
+
+  const filtered = subscriptions.filter((s) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q)
+    );
+  });
+
+  const handleImport = async () => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    setImporting(true);
+    try {
+      await onImportUrl(trimmed);
+      setUrlInput("");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <div className="workspace-inner">
+      {/* Section 1: Import Subscription Bar (Stitch 03_subscriptions exact) */}
+      <section aria-label="导入与更新订阅" className="card sub-import-bar">
+        <label
+          style={{
+            flex: 1,
+            minWidth: 280,
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+          }}
+        >
+          <Link2
+            size={16}
+            style={{
+              position: "absolute",
+              left: 12,
+              color: "var(--text-sub)",
+              pointerEvents: "none",
+            }}
+          />
+          <input
+            type="url"
+            className="input"
+            style={{ width: "100%", paddingLeft: 36 }}
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleImport();
+            }}
+            placeholder="输入订阅链接 (支持 Clash / Mihomo YAML 配置文件)..."
+          />
+        </label>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={importing || !urlInput.trim()}
+            onClick={() => void handleImport()}
+          >
+            <Download size={15} />
+            <span>{importing ? "导入中..." : "导入订阅"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onOpenLocalImport}
+          >
+            <FolderOpen size={15} style={{ color: "var(--text-sub)" }} />
+            <span>本地配置</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={refreshing || subscriptions.length === 0}
+            onClick={onRefreshAll}
+          >
+            <RefreshCw
+              size={15}
+              className={refreshing ? "is-spinning" : ""}
+              style={{ color: "var(--primary)" }}
+            />
+            <span>全部更新</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Section 2: White Multi-Subscription Mode Bar (Stitch 03_subscriptions exact) */}
+      <section aria-label="订阅启用模式" className="card sub-mode-bar">
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <span
+            className={`badge ${useClientRules ? "badge-success" : "badge-neutral"}`}
+          >
+            {useClientRules ? "多订阅合并已开启" : "单订阅独占模式"}
+          </span>
+          <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
+            {useClientRules
+              ? "当前使用客户端代理规则与分组，可同时启用多个订阅并合并节点池自动测速切换"
+              : "当前沿用单个订阅自带的分组与规则，仅可激活一个订阅配置"}
+          </span>
+        </div>
+
+        <button type="button" className="text-link" onClick={onGoSettings}>
+          前往设置调整
+        </button>
+      </section>
+
+      {/* Section 3: 2-Column Subscription Cards Grid (Stitch 03_subscriptions exact) */}
+      {filtered.length === 0 ? (
+        <section className="card empty-state-box">
+          <span className="empty-state-icon">
+            <Rss size={22} />
+          </span>
+          <div style={{ fontWeight: 600, fontSize: 15, color: "var(--text)" }}>
+            {subscriptions.length === 0 ? "尚未导入任何订阅" : "没有匹配的订阅配置"}
+          </div>
+          <div style={{ fontSize: 13 }}>
+            在上方输入 Clash / Mihomo 订阅链接点击「导入订阅」，或点击「本地配置」上传本地 YAML 文件
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ marginTop: 4 }}
+            onClick={onOpenLocalImport}
+          >
+            <FolderOpen size={15} />
+            <span>上传本地 YAML 配置</span>
+          </button>
+        </section>
+      ) : (
+        <section aria-label="订阅列表" className="sub-grid">
+          {filtered.map((sub) => {
+            const isActive = useClientRules
+              ? sub.enabled
+              : sub.id === effectiveSingleId;
+            const nodeCount = providerCounts[sub.id] ?? 0;
+            const info = subscriptionInfos[sub.id];
+            const usedBytes = info ? info.upload + info.download : 0;
+            const totalBytes = info?.total ?? 0;
+            const hasQuota = totalBytes > 0;
+            const usedPct = hasQuota
+              ? Math.min(100, Number(((usedBytes / totalBytes) * 100).toFixed(1)))
+              : 0;
+            const intervalHours = Math.max(1, Math.round(sub.interval / 3600));
+            const barPct = hasQuota
+              ? Math.max(2, usedPct)
+              : nodeCount > 0
+                ? Math.min(100, Math.max(18, nodeCount * 2))
+                : isActive
+                  ? 25
+                  : 8;
+
+            return (
+              <article
+                key={sub.id}
+                className={`card sub-card ${isActive ? "active" : ""}`}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <header
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 12,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                        minWidth: 0,
+                        flex: 1,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <h2
+                          style={{
+                            margin: 0,
+                            fontSize: 18,
+                            fontWeight: 600,
+                            lineHeight: "26px",
+                            color: "var(--text)",
+                          }}
+                        >
+                          {sub.name}
+                        </h2>
+                        {isActive && (
+                          <span className="badge badge-success">
+                            {useClientRules ? "已启用" : "使用中"}
+                          </span>
+                        )}
+                        {sub.kind === "file" && (
+                          <span className="badge badge-neutral">本地文件</span>
+                        )}
+                        {sub.role === "backup" && (
+                          <span className="badge badge-primary">备用池</span>
+                        )}
+                      </div>
+                      <p
+                        className="mono"
+                        style={{
+                          margin: 0,
+                          fontSize: 11,
+                          color: "var(--text-sub)",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                        title={sub.url}
+                      >
+                        {maskUrl(sub.url)}
+                      </p>
+                    </div>
+
+                    <span
+                      className={`tag-square mono ${
+                        isActive ? "badge-white-outline" : "badge-neutral"
+                      }`}
+                      style={{ flexShrink: 0 }}
+                    >
+                      {nodeCount > 0 ? `${nodeCount} 节点` : isActive ? "已就绪" : "待加载"}
+                    </span>
+                  </header>
+
+                  {/* Stitch Inner Inset Box */}
+                  {sub.kind === "file" ? (
+                    <div className="sub-inset-box">
+                      <div className="summary-row">
+                        <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
+                          配置类型：
+                          <strong style={{ color: "var(--text)", fontWeight: 600 }}>
+                            本地自定义 YAML
+                          </strong>
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                          {sub.role === "backup" ? "备用订阅" : "主力订阅"}
+                        </span>
+                      </div>
+                      <div className="summary-row" style={{ paddingTop: 2 }}>
+                        <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                          无流量配额限制
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                          更新于 {sub.updatedAt || "刚刚"}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="sub-inset-box">
+                      <div className="summary-row">
+                        <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
+                          {hasQuota ? (
+                            <>
+                              已用流量{" "}
+                              <strong
+                                className="mono"
+                                style={{ color: "var(--text)", fontWeight: 600 }}
+                              >
+                                {formatBytes(usedBytes)}
+                              </strong>{" "}
+                              / {formatBytes(totalBytes)}
+                            </>
+                          ) : (
+                            <>
+                              节点池状态{" "}
+                              <strong
+                                className="mono"
+                                style={{ color: "var(--text)", fontWeight: 600 }}
+                              >
+                                {nodeCount > 0
+                                  ? `${nodeCount} 个可用节点`
+                                  : isActive
+                                    ? "已挂载 Provider"
+                                    : "未启用"}
+                              </strong>
+                            </>
+                          )}
+                        </span>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 11,
+                            color:
+                              hasQuota && usedPct >= 85
+                                ? "var(--warning-fg)"
+                                : "var(--primary)",
+                          }}
+                        >
+                          {hasQuota ? `${usedPct}%` : sub.role === "backup" ? "备用" : "主力"}
+                        </span>
+                      </div>
+                      <div className="progress-track lg">
+                        <div
+                          className={`progress-fill ${hasQuota && usedPct >= 85 ? "warn" : ""}`}
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                      <div className="summary-row" style={{ paddingTop: 2 }}>
+                        <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                          {hasQuota
+                            ? formatExpire(info.expire)
+                            : isActive
+                              ? "参与节点池调度"
+                              : "已暂停节点池调度"}
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                          更新于 {sub.updatedAt || "刚刚"} ·{" "}
+                          {sub.interval > 0 ? `自动 ${intervalHours}h` : "手动"}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Card Footer Actions */}
+                <footer className="sub-card-foot">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {sub.kind === "http" && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={refreshing}
+                        onClick={onRefreshAll}
+                      >
+                        <RefreshCw
+                          size={14}
+                          className={refreshing ? "is-spinning" : ""}
+                          style={{ color: "var(--primary)" }}
+                        />
+                        <span>更新</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onEditYaml(sub)}
+                    >
+                      <Code2 size={14} style={{ color: "var(--text-sub)" }} />
+                      <span>编辑 YAML</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ color: "var(--error)" }}
+                      onClick={() => onRequestDelete(sub)}
+                    >
+                      <Trash2 size={14} />
+                      <span>删除</span>
+                    </button>
+                  </div>
+
+                  {useClientRules ? (
+                    <button
+                      type="button"
+                      className={
+                        isActive
+                          ? "btn btn-outline-danger btn-sm"
+                          : "btn btn-tint btn-sm"
+                      }
+                      onClick={() => onToggleMultiSub(sub.id, !sub.enabled)}
+                    >
+                      {isActive ? "停用" : "启用"}
+                    </button>
+                  ) : isActive ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="btn btn-sm"
+                      style={{
+                        background: "transparent",
+                        color: "var(--on-primary-tint)",
+                        opacity: 1,
+                        cursor: "default",
+                      }}
+                    >
+                      当前激活配置
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-tint btn-sm"
+                      onClick={() => onActivateSingleSub(sub.id)}
+                    >
+                      切换使用
+                    </button>
+                  )}
+                </footer>
+              </article>
+            );
+          })}
+        </section>
+      )}
+    </div>
+  );
+}

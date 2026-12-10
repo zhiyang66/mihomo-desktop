@@ -1,0 +1,942 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronDown,
+  GripVertical,
+  HelpCircle,
+  Loader2,
+  Rss,
+  Zap,
+} from "lucide-react";
+import { SelectMenu, type SelectOption } from "./SelectMenu";
+import type {
+  CustomProxyGroup,
+  CustomRule,
+  ProxiesOverview,
+  ProxyGroupItem,
+  ProxyNodeItem,
+  Subscription,
+} from "../types";
+
+interface ProxiesViewProps {
+  proxies: ProxiesOverview;
+  subscriptions: Subscription[];
+  customGroups: CustomProxyGroup[];
+  rules: CustomRule[];
+  useClientRules: boolean;
+  activeSingleSubId?: string | null;
+  searchQuery: string;
+  testingNodes: Set<string>;
+  groupTestProgress: Record<string, { done: number; total: number }>;
+  onSelectProxy: (group: string, name: string) => void;
+  onTestGroup: (group: string, targetNames?: string[]) => void;
+  onTestSingle: (name: string) => void;
+  onReorderGroups: (ids: string[]) => void;
+  onReorderSingleGroups: (subId: string, names: string[]) => void;
+  onGoSubscriptions: () => void;
+}
+
+const REGIONS = ["全部", "香港", "台湾", "新加坡", "日本", "美国"] as const;
+
+const RULESET_PLATFORM_LABELS: Record<string, string> = {
+  openai: "ChatGPT / OpenAI",
+  anthropic: "Claude",
+  "google-gemini": "Google Gemini",
+  github: "GitHub",
+  youtube: "YouTube",
+  netflix: "Netflix",
+  disney: "Disney+",
+  tiktok: "TikTok",
+  spotify: "Spotify",
+  telegram: "Telegram",
+  "telegram-ip": "Telegram IP",
+  discord: "Discord",
+  twitter: "X (Twitter)",
+  steam: "Steam",
+  epicgames: "Epic Games",
+  apple: "Apple / iCloud",
+  "apple-cn": "Apple 国内 CDN",
+  microsoft: "Microsoft",
+  onedrive: "OneDrive",
+  google: "Google",
+  gfw: "常见境外站点 (GFW)",
+  "reject-ads": "常见广告与追踪域名",
+  "geosite-cn": "中国大陆常见站点",
+  "geoip-cn": "中国大陆 IP",
+  private: "局域网私有网段",
+  "steam-cn": "Steam 国内下载",
+};
+
+function matchRegion(name: string, region: string): boolean {
+  if (region === "全部") return true;
+  const u = name.toUpperCase();
+  switch (region) {
+    case "香港":
+      return name.includes("香港") || /\bHK\b|HK-|🇭🇰/.test(u);
+    case "台湾":
+      return (
+        name.includes("台湾") ||
+        name.includes("台北") ||
+        name.includes("新北") ||
+        /\bTW\b|TW-|🇹🇼/.test(u)
+      );
+    case "新加坡":
+      return (
+        name.includes("新加坡") ||
+        name.includes("狮城") ||
+        /\bSG\b|SG-|🇸🇬/.test(u)
+      );
+    case "日本":
+      return (
+        name.includes("日本") ||
+        name.includes("东京") ||
+        name.includes("大阪") ||
+        /\bJP\b|JP-|🇯🇵/.test(u)
+      );
+    case "美国":
+      return (
+        name.includes("美国") ||
+        name.includes("洛杉矶") ||
+        name.includes("硅谷") ||
+        name.includes("圣何塞") ||
+        /\bUS\b|US-|🇺🇸/.test(u)
+      );
+    default:
+      return true;
+  }
+}
+
+function splitNodePrefix(raw: string): { source?: string; label: string } {
+  const m = raw.match(/^\[([^\]]+)\]\s*(.+)$/);
+  if (m) return { source: m[1], label: m[2] };
+  return { label: raw };
+}
+
+function getNodeSourceKey(node: ProxyNodeItem): string | null {
+  if (node.subscriptionId) return `sub:${node.subscriptionId}`;
+  const parsed = splitNodePrefix(node.name);
+  if (parsed.source) return `src:${parsed.source}`;
+  return null;
+}
+
+function getNodeSourceLabel(node: ProxyNodeItem): string | null {
+  if (node.subscriptionName) return node.subscriptionName;
+  const parsed = splitNodePrefix(node.name);
+  return parsed.source || null;
+}
+
+function delayBadgeClass(delay?: number | null, alive = true): string {
+  if (delay && delay > 0) {
+    if (delay < 100) return "badge badge-success";
+    if (delay < 260) return "badge badge-warning";
+    return "badge badge-error";
+  }
+  if (!alive) return "badge badge-error";
+  return "badge badge-neutral";
+}
+
+function formatGroupTypePill(groupType: string): string {
+  switch (groupType) {
+    case "URLTest":
+    case "url-test":
+      return "URL-Test · 300s";
+    case "Fallback":
+    case "fallback":
+      return "Fallback";
+    case "LoadBalance":
+    case "load-balance":
+      return "Load-Balance";
+    default:
+      return "Selector";
+  }
+}
+
+interface GroupHitInfo {
+  title: string;
+  summary: string;
+  sectionLabel: string;
+  tags: string[];
+  extraNote?: string;
+}
+
+function buildGroupHitInfo(
+  group: ProxyGroupItem,
+  customMeta: CustomProxyGroup | undefined,
+  rules: CustomRule[],
+  customGroups: CustomProxyGroup[],
+  useClientRules: boolean
+): GroupHitInfo {
+  const name = group.name;
+  const isAuto = group.groupType === "URLTest" || group.groupType === "Fallback";
+
+  if (useClientRules) {
+    const matchedRules = rules.filter((r) => r.enabled && r.action === name);
+    const platforms: string[] = [];
+    const seen = new Set<string>();
+    const pushTag = (tag: string) => {
+      if (!seen.has(tag)) {
+        seen.add(tag);
+        platforms.push(tag);
+      }
+    };
+
+    for (const r of matchedRules) {
+      if (r.ruleType === "RULE-SET") {
+        pushTag(RULESET_PLATFORM_LABELS[r.payload] || r.payload);
+      } else if (r.payload) {
+        pushTag(r.payload);
+      }
+    }
+
+    const isPrimaryFallback =
+      customMeta?.id === "grp-proxy" ||
+      name === "Proxy 节点选择" ||
+      customGroups.find((g) => g.groupType === "select")?.name === name;
+    if (isPrimaryFallback) {
+      pushTag("兜底流量（未命中直连/专线的境外站点）");
+    }
+
+    if (platforms.length > 0) {
+      const notes: string[] = [];
+      if (platforms.length > 12) {
+        notes.push(`另有 ${platforms.length - 12} 条自定义规则指向此分组`);
+      }
+      if (customMeta?.filter?.trim()) {
+        notes.push(`节点筛选正则已开启（可在「规则」页调整）`);
+      }
+      return {
+        title: `${name} · 命中平台与规则`,
+        summary:
+          customMeta?.comment ||
+          `当前共有 ${matchedRules.length} 条已启用规则指向此代理组`,
+        sectionLabel: "会命中的平台 / 规则",
+        tags: platforms.slice(0, 12),
+        extraNote: notes.length > 0 ? notes.join(" · ") : undefined,
+      };
+    }
+
+    if (isAuto || group.groupType === "LoadBalance") {
+      const consumers = customGroups
+        .filter((g) => g.groupType === "select" && g.id !== "grp-reject" && g.name !== "广告拦截")
+        .map((g) => g.name);
+      return {
+        title: `${name} · 策略池作用`,
+        summary:
+          customMeta?.comment ||
+          (group.groupType === "URLTest"
+            ? "自动测速池：周期性检测全部节点延迟，自动优选延迟最低的可用节点。"
+            : "自动容灾池：当主力线路全部不可用时，自动无缝切换至备用订阅。"),
+        sectionLabel: "供以下手动分组作为自动选项引用",
+        tags: consumers.slice(0, 10),
+        extraNote: "本身不直接写分流规则，当上方手动分组选中它时即自动生效",
+      };
+    }
+
+    return {
+      title: `${name} · 分组说明`,
+      summary:
+        customMeta?.comment ||
+        "暂未在「规则」页配置指向此分组的分流规则，可随时在「规则」页绑定目标域名或规则集。",
+      sectionLabel: "当前命中",
+      tags: ["暂未绑定分流规则"],
+    };
+  }
+
+  // Single-subscription mode: provide helpful context based on group name & type
+  const lower = name.toLowerCase();
+  const hints: string[] = [];
+  if (lower.includes("ai") || lower.includes("openai") || lower.includes("gpt") || lower.includes("claude")) {
+    hints.push("ChatGPT / OpenAI", "Claude", "Google Gemini", "Copilot");
+  } else if (lower.includes("youtube") || lower.includes("流媒体") || lower.includes("media") || lower.includes("netflix") || lower.includes("disney") || lower.includes("tiktok")) {
+    hints.push("YouTube", "Netflix", "Disney+", "TikTok", "Spotify");
+  } else if (lower.includes("telegram") || lower.includes("电报") || lower.includes("社交") || lower.includes("twitter")) {
+    hints.push("Telegram", "Discord", "X (Twitter)");
+  } else if (lower.includes("apple") || lower.includes("苹果")) {
+    hints.push("Apple / iCloud", "App Store");
+  } else if (lower.includes("microsoft") || lower.includes("微软") || lower.includes("onedrive")) {
+    hints.push("Microsoft", "OneDrive", "Bing / Copilot");
+  } else if (lower.includes("github") || lower.includes("开发")) {
+    hints.push("GitHub", "开源镜像与开发站点");
+  } else if (lower.includes("steam") || lower.includes("game") || lower.includes("游戏")) {
+    hints.push("Steam", "Epic Games", "国际游戏服");
+  } else if (lower.includes("广告") || lower.includes("ad") || lower.includes("reject")) {
+    hints.push("广告与隐私追踪拦截");
+  } else if (lower.includes("google") || lower.includes("谷歌")) {
+    hints.push("Google 搜索 / Gmail / Drive");
+  } else if (lower.includes("auto") || lower.includes("自动") || lower.includes("测速")) {
+    hints.push("自动择优低延迟节点");
+  } else if (lower.includes("fallback") || lower.includes("故障") || lower.includes("容灾")) {
+    hints.push("节点故障自动切换");
+  } else if (lower.includes("全球") || lower.includes("直连") || lower.includes("direct")) {
+    hints.push("国内直连 / 局域网流量");
+  } else if (lower.includes("漏网") || lower.includes("兜底") || lower.includes("final") || lower.includes("proxy") || lower.includes("节点选择")) {
+    hints.push("默认境外流量与兜底分流");
+  }
+
+  return {
+    title: `${name} · 订阅内置分组`,
+    summary: "当前为单订阅模式，此分组由订阅源自带的分流规则驱动。",
+    sectionLabel: hints.length > 0 ? "常见对应平台 / 场景" : "分组信息",
+    tags:
+      hints.length > 0
+        ? hints
+        : [`策略类型：${formatGroupTypePill(group.groupType)}`, `包含 ${group.nodes.length} 个节点`],
+  };
+}
+
+interface PointerDragState {
+  id: string;
+  name: string;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  active: boolean;
+}
+
+interface HoverHelpState {
+  info: GroupHitInfo;
+  top: number;
+  left: number;
+  openUp: boolean;
+}
+
+export function ProxiesView({
+  proxies,
+  subscriptions,
+  customGroups,
+  rules,
+  useClientRules,
+  activeSingleSubId,
+  searchQuery,
+  testingNodes,
+  groupTestProgress,
+  onSelectProxy,
+  onTestGroup,
+  onTestSingle,
+  onReorderGroups,
+  onReorderSingleGroups,
+  onGoSubscriptions,
+}: ProxiesViewProps) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [regionByGroup, setRegionByGroup] = useState<Record<string, string>>({});
+  const [subFilterByGroup, setSubFilterByGroup] = useState<Record<string, string>>({});
+  const [hoverHelp, setHoverHelp] = useState<HoverHelpState | null>(null);
+  const [drag, setDrag] = useState<PointerDragState | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    id: string;
+    pos: "before" | "after";
+  } | null>(null);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const customGroupsRef = useRef(customGroups);
+  customGroupsRef.current = customGroups;
+  const liveGroupsRef = useRef(proxies.groups);
+  liveGroupsRef.current = proxies.groups;
+  const useClientRulesRef = useRef(useClientRules);
+  useClientRulesRef.current = useClientRules;
+  const effectiveSingleSubId =
+    activeSingleSubId ||
+    subscriptions.find((s) => s.enabled)?.id ||
+    subscriptions[0]?.id ||
+    "";
+  const effectiveSingleSubIdRef = useRef(effectiveSingleSubId);
+  effectiveSingleSubIdRef.current = effectiveSingleSubId;
+  const dropTargetRef = useRef(dropTarget);
+  dropTargetRef.current = dropTarget;
+  const dragRef = useRef(drag);
+  dragRef.current = drag;
+
+  const hasEnabledSubs = useClientRules
+    ? subscriptions.some((s) => s.enabled)
+    : subscriptions.length > 0;
+
+  const customGroupByName = useMemo(
+    () => new Map(customGroups.map((g) => [g.name, g])),
+    [customGroups]
+  );
+
+  // Stitch 02_proxies exact default: only 1st group expanded, others collapsed
+  const isExpanded = (name: string, idx: number) =>
+    name in expanded ? expanded[name] : idx === 0;
+
+  const commitReorderBySortKey = (
+    fromKey: string,
+    toKey: string,
+    pos: "before" | "after"
+  ) => {
+    if (useClientRulesRef.current) {
+      const ids = customGroupsRef.current.map((g) => g.id);
+      const fromIdx = ids.indexOf(fromKey);
+      if (fromIdx < 0) return;
+      const copy = [...ids];
+      const [moved] = copy.splice(fromIdx, 1);
+      const toIdx = copy.indexOf(toKey);
+      if (toIdx < 0) return;
+      copy.splice(pos === "before" ? toIdx : toIdx + 1, 0, moved);
+      if (copy.some((v, i) => v !== ids[i])) {
+        onReorderGroups(copy);
+      }
+    } else if (effectiveSingleSubIdRef.current) {
+      const names = liveGroupsRef.current
+        .map((g) => g.name)
+        .filter((n) => n !== "GLOBAL");
+      const fromIdx = names.indexOf(fromKey);
+      if (fromIdx < 0) return;
+      const copy = [...names];
+      const [moved] = copy.splice(fromIdx, 1);
+      const toIdx = copy.indexOf(toKey);
+      if (toIdx < 0) return;
+      copy.splice(pos === "before" ? toIdx : toIdx + 1, 0, moved);
+      if (copy.some((v, i) => v !== names[i])) {
+        onReorderSingleGroups(effectiveSingleSubIdRef.current, copy);
+      }
+    }
+  };
+
+  // Pointer-event drag sorting (works identically in multi-sub AND single-sub mode)
+  useEffect(() => {
+    if (!drag) return;
+
+    const handleMove = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur) return;
+      const dx = e.clientX - cur.startX;
+      const dy = e.clientY - cur.startY;
+      const active = cur.active || Math.hypot(dx, dy) > 4;
+      setDrag({ ...cur, x: e.clientX, y: e.clientY, active });
+
+      if (!active || !listRef.current) return;
+      const nodes = listRef.current.querySelectorAll<HTMLElement>("[data-proxy-sort-id]");
+      let best: { id: string; pos: "before" | "after"; dist: number } | null = null;
+      for (const el of Array.from(nodes)) {
+        const gid = el.getAttribute("data-proxy-sort-id");
+        if (!gid || gid === cur.id) continue;
+        const rect = el.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        if (e.clientY >= rect.top - 12 && e.clientY <= rect.bottom + 12) {
+          const pos: "before" | "after" = e.clientY < mid ? "before" : "after";
+          const dist = Math.abs(e.clientY - mid);
+          if (!best || dist < best.dist) {
+            best = { id: gid, pos, dist };
+          }
+        }
+      }
+      setDropTarget(best ? { id: best.id, pos: best.pos } : null);
+    };
+
+    const handleUp = () => {
+      const cur = dragRef.current;
+      const target = dropTargetRef.current;
+      if (cur?.active && target && target.id !== cur.id) {
+        commitReorderBySortKey(cur.id, target.id, target.pos);
+      }
+      setDrag(null);
+      setDropTarget(null);
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+    };
+  }, [Boolean(drag), onReorderGroups, onReorderSingleGroups]);
+
+  const showHelpPopover = (
+    el: HTMLElement,
+    info: GroupHitInfo
+  ) => {
+    const rect = el.getBoundingClientRect();
+    const popWidth = 310;
+    const spaceBelow = window.innerHeight - rect.bottom - 14;
+    const openUp = spaceBelow < 180 && rect.top > 180;
+    const left = Math.max(
+      12,
+      Math.min(rect.left - 8, window.innerWidth - popWidth - 12)
+    );
+    const top = openUp ? rect.top - 8 : rect.bottom + 8;
+    setHoverHelp({ info, top, left, openUp });
+  };
+
+  if (!hasEnabledSubs || proxies.groups.length === 0) {
+    return (
+      <div className="workspace-inner">
+        <section className="card empty-state-box">
+          <span className="empty-state-icon">
+            <Rss size={22} />
+          </span>
+          <div style={{ fontWeight: 600, fontSize: 15, color: "var(--text)" }}>
+            {subscriptions.length === 0
+              ? "尚未导入任何订阅配置"
+              : "当前没有已启用的订阅"}
+          </div>
+          <div style={{ fontSize: 13 }}>
+            {subscriptions.length === 0
+              ? "未导入订阅时不会生成空代理组；请先前往「订阅」页导入订阅链接或上传本地 YAML 文件。"
+              : "请在「订阅」页启用至少一个订阅，策略分组与节点列表将自动加载。"}
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ marginTop: 4 }}
+            onClick={onGoSubscriptions}
+          >
+            前往「订阅」页管理
+          </button>
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="workspace-inner" ref={listRef}>
+      {proxies.groups.map((group, idx) => {
+        const open = isExpanded(group.name, idx);
+        const region = regionByGroup[group.name] || "全部";
+        const subFilter = subFilterByGroup[group.name] || "__all__";
+        const q = searchQuery.trim().toLowerCase();
+
+        // Collect distinct subscription sources present in this group
+        const sourceMap = new Map<string, { label: string; count: number }>();
+        let builtinCount = 0;
+        for (const n of group.nodes) {
+          const skey = getNodeSourceKey(n);
+          const slabel = getNodeSourceLabel(n);
+          if (skey && slabel) {
+            const cur = sourceMap.get(skey);
+            if (cur) cur.count += 1;
+            else sourceMap.set(skey, { label: slabel, count: 1 });
+          } else {
+            builtinCount += 1;
+          }
+        }
+        const subOptions: SelectOption[] = [
+          { value: "__all__", label: `全部订阅 (${group.nodes.length})` },
+          ...Array.from(sourceMap.entries()).map(([k, v]) => ({
+            value: k,
+            label: `${v.label} (${v.count})`,
+          })),
+        ];
+        if (sourceMap.size >= 1 && builtinCount > 0) {
+          subOptions.push({
+            value: "__builtin__",
+            label: `策略与直连 (${builtinCount})`,
+          });
+        }
+        const showSubFilter = sourceMap.size >= 2 || (useClientRules && sourceMap.size >= 1 && builtinCount > 0);
+        const activeSubFilter = subOptions.some((o) => o.value === subFilter)
+          ? subFilter
+          : "__all__";
+
+        const filteredNodes = group.nodes.filter((n) => {
+          if (activeSubFilter !== "__all__") {
+            const skey = getNodeSourceKey(n);
+            if (activeSubFilter === "__builtin__") {
+              if (skey !== null) return false;
+            } else if (skey !== activeSubFilter) {
+              return false;
+            }
+          }
+          if (!matchRegion(n.name, region)) return false;
+          if (
+            q &&
+            !n.name.toLowerCase().includes(q) &&
+            !n.nodeType.toLowerCase().includes(q) &&
+            !(n.subscriptionName || "").toLowerCase().includes(q)
+          ) {
+            return false;
+          }
+          return true;
+        });
+
+        const isFiltered =
+          region !== "全部" || activeSubFilter !== "__all__" || q.length > 0;
+
+        const currentNode = group.nodes.find((n) => n.name === group.now);
+        const isAuto =
+          group.groupType === "URLTest" || group.groupType === "Fallback";
+        const customMeta = useClientRules ? customGroupByName.get(group.name) : undefined;
+        const hitInfo = buildGroupHitInfo(
+          group,
+          customMeta,
+          rules,
+          customGroups,
+          useClientRules
+        );
+
+        const sortableKey =
+          group.name === "GLOBAL"
+            ? undefined
+            : useClientRules
+              ? customMeta?.id
+              : effectiveSingleSubId
+                ? group.name
+                : undefined;
+
+        const isDraggingSelf = Boolean(
+          drag?.active && sortableKey && drag.id === sortableKey
+        );
+        const insertCls =
+          sortableKey && dropTarget?.id === sortableKey
+            ? dropTarget.pos === "before"
+              ? "drag-insert-before"
+              : "drag-insert-after"
+            : "";
+
+        const progress = groupTestProgress[group.name];
+        const isTestingThisGroup = Boolean(progress);
+
+        return (
+          <section
+            key={group.name}
+            aria-label={`${group.name} 策略组`}
+            data-proxy-sort-id={sortableKey}
+            className={`card group-accordion ${isDraggingSelf ? "dragging-source" : ""} ${insertCls}`}
+          >
+            {/* Row 1: Clean single-line Accordion Header */}
+            <div className={`group-accordion-head ${open ? "expanded" : ""}`}>
+              <div className="group-head-left">
+                {sortableKey && (
+                  <span
+                    className="drag-handle"
+                    title="按住拖拽调整策略组排序"
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.preventDefault();
+                      setDrag({
+                        id: sortableKey,
+                        name: group.name,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        x: e.clientX,
+                        y: e.clientY,
+                        active: false,
+                      });
+                    }}
+                  >
+                    <GripVertical size={15} />
+                  </span>
+                )}
+
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  className="group-accordion-toggle"
+                  onClick={() =>
+                    setExpanded((prev) => ({ ...prev, [group.name]: !open }))
+                  }
+                >
+                  <ChevronDown
+                    size={17}
+                    className={`group-chevron ${open ? "" : "collapsed"}`}
+                  />
+                  <span className="section-title">{group.name}</span>
+                  <span className="badge badge-neutral">
+                    {formatGroupTypePill(group.groupType)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="group-help-trigger"
+                  aria-label={`${group.name} 命中平台说明`}
+                  onMouseEnter={(e) => showHelpPopover(e.currentTarget, hitInfo)}
+                  onMouseLeave={() => setHoverHelp(null)}
+                  onFocus={(e) => showHelpPopover(e.currentTarget, hitInfo)}
+                  onBlur={() => setHoverHelp(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    showHelpPopover(e.currentTarget, hitInfo);
+                  }}
+                >
+                  <HelpCircle size={14} />
+                </button>
+
+                <span style={{ color: "var(--border)", flexShrink: 0 }} aria-hidden="true">
+                  ·
+                </span>
+
+                <span
+                  className="group-head-outbound"
+                  onClick={() =>
+                    setExpanded((prev) => ({ ...prev, [group.name]: !open }))
+                  }
+                  title={group.now || "—"}
+                >
+                  <span style={{ color: "var(--text-sub)", flexShrink: 0 }}>
+                    {isAuto ? "当前优选：" : "当前出站："}
+                  </span>
+                  {(() => {
+                    const p = splitNodePrefix(group.now || "—");
+                    return (
+                      <>
+                        <strong className="group-head-outbound-name">{p.label}</strong>
+                        {p.source && (
+                          <span className="group-head-outbound-src">({p.source})</span>
+                        )}
+                      </>
+                    );
+                  })()}
+                </span>
+              </div>
+
+              <div className="group-head-right">
+                {progress ? (
+                  <span className="badge badge-primary mono">
+                    <Loader2 size={11} className="is-spinning" />
+                    测速 {progress.done}/{progress.total}
+                  </span>
+                ) : (
+                  currentNode?.delay &&
+                  currentNode.delay > 0 && (
+                    <span className={`${delayBadgeClass(currentNode.delay)} mono`}>
+                      {currentNode.delay} ms
+                    </span>
+                  )
+                )}
+
+                <span className="group-head-count mono">
+                  {open && isFiltered
+                    ? `${filteredNodes.length} / ${group.nodes.length} 节点`
+                    : `${group.nodes.length} 个节点`}
+                </span>
+
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-icon"
+                  disabled={isTestingThisGroup}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!open) {
+                      setExpanded((prev) => ({ ...prev, [group.name]: true }));
+                    }
+                    onTestGroup(
+                      group.name,
+                      open && isFiltered
+                        ? filteredNodes.map((n) => n.name)
+                        : undefined
+                    );
+                  }}
+                  title={
+                    open && isFiltered
+                      ? `测试当前筛选出的 ${filteredNodes.length} 个节点`
+                      : `测试 ${group.name} 全部节点延迟`
+                  }
+                  aria-label={`测试 ${group.name} 组延迟`}
+                >
+                  {isTestingThisGroup ? (
+                    <Loader2
+                      size={15}
+                      className="is-spinning"
+                      style={{ color: "var(--primary)" }}
+                    />
+                  ) : (
+                    <Zap size={15} style={{ color: "var(--primary)" }} />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Row 2 & 3: Dedicated Filter Bar + Expanded Node Grid */}
+            {open && (
+              <>
+                <div className="group-filter-bar">
+                  <div role="tablist" aria-label="地区筛选" className="seg-tabs">
+                    {REGIONS.map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        role="tab"
+                        aria-selected={region === r}
+                        className={`seg-btn compact ${region === r ? "active-white" : ""}`}
+                        onClick={() =>
+                          setRegionByGroup((prev) => ({
+                            ...prev,
+                            [group.name]: r,
+                          }))
+                        }
+                      >
+                        {r}
+                        {r === "全部" ? ` (${group.nodes.length})` : ""}
+                      </button>
+                    ))}
+                  </div>
+
+                  {showSubFilter && (
+                    <div className="group-filter-right">
+                      <span className="group-filter-label">
+                        <Rss size={13} />
+                        订阅
+                      </span>
+                      <div style={{ minWidth: 168, maxWidth: 240 }}>
+                        <SelectMenu
+                          compact
+                          ariaLabel={`${group.name} 订阅筛选`}
+                          value={activeSubFilter}
+                          options={subOptions}
+                          onChange={(val) =>
+                            setSubFilterByGroup((prev) => ({
+                              ...prev,
+                              [group.name]: val,
+                            }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="proxy-node-scroll">
+                  {filteredNodes.length === 0 ? (
+                    <div
+                      style={{
+                        padding: "28px 8px",
+                        textAlign: "center",
+                        color: "var(--text-sub)",
+                        fontSize: 13,
+                      }}
+                    >
+                      当前地区或订阅筛选条件下无匹配节点
+                    </div>
+                  ) : (
+                    <div className="node-grid-4">
+                      {filteredNodes.map((node) => {
+                        const selected = group.now === node.name;
+                        const isTesting = testingNodes.has(node.name);
+                        const parsed = splitNodePrefix(node.name);
+                        const sourceLabel = node.subscriptionName || parsed.source;
+                        const nodeTooltip = [
+                          parsed.label,
+                          `协议：${node.nodeType}`,
+                          sourceLabel ? `订阅来源：${sourceLabel}` : null,
+                          isTesting
+                            ? "状态：正在测速..."
+                            : node.nodeType === "Direct"
+                              ? "延迟：1 ms"
+                              : node.delay && node.delay > 0
+                                ? `延迟：${node.delay} ms`
+                                : node.alive === false
+                                  ? "状态：超时"
+                                  : null,
+                        ]
+                          .filter(Boolean)
+                          .join("\n");
+
+                        return (
+                          <button
+                            key={node.name}
+                            type="button"
+                            className={`node-card ${selected ? "selected" : ""}`}
+                            onClick={() => onSelectProxy(group.name, node.name)}
+                            onDoubleClick={() => onTestSingle(node.name)}
+                            title={nodeTooltip}
+                          >
+                            <header className="node-card-head">
+                              <span className="node-card-name">{parsed.label}</span>
+                              {isTesting ? (
+                                <span
+                                  className="badge badge-testing mono"
+                                  aria-label="测速中"
+                                >
+                                  <Loader2 size={11} className="is-spinning" />
+                                </span>
+                              ) : (
+                                <span
+                                  className={`${delayBadgeClass(node.delay, node.alive)} mono`}
+                                >
+                                  {node.nodeType === "Direct"
+                                    ? "1 ms"
+                                    : node.delay && node.delay > 0
+                                      ? `${node.delay} ms`
+                                      : node.alive === false
+                                        ? "超时"
+                                        : "—"}
+                                </span>
+                              )}
+                            </header>
+                            <div className="node-card-foot">
+                              <span
+                                style={{
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {sourceLabel
+                                  ? `${node.nodeType} · ${sourceLabel}`
+                                  : node.nodeType}
+                              </span>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 11,
+                                  flexShrink: 0,
+                                  color: selected
+                                    ? "var(--on-primary-tint)"
+                                    : "var(--text-muted)",
+                                }}
+                              >
+                                {selected ? "当前" : ""}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+        );
+      })}
+
+      {/* Floating ? Platform Hit Popover (Portal, never clipped) */}
+      {hoverHelp &&
+        createPortal(
+          <div
+            className="group-help-popover"
+            role="tooltip"
+            style={{
+              position: "fixed",
+              top: hoverHelp.top,
+              left: hoverHelp.left,
+              transform: hoverHelp.openUp ? "translateY(-100%)" : undefined,
+            }}
+          >
+            <div className="group-help-title">{hoverHelp.info.title}</div>
+            <div className="group-help-desc">{hoverHelp.info.summary}</div>
+            <div className="group-help-section">{hoverHelp.info.sectionLabel}</div>
+            <div className="group-help-tags">
+              {hoverHelp.info.tags.map((tag) => (
+                <span key={tag} className="badge badge-primary">
+                  {tag}
+                </span>
+              ))}
+            </div>
+            {hoverHelp.info.extraNote && (
+              <div className="group-help-note">{hoverHelp.info.extraNote}</div>
+            )}
+          </div>,
+          document.body
+        )}
+
+      {/* Sleek 1x custom floating drag pill (no blurry zoomed WebKitGTK snapshot) */}
+      {drag?.active &&
+        createPortal(
+          <div
+            className="drag-ghost-pill"
+            style={{ left: drag.x + 14, top: drag.y - 16 }}
+          >
+            <GripVertical size={14} style={{ color: "var(--primary)" }} />
+            <span>{drag.name}</span>
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+}

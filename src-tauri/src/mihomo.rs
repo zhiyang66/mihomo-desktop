@@ -1,0 +1,1243 @@
+use crate::config_gen;
+use crate::models::{
+    AppConfig, ConnectionItem, ConnectionsSnapshot, CoreStatus, LogEntry, ProxiesOverview,
+    ProxyGroupItem, ProxyNodeItem, TrafficSnapshot,
+};
+use crate::{store, sysproxy};
+use anyhow::{anyhow, Context, Result};
+use chrono::Local;
+use reqwest::Client;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+const MAX_LOGS: usize = 250;
+
+pub struct MihomoManager {
+    child: Arc<Mutex<Option<Child>>>,
+    logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    last_error: Arc<Mutex<Option<String>>>,
+    version: Arc<Mutex<Option<String>>>,
+    started_at: Arc<Mutex<Option<i64>>>,
+    node_providers: Arc<Mutex<HashMap<String, String>>>,
+    http: Client,
+}
+
+impl MihomoManager {
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build local reqwest client");
+        Self {
+            child: Arc::new(Mutex::new(None)),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
+            last_error: Arc::new(Mutex::new(None)),
+            version: Arc::new(Mutex::new(None)),
+            started_at: Arc::new(Mutex::new(None)),
+            node_providers: Arc::new(Mutex::new(HashMap::new())),
+            http,
+        }
+    }
+
+    pub fn target_sidecar_name() -> &'static str {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            "mihomo-x86_64-unknown-linux-gnu"
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            "mihomo-aarch64-unknown-linux-gnu"
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            "mihomo-aarch64-apple-darwin"
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            "mihomo-x86_64-apple-darwin"
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            "mihomo-x86_64-pc-windows-msvc.exe"
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
+        {
+            "mihomo"
+        }
+    }
+
+    pub fn find_binary() -> Option<PathBuf> {
+        let plain_name = if cfg!(windows) { "mihomo.exe" } else { "mihomo" };
+        let sidecar_name = Self::target_sidecar_name();
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(plain_name));
+                candidates.push(dir.join(sidecar_name));
+                candidates.push(dir.join("binaries").join(sidecar_name));
+            }
+        }
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries")
+                .join(sidecar_name),
+        );
+
+        for c in candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+
+        // Fallback to PATH lookup
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(plain_name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn push_log(&self, level: &str, message: impl Into<String>) {
+        let mut guard = self.logs.lock().await;
+        if guard.len() >= MAX_LOGS {
+            guard.pop_front();
+        }
+        guard.push_back(LogEntry {
+            time: Local::now().format("%H:%M:%S").to_string(),
+            level: level.to_string(),
+            message: message.into(),
+        });
+    }
+
+    pub async fn get_logs(&self) -> Vec<LogEntry> {
+        self.logs.lock().await.iter().cloned().collect()
+    }
+
+    pub async fn clear_logs(&self) {
+        self.logs.lock().await.clear();
+    }
+
+    fn base_url(cfg: &AppConfig) -> String {
+        format!("http://127.0.0.1:{}", cfg.settings.controller_port)
+    }
+
+    fn auth_header(cfg: &AppConfig) -> String {
+        format!("Bearer {}", cfg.settings.controller_secret)
+    }
+
+    pub async fn is_running(&self) -> (bool, Option<u32>) {
+        let mut guard = self.child.lock().await;
+        if let Some(ref mut ch) = *guard {
+            match ch.try_wait() {
+                Ok(None) => return (true, ch.id()),
+                Ok(Some(_)) | Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+        (false, None)
+    }
+
+    pub async fn status(&self, cfg: &AppConfig) -> CoreStatus {
+        let (running, pid) = self.is_running().await;
+        let bin = Self::find_binary();
+        let tun_permission = sysproxy::check_tun_permission(bin.as_deref());
+
+        let version = if running {
+            let cached = self.version.lock().await.clone();
+            if cached.is_some() {
+                cached
+            } else if let Ok(v) = self.fetch_version(cfg).await {
+                *self.version.lock().await = Some(v.clone());
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            self.version.lock().await.clone()
+        };
+
+        CoreStatus {
+            running,
+            version,
+            binary_path: bin.map(|p| p.display().to_string()),
+            config_path: store::mihomo_config_path().display().to_string(),
+            data_dir: store::app_data_dir().display().to_string(),
+            pid,
+            started_at: if running {
+                *self.started_at.lock().await
+            } else {
+                None
+            },
+            last_error: self.last_error.lock().await.clone(),
+            tun_permission,
+        }
+    }
+
+    pub async fn start(&self, cfg: &AppConfig) -> Result<()> {
+        let (running, _) = self.is_running().await;
+        if running {
+            return Ok(());
+        }
+
+        let bin = Self::find_binary()
+            .ok_or_else(|| anyhow!("未找到 mihomo 内核二进制文件，请运行 scripts/download-mihomo.sh"))?;
+
+        config_gen::write_mihomo_config(cfg)?;
+        let runtime_dir = store::runtime_dir();
+        let config_path = store::mihomo_config_path();
+
+        *self.last_error.lock().await = None;
+        self.push_log(
+            "info",
+            format!("启动 Mihomo 内核: {}", bin.display()),
+        )
+        .await;
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-d")
+            .arg(&runtime_dir)
+            .arg("-f")
+            .arg(&config_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("启动 mihomo 失败: {}", bin.display()))?;
+
+        if let Some(stdout) = child.stdout.take() {
+            let logs = self.logs.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let level = detect_log_level(&line);
+                    let mut guard = logs.lock().await;
+                    if guard.len() >= MAX_LOGS {
+                        guard.pop_front();
+                    }
+                    guard.push_back(LogEntry {
+                        time: Local::now().format("%H:%M:%S").to_string(),
+                        level,
+                        message: line,
+                    });
+                }
+            });
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            let logs = self.logs.clone();
+            let last_err = self.last_error.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let level = detect_log_level(&line);
+                    if level == "error" {
+                        *last_err.lock().await = Some(line.clone());
+                    }
+                    let mut guard = logs.lock().await;
+                    if guard.len() >= MAX_LOGS {
+                        guard.pop_front();
+                    }
+                    guard.push_back(LogEntry {
+                        time: Local::now().format("%H:%M:%S").to_string(),
+                        level,
+                        message: line,
+                    });
+                }
+            });
+        }
+
+        *self.child.lock().await = Some(child);
+
+        // Wait up to 4.5s for external-controller to become ready
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (still_alive, _) = self.is_running().await;
+            if !still_alive {
+                let msg = self
+                    .last_error
+                    .lock()
+                    .await
+                    .clone()
+                    .unwrap_or_else(|| "Mihomo 内核异常退出，请查看运行日志".to_string());
+                *self.last_error.lock().await = Some(msg.clone());
+                return Err(anyhow!(msg));
+            }
+            if let Ok(ver) = self.fetch_version(cfg).await {
+                *self.version.lock().await = Some(ver.clone());
+                *self.started_at.lock().await = Some(Local::now().timestamp());
+                self.push_log("info", format!("Mihomo 就绪 ({})", ver))
+                    .await;
+                return Ok(());
+            }
+        }
+
+        let msg = "等待 Mihomo 控制接口就绪超时".to_string();
+        *self.last_error.lock().await = Some(msg.clone());
+        Err(anyhow!(msg))
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        let mut guard = self.child.lock().await;
+        if let Some(mut ch) = guard.take() {
+            let _ = ch.kill().await;
+            let _ = ch.wait().await;
+            *self.started_at.lock().await = None;
+            self.push_log("info", "Mihomo 内核已停止").await;
+        }
+        Ok(())
+    }
+
+    pub async fn restart(&self, cfg: &AppConfig) -> Result<()> {
+        self.stop().await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.start(cfg).await
+    }
+
+    pub async fn reload_config(&self, cfg: &AppConfig) -> Result<()> {
+        config_gen::write_mihomo_config(cfg)?;
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(());
+        }
+
+        let url = format!("{}/configs?force=true", Self::base_url(cfg));
+        let body = serde_json::json!({
+            "path": store::mihomo_config_path().display().to_string(),
+            "payload": ""
+        });
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .json(&body)
+            .send()
+            .await
+            .context("热重载请求失败")?;
+
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            self.push_log("error", format!("热重载失败: {}", txt)).await;
+            return Err(anyhow!("热重载失败: {}", txt));
+        }
+
+        self.push_log("info", "配置已热重载生效").await;
+        Ok(())
+    }
+
+    pub async fn patch_mode(&self, cfg: &AppConfig, mode: &str) -> Result<()> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(());
+        }
+        let url = format!("{}/configs", Self::base_url(cfg));
+        let resp = self
+            .http
+            .patch(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .json(&serde_json::json!({ "mode": mode }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("切换模式失败: {}", txt));
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_version(&self, cfg: &AppConfig) -> Result<String> {
+        let url = format!("{}/version", Self::base_url(cfg));
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        let val: Value = resp.json().await?;
+        let ver = val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        Ok(ver)
+    }
+
+    pub async fn get_proxies(&self, cfg: &AppConfig) -> Result<ProxiesOverview> {
+        let (running, _) = self.is_running().await;
+        let has_active_sub = if cfg.settings.use_client_rules {
+            cfg.subscriptions.iter().any(|s| s.enabled)
+        } else {
+            !cfg.subscriptions.is_empty()
+        };
+        if !running || !has_active_sub {
+            return Ok(ProxiesOverview {
+                groups: Vec::new(),
+                total_nodes: 0,
+                providers: HashMap::new(),
+                subscription_infos: HashMap::new(),
+            });
+        }
+
+        let url = format!("{}/proxies", Self::base_url(cfg));
+        let val: Value = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let mut proxies_map = val
+            .get("proxies")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+
+        // Fetch provider node counts, real provider proxy metadata (type/delay/alive), and traffic quota info
+        let mut provider_counts: HashMap<String, usize> = HashMap::new();
+        let mut subscription_infos: HashMap<String, crate::models::SubscriptionTrafficInfo> =
+            HashMap::new();
+        let mut node_provider_map: HashMap<String, String> = HashMap::new();
+        let prov_url = format!("{}/providers/proxies", Self::base_url(cfg));
+        if let Ok(resp) = self
+            .http
+            .get(&prov_url)
+            .header("Authorization", Self::auth_header(cfg))
+            .send()
+            .await
+        {
+            if let Ok(pval) = resp.json::<Value>().await {
+                if let Some(pmap) = pval.get("providers").and_then(|v| v.as_object()) {
+                    for (k, v) in pmap {
+                        let vehicle = v
+                            .get("vehicleType")
+                            .and_then(|vt| vt.as_str())
+                            .unwrap_or("");
+                        let is_real_provider = vehicle == "HTTP" || vehicle == "File";
+                        if let Some(arr) = v.get("proxies").and_then(|arr| arr.as_array()) {
+                            if k != "default" {
+                                provider_counts.insert(k.clone(), arr.len());
+                            }
+                            for pobj in arr {
+                                if let Some(pname) = pobj.get("name").and_then(|s| s.as_str()) {
+                                    // Merge provider proxy nodes into proxies_map so type/delay/alive resolve properly
+                                    let is_group = pobj.get("all").is_some();
+                                    if !is_group && !proxies_map.contains_key(pname) {
+                                        proxies_map.insert(pname.to_string(), pobj.clone());
+                                    }
+                                    if is_real_provider && !is_group {
+                                        node_provider_map.insert(pname.to_string(), k.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(sinfo) = v.get("subscriptionInfo").and_then(|s| s.as_object()) {
+                            let upload = sinfo
+                                .get("Upload")
+                                .or_else(|| sinfo.get("upload"))
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let download = sinfo
+                                .get("Download")
+                                .or_else(|| sinfo.get("download"))
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let total = sinfo
+                                .get("Total")
+                                .or_else(|| sinfo.get("total"))
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let expire = sinfo
+                                .get("Expire")
+                                .or_else(|| sinfo.get("expire"))
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            if total > 0 || upload > 0 || download > 0 || expire > 0 {
+                                subscription_infos.insert(
+                                    k.clone(),
+                                    crate::models::SubscriptionTrafficInfo {
+                                        upload,
+                                        download,
+                                        total,
+                                        expire,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut group_names: Vec<String> = Vec::new();
+
+        if cfg.settings.mode == "global" && proxies_map.contains_key("GLOBAL") {
+            group_names.push("GLOBAL".to_string());
+        }
+
+        if cfg.settings.use_client_rules {
+            for cg in &cfg.proxy_groups {
+                if proxies_map.contains_key(&cg.name) && !group_names.contains(&cg.name) {
+                    group_names.push(cg.name.clone());
+                }
+            }
+            for name in ["PROXY", "自动容灾", "主力自动", "备用自动"] {
+                if proxies_map.contains_key(name) && !group_names.iter().any(|x| x == name) {
+                    group_names.push(name.to_string());
+                }
+            }
+        } else {
+            let active_sub_id = cfg
+                .settings
+                .active_single_sub_id
+                .as_deref()
+                .or_else(|| cfg.subscriptions.iter().find(|s| s.enabled).map(|s| s.id.as_str()))
+                .or_else(|| cfg.subscriptions.first().map(|s| s.id.as_str()));
+            if let Some(sid) = active_sub_id {
+                if let Some(custom_order) = cfg.settings.single_sub_group_orders.get(sid) {
+                    for gname in custom_order {
+                        if proxies_map.contains_key(gname) && !group_names.contains(gname) {
+                            group_names.push(gname.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (k, v) in &proxies_map {
+            if k == "GLOBAL" || group_names.contains(k) {
+                continue;
+            }
+            if v.get("all").and_then(|a| a.as_array()).is_some() {
+                group_names.push(k.clone());
+            }
+        }
+
+        let test_url = cfg.settings.test_url.as_str();
+        let extract_delay_and_alive = |nobj: Option<&Value>| -> (Option<u64>, bool) {
+            let Some(o) = nobj else {
+                return (None, true);
+            };
+            // Prefer per-URL extra history matching current test_url
+            if let Some(extra_map) = o.get("extra").and_then(|e| e.as_object()) {
+                if let Some(entry) = extra_map.get(test_url).or_else(|| extra_map.values().next()) {
+                    let e_alive = entry
+                        .get("alive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if let Some(last) = entry
+                        .get("history")
+                        .and_then(|h| h.as_array())
+                        .and_then(|arr| arr.last())
+                    {
+                        let d = last.get("delay").and_then(|v| v.as_u64()).filter(|&x| x > 0);
+                        return (d, e_alive && d.is_some());
+                    }
+                }
+            }
+            let alive = o.get("alive").and_then(|v| v.as_bool()).unwrap_or(true);
+            let hist_last = o
+                .get("history")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.last());
+            if let Some(last) = hist_last {
+                let d = last.get("delay").and_then(|v| v.as_u64()).filter(|&x| x > 0);
+                return (d, alive && d.is_some());
+            }
+            (None, alive)
+        };
+
+        *self.node_providers.lock().await = node_provider_map.clone();
+
+        let sub_name_by_id: HashMap<&str, &str> = cfg
+            .subscriptions
+            .iter()
+            .map(|s| (s.id.as_str(), s.name.as_str()))
+            .collect();
+
+        let mut groups = Vec::new();
+        for gname in group_names {
+            let Some(gobj) = proxies_map.get(&gname) else {
+                continue;
+            };
+            let group_type = gobj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Selector")
+                .to_string();
+            let now = gobj
+                .get("now")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let all = gobj
+                .get("all")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut nodes = Vec::with_capacity(all.len());
+            for item in all {
+                let Some(nname) = item.as_str() else {
+                    continue;
+                };
+                let nobj = proxies_map.get(nname);
+                let node_type = nobj
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Proxy")
+                    .to_string();
+                let (delay, alive) = extract_delay_and_alive(nobj);
+                let subscription_id = node_provider_map.get(nname).cloned();
+                let subscription_name = subscription_id
+                    .as_deref()
+                    .and_then(|sid| sub_name_by_id.get(sid).copied())
+                    .map(|s| s.to_string());
+
+                nodes.push(ProxyNodeItem {
+                    name: nname.to_string(),
+                    node_type,
+                    delay,
+                    alive,
+                    subscription_id,
+                    subscription_name,
+                });
+            }
+
+            groups.push(ProxyGroupItem {
+                name: gname,
+                group_type,
+                now,
+                nodes,
+            });
+        }
+
+        let total_nodes = proxies_map
+            .values()
+            .filter(|v| {
+                v.get("all").is_none()
+                    && !matches!(
+                        v.get("type").and_then(|t| t.as_str()),
+                        Some("Direct" | "Reject" | "RejectDrop" | "Pass" | "PassRule" | "Compatible")
+                    )
+            })
+            .count();
+
+        Ok(ProxiesOverview {
+            groups,
+            total_nodes,
+            providers: provider_counts,
+            subscription_infos,
+        })
+    }
+
+    pub async fn select_proxy(&self, cfg: &AppConfig, group: &str, name: &str) -> Result<()> {
+        let url = format!(
+            "{}/proxies/{}",
+            Self::base_url(cfg),
+            urlencoding::encode(group)
+        );
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("切换节点失败: {}", txt));
+        }
+        Ok(())
+    }
+
+    pub async fn test_group_delay(
+        &self,
+        cfg: &AppConfig,
+        group: &str,
+    ) -> Result<HashMap<String, u64>> {
+        let url = format!(
+            "{}/group/{}/delay?url={}&timeout=5000",
+            Self::base_url(cfg),
+            urlencoding::encode(group),
+            urlencoding::encode(&cfg.settings.test_url)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(16))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(HashMap::new());
+        }
+        let map: HashMap<String, u64> = resp.json().await.unwrap_or_default();
+        Ok(map)
+    }
+
+    async fn refresh_node_provider_map(&self, cfg: &AppConfig) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let prov_url = format!("{}/providers/proxies", Self::base_url(cfg));
+        if let Ok(resp) = self
+            .http
+            .get(&prov_url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if let Ok(pval) = resp.json::<Value>().await {
+                if let Some(pmap) = pval.get("providers").and_then(|v| v.as_object()) {
+                    for (k, v) in pmap {
+                        let vehicle = v
+                            .get("vehicleType")
+                            .and_then(|vt| vt.as_str())
+                            .unwrap_or("");
+                        if vehicle != "HTTP" && vehicle != "File" {
+                            continue;
+                        }
+                        if let Some(arr) = v.get("proxies").and_then(|arr| arr.as_array()) {
+                            for pobj in arr {
+                                if pobj.get("all").is_some() {
+                                    continue;
+                                }
+                                if let Some(pname) = pobj.get("name").and_then(|s| s.as_str()) {
+                                    map.insert(pname.to_string(), k.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *self.node_providers.lock().await = map.clone();
+        map
+    }
+
+    async fn fetch_provider_node_delay(
+        &self,
+        cfg: &AppConfig,
+        provider: &str,
+        name: &str,
+    ) -> Result<(reqwest::StatusCode, Option<u64>)> {
+        let url = format!(
+            "{}/providers/proxies/{}/{}/healthcheck?url={}&timeout=5000",
+            Self::base_url(cfg),
+            urlencoding::encode(provider),
+            urlencoding::encode(name),
+            urlencoding::encode(&cfg.settings.test_url)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(7))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok((status, None));
+        }
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok((
+            status,
+            val.get("delay").and_then(|d| d.as_u64()).filter(|&d| d > 0),
+        ))
+    }
+
+    pub async fn test_proxy_delay(&self, cfg: &AppConfig, name: &str) -> Result<Option<u64>> {
+        let cached_provider = self.node_providers.lock().await.get(name).cloned();
+        if let Some(provider) = cached_provider {
+            match self.fetch_provider_node_delay(cfg, &provider, name).await {
+                Ok((status, delay)) if status != reqwest::StatusCode::NOT_FOUND => return Ok(delay),
+                _ => {
+                    let refreshed = self.refresh_node_provider_map(cfg).await;
+                    if let Some(next_prov) = refreshed.get(name) {
+                        if let Ok((_, delay)) =
+                            self.fetch_provider_node_delay(cfg, next_prov, name).await
+                        {
+                            return Ok(delay);
+                        }
+                    }
+                }
+            }
+        }
+
+        let url = format!(
+            "{}/proxies/{}/delay?url={}&timeout=5000",
+            Self::base_url(cfg),
+            urlencoding::encode(name),
+            urlencoding::encode(&cfg.settings.test_url)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(7))
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let refreshed = self.refresh_node_provider_map(cfg).await;
+            if let Some(provider) = refreshed.get(name) {
+                if let Ok((_, delay)) = self.fetch_provider_node_delay(cfg, provider, name).await {
+                    return Ok(delay);
+                }
+            }
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(val.get("delay").and_then(|d| d.as_u64()).filter(|&d| d > 0))
+    }
+
+    pub async fn refresh_providers(&self, cfg: &AppConfig) -> Result<usize> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(0);
+        }
+        let prov_url = format!("{}/providers/proxies", Self::base_url(cfg));
+        let val: Value = self
+            .http
+            .get(&prov_url)
+            .header("Authorization", Self::auth_header(cfg))
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let mut updated = 0usize;
+        if let Some(pmap) = val.get("providers").and_then(|v| v.as_object()) {
+            for (name, obj) in pmap {
+                let vehicle = obj
+                    .get("vehicleType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if vehicle == "HTTP" || vehicle == "File" {
+                    let put_url = format!(
+                        "{}/providers/proxies/{}",
+                        Self::base_url(cfg),
+                        urlencoding::encode(name)
+                    );
+                    if let Ok(r) = self
+                        .http
+                        .put(&put_url)
+                        .header("Authorization", Self::auth_header(cfg))
+                        .timeout(Duration::from_secs(20))
+                        .send()
+                        .await
+                    {
+                        if r.status().is_success() {
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.push_log("info", format!("已刷新 {} 个订阅提供者", updated))
+            .await;
+        Ok(updated)
+    }
+
+    pub async fn get_rule_providers(
+        &self,
+        cfg: &AppConfig,
+    ) -> Result<Vec<crate::models::RuleProviderItem>> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/providers/rules", Self::base_url(cfg));
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        if let Some(pmap) = val.get("providers").and_then(|v| v.as_object()) {
+            for (name, obj) in pmap {
+                out.push(crate::models::RuleProviderItem {
+                    name: name.clone(),
+                    behavior: obj
+                        .get("behavior")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("domain")
+                        .to_string(),
+                    rule_count: obj
+                        .get("ruleCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize,
+                    updated_at: obj
+                        .get("updatedAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
+                    vehicle_type: obj
+                        .get("vehicleType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("HTTP")
+                        .to_string(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub async fn update_rule_provider(&self, cfg: &AppConfig, name: &str) -> Result<()> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Err(anyhow!("Mihomo 内核未运行"));
+        }
+        let url = format!(
+            "{}/providers/rules/{}",
+            Self::base_url(cfg),
+            urlencoding::encode(name)
+        );
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("更新规则集失败: {}", txt));
+        }
+        self.push_log("info", format!("已更新规则集 {}", name)).await;
+        Ok(())
+    }
+
+    pub async fn get_traffic_once(&self, cfg: &AppConfig) -> TrafficSnapshot {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return TrafficSnapshot::default();
+        }
+        let url = format!("{}/traffic", Self::base_url(cfg));
+        let fut = async {
+            let mut resp = self
+                .http
+                .get(&url)
+                .header("Authorization", Self::auth_header(cfg))
+                .send()
+                .await
+                .ok()?;
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                buf.extend_from_slice(&chunk);
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buf[..pos]);
+                    if let Ok(snap) = serde_json::from_str::<TrafficSnapshot>(line.trim()) {
+                        return Some(snap);
+                    }
+                    buf.drain(..=pos);
+                }
+            }
+            None
+        };
+
+        tokio::time::timeout(Duration::from_millis(1600), fut)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub async fn get_connections(&self, cfg: &AppConfig) -> Result<ConnectionsSnapshot> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(ConnectionsSnapshot::default());
+        }
+        let url = format!("{}/connections", Self::base_url(cfg));
+        let val: Value = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let download_total = val
+            .get("downloadTotal")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let upload_total = val
+            .get("uploadTotal")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let memory = val.get("memory").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        let mut connections = Vec::new();
+        if let Some(arr) = val.get("connections").and_then(|v| v.as_array()) {
+            for item in arr {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let meta = item.get("metadata");
+                let host = meta
+                    .and_then(|m| m.get("host"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        meta.and_then(|m| m.get("destinationIP"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("-")
+                    .to_string();
+                let dst_port = meta
+                    .and_then(|m| m.get("destinationPort"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let network = meta
+                    .and_then(|m| m.get("network"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tcp")
+                    .to_uppercase();
+                let conn_type = meta
+                    .and_then(|m| m.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let process = meta
+                    .and_then(|m| m.get("process"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rule = item
+                    .get("rule")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rule_payload = item
+                    .get("rulePayload")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let chains = item
+                    .get("chains")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .rev()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
+                let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
+                let start = item
+                    .get("start")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                connections.push(ConnectionItem {
+                    id,
+                    host,
+                    dst_port,
+                    network,
+                    conn_type,
+                    process,
+                    rule,
+                    rule_payload,
+                    chains,
+                    upload,
+                    download,
+                    start,
+                });
+            }
+        }
+
+        // Most recent connections first
+        connections.sort_by(|a, b| b.start.cmp(&a.start));
+
+        Ok(ConnectionsSnapshot {
+            download_total,
+            upload_total,
+            memory,
+            connections,
+        })
+    }
+
+    pub async fn close_connection(&self, cfg: &AppConfig, id: &str) -> Result<()> {
+        let url = format!(
+            "{}/connections/{}",
+            Self::base_url(cfg),
+            urlencoding::encode(id)
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("断开连接失败"));
+        }
+        Ok(())
+    }
+
+    pub async fn close_all_connections(&self, cfg: &AppConfig) -> Result<()> {
+        let url = format!("{}/connections", Self::base_url(cfg));
+        let resp = self
+            .http
+            .delete(&url)
+            .header("Authorization", Self::auth_header(cfg))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("断开全部连接失败"));
+        }
+        self.push_log("info", "已断开所有活跃连接").await;
+        Ok(())
+    }
+}
+
+fn detect_log_level(line: &str) -> String {
+    let lower = line.to_lowercase();
+    if lower.contains("level=error") || lower.contains("level=fatal") || lower.contains("error") {
+        "error".to_string()
+    } else if lower.contains("level=warning") || lower.contains("warn") {
+        "warn".to_string()
+    } else {
+        "info".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AppConfig, Subscription};
+
+    #[tokio::test]
+    async fn real_mihomo_process_lifecycle_and_api_work() {
+        let tmp = std::env::temp_dir().join(format!("kaze-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("providers")).unwrap();
+
+        let sample_provider = r#"proxies:
+  - name: "Traffic: 10 GB"
+    type: ss
+    server: 127.0.0.1
+    port: 10001
+    cipher: aes-128-gcm
+    password: pass
+  - name: "HK-Edge-01"
+    type: ss
+    server: 127.0.0.1
+    port: 10002
+    cipher: aes-128-gcm
+    password: pass
+"#;
+        let p_src = tmp.join("p.yaml");
+        std::fs::write(&p_src, sample_provider).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.settings.mixed_port = 19771;
+        cfg.settings.controller_port = 19772;
+        cfg.subscriptions.push(Subscription {
+            id: "sub-live".into(),
+            name: "测试主力".into(),
+            kind: "file".into(),
+            url: p_src.display().to_string(),
+            role: "primary".into(),
+            enabled: true,
+            interval: 3600,
+            prefix: String::new(),
+            updated_at: None,
+        });
+
+        let yaml = config_gen::generate_mihomo_yaml(&cfg, &tmp).unwrap();
+        let cfg_path = tmp.join("config.yaml");
+        std::fs::write(&cfg_path, &yaml).unwrap();
+
+        let bin = MihomoManager::find_binary().expect("mihomo binary not found");
+        let child = Command::new(&bin)
+            .arg("-d")
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn mihomo");
+
+        let mgr = MihomoManager::new();
+        *mgr.child.lock().await = Some(child);
+
+        let mut version = None;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Ok(v) = mgr.fetch_version(&cfg).await {
+                version = Some(v);
+                break;
+            }
+        }
+        let ver = version.expect("mihomo controller did not respond");
+        assert!(ver.contains("1.19"), "unexpected mihomo version: {}", ver);
+
+        let overview = mgr.get_proxies(&cfg).await.expect("get_proxies failed");
+        let primary_group = overview
+            .groups
+            .iter()
+            .find(|g| g.name == "Auto 自动测速")
+            .expect("Auto 自动测速 group missing");
+        let node_names: Vec<&str> = primary_group.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(node_names.contains(&"HK-Edge-01"), "real node missing: {:?}", node_names);
+        assert!(
+            !node_names.iter().any(|n| n.contains("Traffic")),
+            "info dummy node was not filtered: {:?}",
+            node_names
+        );
+
+        let conns = mgr.get_connections(&cfg).await.expect("get_connections failed");
+        assert!(conns.connections.is_empty());
+
+        mgr.patch_mode(&cfg, "direct").await.expect("patch_mode failed");
+        mgr.stop().await.expect("stop failed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
