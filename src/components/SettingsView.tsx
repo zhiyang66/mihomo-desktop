@@ -429,7 +429,7 @@ export function SettingsView({
               {core.appVersion
                 ? `v${core.appVersion.replace(/^v/i, "")}`
                 : "—"}{" "}
-              · GitHub Releases (zhiyang66/mihomo-desktop)
+              · GitHub Releases (zhiyang66/mio)
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>

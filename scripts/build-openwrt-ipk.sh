@@ -63,7 +63,7 @@ Category: Network
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: zhiyang <zhiyang66@users.noreply.github.com>
-Homepage: https://github.com/zhiyang66/mihomo-desktop
+Homepage: https://github.com/zhiyang66/mio
 Description: Mio lightweight Mihomo Meta router controller with embedded Web UI & LuCI entry
 EOF
 

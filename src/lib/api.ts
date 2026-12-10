@@ -1146,12 +1146,12 @@ export const api = {
         "> Google 与 Antigravity / Cloud Code / Vertex AI 流量已统一归入 **AI 服务** 分组，老版本配置启动时将自动迁移。",
       ].join("\n"),
       publishedAt: new Date().toISOString(),
-      htmlUrl: "https://github.com/zhiyang66/mihomo-desktop/releases",
+      htmlUrl: "https://github.com/zhiyang66/mio/releases",
       assetName: "Mio_1.0.2_amd64.deb",
       assetSize: 26_800_000,
       downloadUrl:
-        "https://github.com/zhiyang66/mihomo-desktop/releases/download/v1.0.2/Mio_1.0.2_amd64.deb",
-      repoUrl: "https://github.com/zhiyang66/mihomo-desktop",
+        "https://github.com/zhiyang66/mio/releases/download/v1.0.2/Mio_1.0.2_amd64.deb",
+      repoUrl: "https://github.com/zhiyang66/mio",
       message: "发现新版本 v1.0.2，支持一键下载并自动安装",
     };
   },

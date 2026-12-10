@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-pub const APP_REPO: &str = "zhiyang66/mihomo-desktop";
+pub const APP_REPO: &str = "zhiyang66/mio";
 pub const CORE_REPO: &str = "MetaCubeX/mihomo";
 
 #[derive(Debug, Deserialize)]
@@ -919,10 +919,10 @@ mod tests {
         );
         assert!(msg.contains("限流") && msg.contains("403"));
 
-        let html = r#"<a href="/zhiyang66/mihomo-desktop/releases/download/v1.0.2/Mihomo_1.0.2_amd64.deb">deb</a>
-            <a href="/zhiyang66/mihomo-desktop/releases/download/v1.0.2/Mihomo_1.0.2_aarch64.dmg">dmg</a>"#;
+        let html = r#"<a href="/zhiyang66/mio/releases/download/v1.0.2/Mio_1.0.2_amd64.deb">deb</a>
+            <a href="/zhiyang66/mio/releases/download/v1.0.2/Mio_1.0.2_aarch64.dmg">dmg</a>"#;
         let assets = parse_expanded_assets_html(APP_REPO, "v1.0.2", html);
         assert_eq!(assets.len(), 2);
-        assert_eq!(assets[0].name, "Mihomo_1.0.2_amd64.deb");
+        assert_eq!(assets[0].name, "Mio_1.0.2_amd64.deb");
     }
 }
