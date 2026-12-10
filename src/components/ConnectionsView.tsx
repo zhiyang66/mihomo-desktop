@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Pause, Play, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Filter, Pause, Play, X } from "lucide-react";
 import type {
   ConnectionItem,
   ConnectionsSnapshot,
@@ -7,6 +7,9 @@ import type {
 } from "../types";
 
 export type ClosedConnectionItem = ConnectionItem & { closedAt?: number };
+
+type RouteFilter = "all" | "proxy" | "direct" | "reject";
+type SortBy = "newest" | "rate" | "traffic";
 
 interface ConnectionsViewProps {
   snapshot: ConnectionsSnapshot;
@@ -45,6 +48,111 @@ function formatDuration(iso: string, endMs?: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function isIpLiteral(host: string): boolean {
+  const h = host.trim();
+  if (!h) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+  return h.includes(":") && /^\[?[0-9a-fA-F:]+\]?$/.test(h);
+}
+
+function formatHostPort(host: string, dstPort: string): string {
+  const h = host.trim();
+  const p = dstPort.trim();
+  if (!p) return h;
+  if (h.includes(":") && !h.startsWith("[")) return `[${h}]:${p}`;
+  return `${h}:${p}`;
+}
+
+function parseOutbound(chains: string[]): {
+  isDirect: boolean;
+  isReject: boolean;
+  nodeLabel: string;
+  groupPath: string;
+  fullText: string;
+} {
+  const cleaned = chains
+    .map((item) => item.replace(/^\[[^\]]+\]\s*/, "").trim() || item.trim())
+    .filter(Boolean);
+
+  if (cleaned.length === 0) {
+    return {
+      isDirect: true,
+      isReject: false,
+      nodeLabel: "Direct 本地直连",
+      groupPath: "",
+      fullText: "Direct 本地直连",
+    };
+  }
+
+  const last = cleaned[cleaned.length - 1];
+  const lastUpper = last.toUpperCase();
+  const isDirect = lastUpper === "DIRECT";
+  const isReject = lastUpper === "REJECT" || lastUpper === "REJECT-DROP";
+  const parents = cleaned.slice(0, -1);
+  const groupPath = parents.join(" ▸ ");
+  const nodeLabel = isDirect
+    ? "Direct 本地直连"
+    : isReject
+      ? "REJECT 已拦截"
+      : last;
+
+  return {
+    isDirect,
+    isReject,
+    nodeLabel,
+    groupPath,
+    fullText: cleaned.join(" ▸ "),
+  };
+}
+
+/**
+ * Classifies low-level system/kernel background DIRECT traffic (e.g. Mihomo DoH/relay,
+ * NTP clock sync, DNS port 53, nameless raw-IP TUN/Tailscale UDP tunnels) so the default
+ * Connections table stays readable. Proxy and Reject traffic is NEVER treated as noise.
+ */
+function isSystemNoise(c: ConnectionItem): boolean {
+  const { isDirect } = parseOutbound(c.chains);
+  if (!isDirect) return false;
+
+  const proc = c.process.trim().toLowerCase();
+  const host = c.host.trim().toLowerCase();
+  const port = c.dstPort.trim();
+
+  // Mihomo kernel's own relay / health-check / DoH sockets
+  if (proc.includes("mihomo")) return true;
+
+  // Standard DNS / mDNS / NTP system utility sockets
+  if (
+    port === "53" ||
+    port === "123" ||
+    port === "5353" ||
+    host === "dns.alidns.com" ||
+    host === "doh.pub" ||
+    host === "dns.google" ||
+    host === "cloudflare-dns.com"
+  ) {
+    return true;
+  }
+
+  // Nameless raw-IP TUN/UDP sockets (e.g. Tailscale/WireGuard NAT, P2P, OS probes)
+  if (!proc && isIpLiteral(host)) {
+    return true;
+  }
+
+  // Empty rule + no process direct kernel noise
+  if (!proc && !c.rule && !c.rulePayload) {
+    return true;
+  }
+
+  return false;
+}
+
+function formatProcessLabel(c: ConnectionItem): string {
+  if (c.process.trim()) return c.process;
+  if (c.connType === "Tun") return "系统 / TUN 底层";
+  return c.connType || "系统进程";
+}
+
 export function ConnectionsView({
   snapshot,
   closedConnections,
@@ -56,6 +164,9 @@ export function ConnectionsView({
   onRequestCloseAll,
 }: ConnectionsViewProps) {
   const [tab, setTab] = useState<"active" | "closed">("active");
+  const [routeFilter, setRouteFilter] = useState<RouteFilter>("all");
+  const [hideNoise, setHideNoise] = useState(true);
+  const [sortBy, setSortBy] = useState<SortBy>("newest");
 
   // Track per-connection download/upload deltas to display live rate column
   const prevRef = useRef<Map<string, { down: number; up: number; ts: number }>>(new Map());
@@ -83,24 +194,82 @@ export function ConnectionsView({
     setRates(nextRates);
   }, [snapshot.connections]);
 
-  const rows = useMemo(() => {
-    const list = tab === "active" ? snapshot.connections : closedConnections;
+  const baseList = tab === "active" ? snapshot.connections : closedConnections;
+  const effectiveSortBy: SortBy = tab === "closed" && sortBy === "rate" ? "newest" : sortBy;
+
+  const matchesSearch = (c: ConnectionItem, q: string) =>
+    !q ||
+    c.host.toLowerCase().includes(q) ||
+    c.dstPort.toLowerCase().includes(q) ||
+    c.process.toLowerCase().includes(q) ||
+    c.rule.toLowerCase().includes(q) ||
+    c.rulePayload.toLowerCase().includes(q) ||
+    c.chains.join(" ").toLowerCase().includes(q);
+
+  const stats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (c) =>
-        c.host.toLowerCase().includes(q) ||
-        c.process.toLowerCase().includes(q) ||
-        c.rule.toLowerCase().includes(q) ||
-        c.rulePayload.toLowerCase().includes(q) ||
-        c.chains.join(" ").toLowerCase().includes(q)
-    );
-  }, [tab, snapshot.connections, closedConnections, searchQuery]);
+    let proxy = 0;
+    let direct = 0;
+    let reject = 0;
+    let noise = 0;
+    let searchMatchedNoise = 0;
+    for (const c of baseList) {
+      const { isDirect, isReject } = parseOutbound(c.chains);
+      const noisy = isSystemNoise(c);
+      if (noisy) {
+        noise += 1;
+        if (q && matchesSearch(c, q)) searchMatchedNoise += 1;
+      }
+      if (hideNoise && noisy) continue;
+      if (isDirect) direct += 1;
+      else if (isReject) reject += 1;
+      else proxy += 1;
+    }
+    return {
+      visibleTotal: proxy + direct + reject,
+      proxy,
+      direct,
+      reject,
+      noise,
+      searchMatchedNoise,
+    };
+  }, [baseList, hideNoise, searchQuery]);
+
+  const rows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = baseList.filter((c) => {
+      if (hideNoise && isSystemNoise(c)) return false;
+      const { isDirect, isReject } = parseOutbound(c.chains);
+      if (routeFilter === "proxy" && (isDirect || isReject)) return false;
+      if (routeFilter === "direct" && !isDirect) return false;
+      if (routeFilter === "reject" && !isReject) return false;
+      return matchesSearch(c, q);
+    });
+
+    if (effectiveSortBy === "newest") {
+      return filtered;
+    }
+
+    const sorted = [...filtered];
+    if (effectiveSortBy === "rate") {
+      sorted.sort((a, b) => {
+        const ra = (rates[a.id]?.down ?? 0) + (rates[a.id]?.up ?? 0);
+        const rb = (rates[b.id]?.down ?? 0) + (rates[b.id]?.up ?? 0);
+        if (rb !== ra) return rb - ra;
+        return b.download + b.upload - (a.download + a.upload);
+      });
+    } else if (effectiveSortBy === "traffic") {
+      sorted.sort(
+        (a, b) => b.download + b.upload - (a.download + a.upload)
+      );
+    }
+    return sorted;
+  }, [baseList, hideNoise, routeFilter, searchQuery, effectiveSortBy, rates]);
 
   return (
     <div className="workspace-inner">
-      {/* Section 1: Connections Control Bar (Stitch 04_connections exact) */}
-      <section aria-label="连接状态与筛选" className="card home-toolbar">
+      {/* Section 1: Connections Control Bar */}
+      <section aria-label="连接状态与操作" className="card home-toolbar">
         <div className="home-toolbar-left">
           <div role="tablist" aria-label="连接状态" className="seg-tabs">
             <button
@@ -176,8 +345,90 @@ export function ConnectionsView({
         </div>
       </section>
 
-      {/* Section 2: 8-Column Connections Table (Stitch 04_connections exact) */}
+      {/* Section 2: Filter Bar + 8-Column Connections Table */}
       <section aria-label="连接列表" className="card" style={{ overflow: "hidden" }}>
+        <div className="conn-filter-bar">
+          <div className="conn-filter-left">
+            <div className="seg-tabs" role="group" aria-label="流量类型筛选">
+              <button
+                type="button"
+                className={`seg-btn mono ${routeFilter === "all" ? "active-white" : ""}`}
+                onClick={() => setRouteFilter("all")}
+              >
+                全部 ({stats.visibleTotal})
+              </button>
+              <button
+                type="button"
+                className={`seg-btn mono ${routeFilter === "proxy" ? "active-blue" : ""}`}
+                onClick={() => setRouteFilter("proxy")}
+              >
+                仅代理 ({stats.proxy})
+              </button>
+              <button
+                type="button"
+                className={`seg-btn mono ${routeFilter === "direct" ? "active-white" : ""}`}
+                onClick={() => setRouteFilter("direct")}
+              >
+                仅直连 ({stats.direct})
+              </button>
+              {(stats.reject > 0 || routeFilter === "reject") && (
+                <button
+                  type="button"
+                  className={`seg-btn mono ${routeFilter === "reject" ? "active-white" : ""}`}
+                  onClick={() => setRouteFilter("reject")}
+                >
+                  已拦截 ({stats.reject})
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className={`conn-noise-btn ${hideNoise ? "active" : ""}`}
+              onClick={() => setHideNoise((v) => !v)}
+              title="过滤 Mihomo 内核自身连接、DNS/NTP 系统心跳及无进程名的纯 IP TUN 底层包（绝不隐藏任何代理连接）"
+            >
+              <Filter size={13} />
+              <span>
+                {hideNoise
+                  ? stats.noise > 0
+                    ? `已过滤底层噪音 (${stats.noise})`
+                    : "过滤底层噪音"
+                  : `显示全部底层连接 (${stats.noise})`}
+              </span>
+            </button>
+          </div>
+
+          <div className="conn-filter-right">
+            <span className="conn-sort-label">排序</span>
+            <div className="seg-tabs" role="group" aria-label="连接排序方式">
+              <button
+                type="button"
+                className={`seg-btn ${effectiveSortBy === "newest" ? "active-white" : ""}`}
+                onClick={() => setSortBy("newest")}
+              >
+                最新
+              </button>
+              {tab === "active" && (
+                <button
+                  type="button"
+                  className={`seg-btn ${effectiveSortBy === "rate" ? "active-white" : ""}`}
+                  onClick={() => setSortBy("rate")}
+                >
+                  速率
+                </button>
+              )}
+              <button
+                type="button"
+                className={`seg-btn ${effectiveSortBy === "traffic" ? "active-white" : ""}`}
+                onClick={() => setSortBy("traffic")}
+              >
+                流量
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div className="table-scroll tall">
           <table className="data-table">
             <thead>
@@ -185,7 +436,7 @@ export function ConnectionsView({
                 <th>目标主机 / 进程</th>
                 <th>协议</th>
                 <th>匹配规则</th>
-                <th>出站链路</th>
+                <th>节点 / 出站链路</th>
                 <th>实时速率</th>
                 <th>流量</th>
                 <th>时长</th>
@@ -204,43 +455,58 @@ export function ConnectionsView({
                       fontSize: 13,
                     }}
                   >
-                    {tab === "active"
-                      ? "当前暂无活跃连接"
-                      : "暂无已关闭的历史连接记录"}
+                    <div>
+                      {baseList.length === 0
+                        ? tab === "active"
+                          ? "当前暂无活跃连接"
+                          : "暂无已关闭的历史连接记录"
+                        : "当前筛选条件下没有匹配的连接"}
+                    </div>
+                    {hideNoise && (stats.searchMatchedNoise > 0 || stats.noise > 0) && (
+                      <button
+                        type="button"
+                        className="text-link"
+                        style={{ marginTop: 8 }}
+                        onClick={() => {
+                          setHideNoise(false);
+                          setRouteFilter("all");
+                        }}
+                      >
+                        {searchQuery.trim() && stats.searchMatchedNoise > 0
+                          ? `另有 ${stats.searchMatchedNoise} 条符合搜索的底层直连被过滤 · 点此显示`
+                          : `显示被过滤的 ${stats.noise} 条底层直连记录`}
+                      </button>
+                    )}
                   </td>
                 </tr>
               ) : (
                 rows.map((c) => {
-                  // Backend (mihomo.rs) already reverses Mihomo's leaf-first chains to [root_group, ..., leaf_node]
-                  const chainList = c.chains.map((item) =>
-                    item.replace(/^\[[^\]]+\]\s*/, "")
-                  );
-                  const chainText = chainList.join(" ▸ ") || "DIRECT";
-                  const isDirect =
-                    chainText === "DIRECT" || chainList.every((x) => x === "DIRECT");
+                  const outbound = parseOutbound(c.chains);
                   const ruleText = c.rulePayload
                     ? `${c.rule},${c.rulePayload}`
                     : c.rule || "MATCH";
                   const r = rates[c.id] || { down: 0, up: 0 };
 
+                  const endpoint = formatHostPort(c.host, c.dstPort);
+
                   return (
                     <tr key={`${c.id}-${c.start}`}>
                       <td>
                         <div
-                          style={{ display: "flex", flexDirection: "column" }}
-                          title={`${c.host}:${c.dstPort}${c.process ? ` (${c.process})` : ""}`}
+                          style={{ display: "flex", flexDirection: "column", gap: 2 }}
+                          title={`${endpoint}${c.process ? ` (${c.process})` : ""}`}
                         >
                           <span
                             className="mono conn-cell-host"
                             style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}
                           >
-                            {c.host}:{c.dstPort}
+                            {endpoint}
                           </span>
                           <span
                             className="conn-cell-host"
                             style={{ fontSize: 11, color: "var(--text-sub)" }}
                           >
-                            {c.process || c.connType || "系统进程"}
+                            {formatProcessLabel(c)}
                           </span>
                         </div>
                       </td>
@@ -257,16 +523,7 @@ export function ConnectionsView({
 
                       <td>
                         <span
-                          className="mono"
-                          style={{
-                            fontSize: 11,
-                            color: "var(--text-sub)",
-                            maxWidth: 200,
-                            display: "inline-block",
-                            whiteSpace: "nowrap",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
+                          className="mono conn-cell-rule"
                           title={ruleText}
                         >
                           {ruleText}
@@ -274,19 +531,28 @@ export function ConnectionsView({
                       </td>
 
                       <td>
-                        <span
-                          className="conn-cell-chain"
-                          style={{
-                            fontSize: 13,
-                            fontWeight: 500,
-                            color: isDirect
-                              ? "var(--success-fg)"
-                              : "var(--primary)",
-                          }}
-                          title={isDirect ? "Direct 本地直连" : chainText}
+                        <div
+                          className="conn-outbound-cell"
+                          title={outbound.fullText}
                         >
-                          {isDirect ? "Direct 本地直连" : chainText}
-                        </span>
+                          <span
+                            className="conn-node-name"
+                            style={{
+                              color: outbound.isDirect
+                                ? "var(--success-fg)"
+                                : outbound.isReject
+                                  ? "var(--error-fg)"
+                                  : "var(--primary)",
+                            }}
+                          >
+                            {outbound.nodeLabel}
+                          </span>
+                          {outbound.groupPath && (
+                            <span className="conn-chain-path">
+                              {outbound.groupPath}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       <td className="mono" style={{ fontSize: 11, whiteSpace: "nowrap" }}>

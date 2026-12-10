@@ -39,7 +39,7 @@ interface ProxiesViewProps {
 const REGIONS = ["全部", "香港", "台湾", "新加坡", "日本", "美国"] as const;
 
 const RULESET_PLATFORM_LABELS: Record<string, string> = {
-  "ai-intl": "ChatGPT / Claude / Gemini",
+  "ai-intl": "Antigravity / ChatGPT / Claude / Gemini",
   openai: "ChatGPT / OpenAI",
   anthropic: "Claude",
   "google-gemini": "Google Gemini",
@@ -78,26 +78,26 @@ function matchRegion(name: string, region: string): boolean {
   const u = name.toUpperCase();
   switch (region) {
     case "香港":
-      return name.includes("香港") || /\bHK\b|HK-|🇭🇰/.test(u);
+      return name.includes("香港") || /(?:^|[^A-Z])HK(?:\d|-|\b)|🇭🇰/.test(u);
     case "台湾":
       return (
         name.includes("台湾") ||
         name.includes("台北") ||
         name.includes("新北") ||
-        /\bTW\b|TW-|🇹🇼/.test(u)
+        /(?:^|[^A-Z])TW(?:\d|-|\b)|🇹🇼/.test(u)
       );
     case "新加坡":
       return (
         name.includes("新加坡") ||
         name.includes("狮城") ||
-        /\bSG\b|SG-|🇸🇬/.test(u)
+        /(?:^|[^A-Z])SG(?:\d|-|\b)|🇸🇬/.test(u)
       );
     case "日本":
       return (
         name.includes("日本") ||
         name.includes("东京") ||
         name.includes("大阪") ||
-        /\bJP\b|JP-|🇯🇵/.test(u)
+        /(?:^|[^A-Z])JP(?:\d|-|\b)|🇯🇵/.test(u)
       );
     case "美国":
       return (
@@ -105,7 +105,7 @@ function matchRegion(name: string, region: string): boolean {
         name.includes("洛杉矶") ||
         name.includes("硅谷") ||
         name.includes("圣何塞") ||
-        /\bUS\b|US-|🇺🇸/.test(u)
+        /(?:^|[^A-Z])US(?:\d|-|\b)|🇺🇸/.test(u)
       );
     default:
       return true;
@@ -366,39 +366,10 @@ export function ProxiesView({
   const isExpanded = (name: string, idx: number) =>
     name in expanded ? expanded[name] : idx === 0;
 
-  const commitReorderBySortKey = (
-    fromKey: string,
-    toKey: string,
-    pos: "before" | "after"
-  ) => {
-    if (useClientRulesRef.current) {
-      const ids = customGroupsRef.current.map((g) => g.id);
-      const fromIdx = ids.indexOf(fromKey);
-      if (fromIdx < 0) return;
-      const copy = [...ids];
-      const [moved] = copy.splice(fromIdx, 1);
-      const toIdx = copy.indexOf(toKey);
-      if (toIdx < 0) return;
-      copy.splice(pos === "before" ? toIdx : toIdx + 1, 0, moved);
-      if (copy.some((v, i) => v !== ids[i])) {
-        onReorderGroups(copy);
-      }
-    } else if (effectiveSingleSubIdRef.current) {
-      const names = liveGroupsRef.current
-        .map((g) => g.name)
-        .filter((n) => n !== "GLOBAL");
-      const fromIdx = names.indexOf(fromKey);
-      if (fromIdx < 0) return;
-      const copy = [...names];
-      const [moved] = copy.splice(fromIdx, 1);
-      const toIdx = copy.indexOf(toKey);
-      if (toIdx < 0) return;
-      copy.splice(pos === "before" ? toIdx : toIdx + 1, 0, moved);
-      if (copy.some((v, i) => v !== names[i])) {
-        onReorderSingleGroups(effectiveSingleSubIdRef.current, copy);
-      }
-    }
-  };
+  const onReorderGroupsRef = useRef(onReorderGroups);
+  onReorderGroupsRef.current = onReorderGroups;
+  const onReorderSingleGroupsRef = useRef(onReorderSingleGroups);
+  onReorderSingleGroupsRef.current = onReorderSingleGroups;
 
   // Pointer-event drag sorting (works identically in multi-sub AND single-sub mode)
   useEffect(() => {
@@ -435,7 +406,37 @@ export function ProxiesView({
       const cur = dragRef.current;
       const target = dropTargetRef.current;
       if (cur?.active && target && target.id !== cur.id) {
-        commitReorderBySortKey(cur.id, target.id, target.pos);
+        if (useClientRulesRef.current) {
+          const ids = customGroupsRef.current.map((g) => g.id);
+          const fromIdx = ids.indexOf(cur.id);
+          if (fromIdx >= 0) {
+            const copy = [...ids];
+            const [moved] = copy.splice(fromIdx, 1);
+            const toIdx = copy.indexOf(target.id);
+            if (toIdx >= 0) {
+              copy.splice(target.pos === "before" ? toIdx : toIdx + 1, 0, moved);
+              if (copy.some((v, i) => v !== ids[i])) {
+                onReorderGroupsRef.current(copy);
+              }
+            }
+          }
+        } else if (effectiveSingleSubIdRef.current) {
+          const names = liveGroupsRef.current
+            .map((g) => g.name)
+            .filter((n) => n !== "GLOBAL");
+          const fromIdx = names.indexOf(cur.id);
+          if (fromIdx >= 0) {
+            const copy = [...names];
+            const [moved] = copy.splice(fromIdx, 1);
+            const toIdx = copy.indexOf(target.id);
+            if (toIdx >= 0) {
+              copy.splice(target.pos === "before" ? toIdx : toIdx + 1, 0, moved);
+              if (copy.some((v, i) => v !== names[i])) {
+                onReorderSingleGroupsRef.current(effectiveSingleSubIdRef.current, copy);
+              }
+            }
+          }
+        }
       }
       setDrag(null);
       setDropTarget(null);
@@ -449,7 +450,7 @@ export function ProxiesView({
       window.removeEventListener("pointerup", handleUp);
       window.removeEventListener("pointercancel", handleUp);
     };
-  }, [Boolean(drag), onReorderGroups, onReorderSingleGroups]);
+  }, [Boolean(drag)]);
 
   // Dismiss floating ? popover on scroll, resize, or Escape so it never detaches
   useEffect(() => {
@@ -685,18 +686,32 @@ export function ProxiesView({
                   onClick={() =>
                     setExpanded((prev) => ({ ...prev, [group.name]: !open }))
                   }
-                  title={group.now || "—"}
+                  title={
+                    group.resolvedNow && group.resolvedNow !== group.now
+                      ? `${group.now} ▸ ${group.resolvedNow}`
+                      : group.now || "—"
+                  }
                 >
                   <span style={{ color: "var(--text-sub)", flexShrink: 0 }}>
                     {isAuto ? "当前优选：" : "当前出站："}
                   </span>
                   {(() => {
                     const p = splitNodePrefix(group.now || "—");
+                    const resolvedLeaf =
+                      group.resolvedNow && group.resolvedNow !== group.now
+                        ? splitNodePrefix(group.resolvedNow)
+                        : null;
                     return (
                       <>
-                        <strong className="group-head-outbound-name">{p.label}</strong>
-                        {p.source && (
-                          <span className="group-head-outbound-src">({p.source})</span>
+                        <strong className="group-head-outbound-name">
+                          {resolvedLeaf ? resolvedLeaf.label : p.label}
+                        </strong>
+                        {resolvedLeaf ? (
+                          <span className="group-head-outbound-src">({p.label})</span>
+                        ) : (
+                          p.source && (
+                            <span className="group-head-outbound-src">({p.source})</span>
+                          )
                         )}
                       </>
                     );
@@ -830,9 +845,13 @@ export function ProxiesView({
                         const isTesting = testingNodes.has(node.name);
                         const parsed = splitNodePrefix(node.name);
                         const sourceLabel = node.subscriptionName || parsed.source;
+                        const resolvedTarget = node.resolvedNode
+                          ? splitNodePrefix(node.resolvedNode).label
+                          : null;
                         const nodeTooltip = [
                           parsed.label,
                           `协议：${node.nodeType}`,
+                          resolvedTarget ? `当前优选节点：${resolvedTarget}` : null,
                           sourceLabel ? `订阅来源：${sourceLabel}` : null,
                           isTesting
                             ? "状态：正在测速..."
@@ -895,9 +914,11 @@ export function ProxiesView({
                                   whiteSpace: "nowrap",
                                 }}
                               >
-                                {sourceLabel
-                                  ? `${node.nodeType} · ${sourceLabel}`
-                                  : node.nodeType}
+                                {resolvedTarget
+                                  ? `${node.nodeType} · ${resolvedTarget}`
+                                  : sourceLabel
+                                    ? `${node.nodeType} · ${sourceLabel}`
+                                    : node.nodeType}
                               </span>
                               <span
                                 className="mono"

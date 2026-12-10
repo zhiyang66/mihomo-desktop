@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve and validate tag vs package version
         id: meta
@@ -45,6 +47,8 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
+            const fs = require("fs");
+            const cp = require("child_process");
             const tag = "${{ steps.meta.outputs.tag_name }}";
             const { owner, repo } = context.repo;
             try {
@@ -54,6 +58,44 @@ jobs:
             } catch (e) {
               if (e.status !== 404) throw e;
             }
+
+            let releaseNotes = "";
+            if (fs.existsSync("CHANGELOG.md")) {
+              const md = fs.readFileSync("CHANGELOG.md", "utf8");
+              const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const re = new RegExp(`(?:^|\\r?\\n)##\\s+${escaped}(?:[ \\t]+[^\\r\\n]*)?\\r?\\n([\\s\\S]*?)(?=\\r?\\n##\\s+|$)`);
+              const m = md.match(re);
+              if (m && m[1].trim()) {
+                releaseNotes = m[1].trim();
+              }
+            }
+            if (!releaseNotes) {
+              try {
+                const tagBody = cp.execFileSync(
+                  "git",
+                  ["for-each-ref", "--format=%(contents)", `refs/tags/${tag}`],
+                  { encoding: "utf8" }
+                ).trim();
+                if (tagBody) releaseNotes = tagBody;
+              } catch (_) {}
+            }
+
+            const installGuide = [
+              "### 多端安装包说明",
+              "- **Linux (x64)**：Debian/Ubuntu 推荐 `.deb`，其他发行版可选 `.AppImage` / `.rpm`",
+              "- **macOS (Apple Silicon M 系列)**：下载 `aarch64.dmg`",
+              "- **macOS (Intel)**：下载 `x64.dmg`",
+              "- **Windows (x64)**：推荐 `x64-setup.exe` 或 `.msi`",
+              "",
+              "> macOS 首次打开如遇未签名提示，可在终端执行 `xattr -cr /Applications/Mihomo.app` 或在「系统设置 → 隐私与安全性」点击「仍要打开」。",
+              "",
+              "也可在客户端「设置 → 内核与版本更新」中直接检查并一键下载当前平台安装包，以及在线升级 Mihomo 内核。",
+            ].join("\n");
+
+            const body = releaseNotes
+              ? `${releaseNotes}\n\n---\n\n${installGuide}`
+              : installGuide;
+
             const created = await github.rest.repos.createRelease({
               owner,
               repo,
@@ -61,18 +103,8 @@ jobs:
               name: `Mihomo Meta Desktop ${tag}`,
               draft: true,
               prerelease: false,
-              generate_release_notes: true,
-              body: [
-                "### 多端安装包说明",
-                "- **Linux (x64)**：Debian/Ubuntu 推荐 `.deb`，其他发行版可选 `.AppImage` / `.rpm`",
-                "- **macOS (Apple Silicon M 系列)**：下载 `aarch64.dmg`",
-                "- **macOS (Intel)**：下载 `x64.dmg`",
-                "- **Windows (x64)**：推荐 `x64-setup.exe` 或 `.msi`",
-                "",
-                "> macOS 首次打开如遇未签名提示，可在终端执行 `xattr -cr /Applications/Mihomo.app` 或在「系统设置 → 隐私与安全性」点击「仍要打开」。",
-                "",
-                "也可在客户端「设置 → 内核与版本更新」中直接检查并一键下载当前平台安装包，以及在线升级 Mihomo 内核。",
-              ].join("\n"),
+              generate_release_notes: !releaseNotes,
+              body,
             });
             core.setOutput("release_id", String(created.data.id));
 
@@ -99,6 +131,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

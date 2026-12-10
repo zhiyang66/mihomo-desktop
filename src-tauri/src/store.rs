@@ -113,8 +113,11 @@ pub fn copy_local_provider_file(source: &Path, sub_id: &str) -> Result<PathBuf> 
     validate_sub_id(sub_id)?;
     ensure_dirs()?;
     let dest = provider_file_path(sub_id);
-    fs::copy(source, &dest)
-        .with_context(|| format!("failed to copy local yaml from {}", source.display()))?;
+    let same_file = dest.exists() && fs::canonicalize(source).ok() == fs::canonicalize(&dest).ok();
+    if !same_file {
+        fs::copy(source, &dest)
+            .with_context(|| format!("failed to copy local yaml from {}", source.display()))?;
+    }
     Ok(dest)
 }
 

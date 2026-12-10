@@ -227,6 +227,17 @@ impl MihomoManager {
         let runtime_dir = store::runtime_dir();
         let config_path = store::mihomo_config_path();
 
+        // Reap any stale mihomo processes bound to the exact same runtime directory
+        // (e.g. left behind after crashes, SIGKILL, or dev hot-reloads) before spawning.
+        let cleaned = cleanup_stale_runtime_processes(runtime_dir.clone()).await;
+        if cleaned > 0 {
+            self.push_log(
+                "warn",
+                format!("已自动清理 {} 个残留的旧 Mihomo 内核进程", cleaned),
+            )
+            .await;
+        }
+
         *self.last_error.lock().await = None;
         self.push_log(
             "info",
@@ -252,6 +263,10 @@ impl MihomoManager {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("启动 mihomo 失败: {}", bin.display()))?;
+
+        if let Some(pid) = child.id() {
+            let _ = std::fs::write(runtime_dir.join("mihomo.pid"), pid.to_string());
+        }
 
         if let Some(stdout) = child.stdout.take() {
             let logs = self.logs.clone();
@@ -339,7 +354,9 @@ impl MihomoManager {
     async fn stop_unlocked(&self) -> Result<()> {
         let maybe_child = self.child.lock().await.take();
         if let Some(mut ch) = maybe_child {
+            #[cfg(unix)]
             let pid = ch.id();
+            let pid_file = store::runtime_dir().join("mihomo.pid");
 
             // Send graceful SIGTERM first on Unix so Mihomo cleanly restores TUN routes & DNS
             #[cfg(unix)]
@@ -354,6 +371,7 @@ impl MihomoManager {
                     let exited =
                         tokio::time::timeout(Duration::from_millis(1800), ch.wait()).await;
                     if exited.is_ok() {
+                        let _ = std::fs::remove_file(&pid_file);
                         *self.started_at.lock().await = None;
                         *self.version.lock().await = None;
                         self.push_log("info", "Mihomo 内核已停止").await;
@@ -375,6 +393,7 @@ impl MihomoManager {
                         })
                         .await;
                         let _ = tokio::time::timeout(Duration::from_millis(2000), ch.wait()).await;
+                        let _ = std::fs::remove_file(&pid_file);
                         *self.started_at.lock().await = None;
                         *self.version.lock().await = None;
                         self.push_log("info", "Mihomo 内核已停止").await;
@@ -385,6 +404,7 @@ impl MihomoManager {
 
             let _ = ch.kill().await;
             let _ = tokio::time::timeout(Duration::from_millis(1500), ch.wait()).await;
+            let _ = std::fs::remove_file(&pid_file);
             *self.started_at.lock().await = None;
             *self.version.lock().await = None;
             self.push_log("info", "Mihomo 内核已停止").await;
@@ -608,7 +628,15 @@ impl MihomoManager {
             if let Some(sid) = active_sub_id {
                 if let Some(custom_order) = cfg.settings.single_sub_group_orders.get(sid) {
                     for gname in custom_order {
-                        if proxies_map.contains_key(gname) && !group_names.contains(gname) {
+                        let is_hidden = proxies_map
+                            .get(gname)
+                            .and_then(|v| v.get("hidden"))
+                            .and_then(|h| h.as_bool())
+                            .unwrap_or(false);
+                        if proxies_map.contains_key(gname)
+                            && !is_hidden
+                            && !group_names.contains(gname)
+                        {
                             group_names.push(gname.clone());
                         }
                     }
@@ -618,6 +646,9 @@ impl MihomoManager {
 
         for (k, v) in &proxies_map {
             if k == "GLOBAL" || group_names.contains(k) {
+                continue;
+            }
+            if v.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false) {
                 continue;
             }
             if v.get("all").and_then(|a| a.as_array()).is_some() {
@@ -667,6 +698,26 @@ impl MihomoManager {
             .map(|s| (s.id.as_str(), s.name.as_str()))
             .collect();
 
+        let resolve_leaf_name = |start: &str| -> String {
+            let mut cur = start;
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..8 {
+                if !seen.insert(cur) {
+                    break;
+                }
+                let Some(next) = proxies_map
+                    .get(cur)
+                    .and_then(|o| o.get("now"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    break;
+                };
+                cur = next;
+            }
+            cur.to_string()
+        };
+
         let mut groups = Vec::new();
         for gname in group_names {
             let Some(gobj) = proxies_map.get(&gname) else {
@@ -681,6 +732,7 @@ impl MihomoManager {
                 .get("now")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let resolved_now = now.as_deref().map(&resolve_leaf_name);
 
             let all = gobj
                 .get("all")
@@ -699,7 +751,24 @@ impl MihomoManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Proxy")
                     .to_string();
-                let (delay, alive) = extract_delay_and_alive(nobj);
+                let is_group_item = nobj.and_then(|o| o.get("all")).is_some();
+                let resolved_node = if is_group_item {
+                    let leaf = resolve_leaf_name(nname);
+                    if leaf != nname { Some(leaf) } else { None }
+                } else {
+                    None
+                };
+                let (mut delay, mut alive) = extract_delay_and_alive(nobj);
+                if delay.is_none() {
+                    if let Some(ref leaf) = resolved_node {
+                        let (leaf_delay, leaf_alive) =
+                            extract_delay_and_alive(proxies_map.get(leaf.as_str()));
+                        if leaf_delay.is_some() {
+                            delay = leaf_delay;
+                            alive = leaf_alive;
+                        }
+                    }
+                }
                 let subscription_id = node_provider_map.get(nname).cloned();
                 let subscription_name = subscription_id
                     .as_deref()
@@ -713,6 +782,7 @@ impl MihomoManager {
                     alive,
                     subscription_id,
                     subscription_name,
+                    resolved_node,
                 });
             }
 
@@ -720,6 +790,7 @@ impl MihomoManager {
                 name: gname,
                 group_type,
                 now,
+                resolved_now,
                 nodes,
             });
         }
@@ -951,6 +1022,26 @@ impl MihomoManager {
         self.push_log("info", format!("已刷新 {} 个订阅提供者", updated))
             .await;
         Ok(updated)
+    }
+
+    pub async fn refresh_single_provider(&self, cfg: &AppConfig, name: &str) -> Result<bool> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(false);
+        }
+        let put_url = format!(
+            "{}/providers/proxies/{}",
+            Self::base_url(cfg),
+            urlencoding::encode(name)
+        );
+        let resp = self
+            .http
+            .put(&put_url)
+            .header("Authorization", Self::auth_header(cfg))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        Ok(resp.status().is_success())
     }
 
     pub async fn get_rule_providers(
@@ -1214,6 +1305,10 @@ impl MihomoManager {
     }
 
     pub async fn close_all_connections(&self, cfg: &AppConfig) -> Result<()> {
+        let (running, _) = self.is_running().await;
+        if !running {
+            return Ok(());
+        }
         let url = format!("{}/connections", Self::base_url(cfg));
         let resp = self
             .http
@@ -1227,6 +1322,63 @@ impl MihomoManager {
         self.push_log("info", "已断开所有活跃连接").await;
         Ok(())
     }
+
+    /// Surgically closes only active connections whose outbound chain traverses `group_name`,
+    /// leaving DIRECT and unrelated proxy groups untouched.
+    pub async fn close_connections_by_group(
+        &self,
+        cfg: &AppConfig,
+        group_name: &str,
+    ) -> Result<usize> {
+        let (running, _) = self.is_running().await;
+        if !running || group_name.trim().is_empty() {
+            return Ok(0);
+        }
+        let snap = self.get_connections(cfg).await?;
+        let target_ids: Vec<String> = snap
+            .connections
+            .into_iter()
+            .filter(|c| c.chains.iter().any(|ch| ch == group_name))
+            .map(|c| c.id)
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let base = Self::base_url(cfg);
+        let auth = Self::auth_header(cfg);
+        let mut closed = 0usize;
+        for chunk in target_ids.chunks(12) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                let http = self.http.clone();
+                let url = format!("{}/connections/{}", base, urlencoding::encode(id));
+                let auth_h = auth.clone();
+                handles.push(tokio::spawn(async move {
+                    http.delete(&url)
+                        .header("Authorization", auth_h)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false)
+                }));
+            }
+            for h in handles {
+                if matches!(h.await, Ok(true)) {
+                    closed += 1;
+                }
+            }
+        }
+        if closed > 0 {
+            self.push_log(
+                "info",
+                format!("已精准断开分组「{}」下 {} 条旧连接，立即生效新节点", group_name, closed),
+            )
+            .await;
+        }
+        Ok(closed)
+    }
 }
 
 fn detect_log_level(line: &str) -> String {
@@ -1237,6 +1389,218 @@ fn detect_log_level(line: &str) -> String {
         "warn".to_string()
     } else {
         "info".to_string()
+    }
+}
+
+async fn cleanup_stale_runtime_processes(runtime_dir: PathBuf) -> usize {
+    tokio::task::spawn_blocking(move || cleanup_stale_runtime_processes_sync(&runtime_dir))
+        .await
+        .unwrap_or(0)
+}
+
+fn cleanup_stale_runtime_processes_sync(runtime_dir: &std::path::Path) -> usize {
+    let self_pid = std::process::id();
+    let pid_file = runtime_dir.join("mihomo.pid");
+    let runtime_str = runtime_dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut stale_pids: Vec<u32> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid == self_pid {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let args: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                let is_mihomo = args.first().map(|a| {
+                    std::path::Path::new(a)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("mihomo"))
+                        .unwrap_or(false)
+                }).unwrap_or(false);
+                let same_runtime = args.windows(2).any(|w| w[0] == "-d" && w[1] == runtime_str);
+                if is_mihomo && same_runtime {
+                    stale_pids.push(pid);
+                }
+            }
+        }
+
+        if !stale_pids.is_empty() {
+            for &pid in &stale_pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+            for _ in 0..8 {
+                if stale_pids
+                    .iter()
+                    .all(|pid| !std::path::Path::new(&format!("/proc/{}", pid)).exists())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            for &pid in &stale_pids {
+                if std::path::Path::new(&format!("/proc/{}", pid)).exists() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        stale_pids.len()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut stale_pids: Vec<u32> = Vec::new();
+        let needle = format!("-d {}", runtime_str);
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,command="])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let trimmed = line.trim();
+                    let Some((pid_str, cmd)) = trimmed.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    let Ok(pid) = pid_str.trim().parse::<u32>() else {
+                        continue;
+                    };
+                    if pid == self_pid {
+                        continue;
+                    }
+                    let cmd = cmd.trim();
+                    let exe_is_mihomo = cmd
+                        .split_whitespace()
+                        .next()
+                        .and_then(|a0| std::path::Path::new(a0).file_name())
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("mihomo"))
+                        .unwrap_or(false);
+                    let matches_runtime = cmd.find(&needle).map(|idx| {
+                        let after = &cmd[idx + needle.len()..];
+                        after.is_empty() || after.starts_with(char::is_whitespace)
+                    }).unwrap_or(false);
+                    if exe_is_mihomo && matches_runtime {
+                        stale_pids.push(pid);
+                    }
+                }
+            }
+        }
+        let is_alive = |pid: u32| -> bool {
+            std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "pid="])
+                .output()
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false)
+        };
+        let mut cleaned = 0usize;
+        if !stale_pids.is_empty() {
+            let mut needs_admin: Vec<u32> = Vec::new();
+            for &pid in &stale_pids {
+                let ok = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok && is_alive(pid) {
+                    needs_admin.push(pid);
+                }
+            }
+            if !needs_admin.is_empty() {
+                let pid_list = needs_admin
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let script = format!(
+                    "do shell script \"kill -TERM {} 2>/dev/null || true\" with administrator privileges",
+                    pid_list
+                );
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .status();
+            }
+            std::thread::sleep(Duration::from_millis(350));
+            for &pid in &stale_pids {
+                if is_alive(pid) {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if !is_alive(pid) {
+                    cleaned += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        cleaned
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let escaped_dir = runtime_str.replace('\'', "''");
+        let ps_script = format!(
+            "$d='{}'; Get-CimInstance Win32_Process -Filter \"Name LIKE 'mihomo%'\" | Where-Object {{ $_.CommandLine -and $_.CommandLine.IndexOf($d, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }} | ForEach-Object {{ $_.ProcessId }}",
+            escaped_dir
+        );
+        let mut stale_pids: Vec<u32> = Vec::new();
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        if pid != self_pid && !stale_pids.contains(&pid) {
+                            stale_pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+        let mut cleaned = 0usize;
+        for pid in stale_pids {
+            if std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                cleaned += 1;
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        cleaned
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (self_pid, pid_file, runtime_str);
+        0
     }
 }
 
@@ -1316,6 +1680,12 @@ mod tests {
     port: 10002
     cipher: aes-128-gcm
     password: pass
+  - name: "US-Edge-01"
+    type: ss
+    server: 127.0.0.1
+    port: 10003
+    cipher: aes-128-gcm
+    password: pass
 "#;
         let p_src = tmp.join("p.yaml");
         std::fs::write(&p_src, sample_provider).unwrap();
@@ -1370,6 +1740,26 @@ mod tests {
         );
 
         let overview = mgr.get_proxies(&cfg).await.expect("get_proxies failed");
+        assert!(
+            !overview.groups.iter().any(|g| g.name.contains("自动优选")),
+            "hidden regional helper groups should stay hidden from top-level groups: {:?}",
+            overview.groups.iter().map(|g| &g.name).collect::<Vec<_>>()
+        );
+        let ai_group = overview
+            .groups
+            .iter()
+            .find(|g| g.name == "AI 服务")
+            .expect("AI 服务 group missing");
+        assert_eq!(
+            ai_group.nodes.first().map(|n| n.name.as_str()),
+            Some("AI 服务 · 自动优选"),
+            "AI 服务 should default to regional helper before unfiltered Auto"
+        );
+        assert_eq!(
+            ai_group.resolved_now.as_deref(),
+            Some("US-Edge-01"),
+            "AI 服务 should resolve through hidden regional helper directly to US node"
+        );
         let primary_group = overview
             .groups
             .iter()

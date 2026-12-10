@@ -18,6 +18,8 @@ export interface AppSettings {
   enableTun: boolean;
   systemProxy: boolean;
   autoStartCore: boolean;
+  launchAtLogin?: boolean;
+  autoCloseConnections?: boolean;
   testUrl: string;
   theme: ThemeMode;
   bypassDomains: string[];
@@ -115,12 +117,14 @@ export interface ProxyNodeItem {
   alive: boolean;
   subscriptionId?: string | null;
   subscriptionName?: string | null;
+  resolvedNode?: string | null;
 }
 
 export interface ProxyGroupItem {
   name: string;
   groupType: string;
   now?: string | null;
+  resolvedNow?: string | null;
   nodes: ProxyNodeItem[];
 }
 

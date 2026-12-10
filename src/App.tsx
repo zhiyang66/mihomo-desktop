@@ -106,6 +106,7 @@ export function App() {
   const [refreshingSubs, setRefreshingSubs] = useState(false);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
   const [busyTun, setBusyTun] = useState(false);
+  const [busyAutostart, setBusyAutostart] = useState(false);
 
   const proxiesRef = useRef<ProxiesOverview>(proxies);
   proxiesRef.current = proxies;
@@ -167,7 +168,11 @@ export function App() {
     );
   }, []);
 
-  const mergeConnections = useCallback((next: ConnectionsSnapshot) => {
+  const connSeqRef = useRef(0);
+
+  const mergeConnections = useCallback((next: ConnectionsSnapshot, seq?: number) => {
+    if (seq !== undefined && seq < connSeqRef.current) return;
+    if (seq !== undefined) connSeqRef.current = seq;
     const nextIds = new Set(next.connections.map((c) => c.id));
     const nowMs = Date.now();
     const newlyClosed: ClosedConnectionItem[] = [];
@@ -175,7 +180,17 @@ export function App() {
       if (!nextIds.has(id)) newlyClosed.push({ ...oldItem, closedAt: nowMs });
     }
     if (newlyClosed.length > 0) {
-      setClosedHistory((prev) => [...newlyClosed, ...prev].slice(0, 80));
+      setClosedHistory((prev) => {
+        const seen = new Set<string>();
+        const merged: ClosedConnectionItem[] = [];
+        for (const item of [...newlyClosed, ...prev]) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          merged.push(item);
+          if (merged.length >= 80) break;
+        }
+        return merged;
+      });
     }
     const nextMap = new Map<string, ConnectionItem>();
     for (const c of next.connections) nextMap.set(c.id, c);
@@ -188,13 +203,14 @@ export function App() {
       const snap = await api.getAppState();
       setState(snap);
       if (snap.core.running) {
+        const seq = ++connSeqRef.current;
         const [p, c, rp] = await Promise.all([
           api.getProxies(),
           api.getConnections(),
           api.getRuleProviders().catch(() => [] as RuleProviderItem[]),
         ]);
         setProxies(p);
-        mergeConnections(c);
+        mergeConnections(c, seq);
         setRuleProviders(rp);
       } else {
         setProxies(EMPTY_PROXIES);
@@ -219,15 +235,21 @@ export function App() {
           // Silent background check
         });
     }, 3800);
+    let disposed = false;
     let unlistenTray: (() => void) | null = null;
     if (isTauri()) {
       void listen("tray-state-updated", () => {
         void loadAll();
       }).then((fn) => {
-        unlistenTray = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenTray = fn;
+        }
       });
     }
     return () => {
+      disposed = true;
       window.clearTimeout(timer);
       window.clearTimeout(silentUpdateTimer);
       if (unlistenTray) unlistenTray();
@@ -280,9 +302,10 @@ export function App() {
     if (!state?.core.running || connPaused) return;
     let cancelled = false;
     const poll = async () => {
+      const seq = ++connSeqRef.current;
       try {
         const c = await api.getConnections();
-        if (!cancelled) mergeConnections(c);
+        if (!cancelled) mergeConnections(c, seq);
       } catch {
         // ignore
       }
@@ -393,6 +416,19 @@ export function App() {
     }
   };
 
+  const handleToggleAutostart = async (enable: boolean) => {
+    setBusyAutostart(true);
+    try {
+      const next = await api.toggleAutostart(enable);
+      setState(next);
+      notify(enable ? "已开启开机自动启动" : "已关闭开机自动启动");
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setBusyAutostart(false);
+    }
+  };
+
   const handleUpdateSettings = async (settings: AppSettings) => {
     try {
       const next = await api.updateSettings(settings);
@@ -410,7 +446,10 @@ export function App() {
   const handleToggleTheme = () => {
     if (!state) return;
     const nextTheme = state.config.settings.theme === "light" ? "dark" : "light";
-    void handleUpdateSettings({ ...state.config.settings, theme: nextTheme });
+    void api
+      .updateSettings({ ...state.config.settings, theme: nextTheme })
+      .then((next) => setState(next))
+      .catch((err) => notify(String(err), true));
   };
 
   const markNodesTesting = useCallback((names: string[], delta: 1 | -1) => {
@@ -1053,7 +1092,7 @@ export function App() {
                 setDangerDialog({
                   title: "恢复推荐内置代理分组与规则？",
                   description:
-                    "执行后将重置为客户端内置的 10 个策略分组与 28 条 MetaCubeX 规则集（保留你手动添加的非内置自定义规则）。",
+                    "执行后将重置为客户端内置的 10 个策略分组与 MetaCubeX 规则集（保留你手动添加的非内置自定义规则）。",
                   hint: "注意：你此前自定义新增或修改过的代理分组将被重置为默认配置。",
                   icon: <RotateCcw size={19} />,
                   confirmLabel: "确认恢复",
@@ -1088,6 +1127,7 @@ export function App() {
               settings={settings}
               core={state.core}
               busyTun={busyTun}
+              busyAutostart={busyAutostart}
               appUpdate={appUpdate}
               coreUpdate={coreUpdate}
               checkingAppUpdate={checkingAppUpdate}
@@ -1096,6 +1136,7 @@ export function App() {
               onUpdateSettings={(next) => void handleUpdateSettings(next)}
               onNotifyError={(msg) => notify(msg, true)}
               onToggleTun={(en) => void handleToggleTun(en)}
+              onToggleAutostart={(en) => void handleToggleAutostart(en)}
               onGrantTun={() => void handleGrantTun()}
               onCheckAppUpdate={() => void handleCheckAppUpdate(true)}
               onOpenUpdateModal={() => setUpdateModalOpen(true)}
@@ -1191,6 +1232,12 @@ export function App() {
         open={ruleModalOpen}
         initial={editingRule}
         proxyGroups={proxyGroups}
+        allowRuleSet={settings.useClientRules}
+        extraTargetNames={
+          settings.useClientRules
+            ? undefined
+            : proxies.groups.map((g) => g.name)
+        }
         onClose={() => setRuleModalOpen(false)}
         onSave={async (rule) => {
           const next = await api.saveRule(rule);

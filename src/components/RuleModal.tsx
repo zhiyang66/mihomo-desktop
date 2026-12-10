@@ -47,6 +47,8 @@ interface RuleModalProps {
   open: boolean;
   initial: CustomRule | null;
   proxyGroups: CustomProxyGroup[];
+  allowRuleSet?: boolean;
+  extraTargetNames?: string[];
   onClose: () => void;
   onSave: (rule: CustomRule) => Promise<void>;
   onRequestDelete?: (rule: CustomRule) => void;
@@ -66,6 +68,8 @@ export function RuleModal({
   open,
   initial,
   proxyGroups,
+  allowRuleSet = true,
+  extraTargetNames,
   onClose,
   onSave,
   onRequestDelete,
@@ -74,14 +78,32 @@ export function RuleModal({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const ruleTypeOptions = useMemo(
+    () =>
+      allowRuleSet
+        ? RULE_TYPE_OPTIONS
+        : RULE_TYPE_OPTIONS.filter((o) => o.value !== "RULE-SET"),
+    [allowRuleSet]
+  );
+
   const targetOptions = useMemo(() => {
-    const base = proxyGroups.map((g) => ({ value: g.name, label: g.name }));
+    const names = extraTargetNames
+      ? extraTargetNames.filter((n) => n !== "GLOBAL" && n !== "DIRECT" && n !== "REJECT")
+      : proxyGroups.map((g) => g.name);
+    const seen = new Set<string>();
+    const base = names
+      .filter((n) => {
+        if (seen.has(n)) return false;
+        seen.add(n);
+        return true;
+      })
+      .map((n) => ({ value: n, label: n }));
     return [
       ...base,
       { value: "DIRECT", label: "Direct 本地直连" },
       { value: "REJECT", label: "REJECT 拦截" },
     ];
-  }, [proxyGroups]);
+  }, [proxyGroups, extraTargetNames]);
 
   useEffect(() => {
     if (open) {
@@ -155,7 +177,7 @@ export function RuleModal({
             <SelectMenu
               ariaLabel="规则类型"
               value={draft.ruleType}
-              options={RULE_TYPE_OPTIONS}
+              options={ruleTypeOptions}
               onChange={(val) => {
                 const nextType = val as CustomRule["ruleType"];
                 const nextPayload =
@@ -166,7 +188,18 @@ export function RuleModal({
                     : draft.ruleType === "RULE-SET"
                       ? ""
                       : draft.payload;
-                setDraft({ ...draft, ruleType: nextType, payload: nextPayload });
+                const autoNoResolve =
+                  nextType === "IP-CIDR" || nextType === "GEOIP"
+                    ? true
+                    : draft.ruleType === "IP-CIDR" || draft.ruleType === "GEOIP"
+                      ? false
+                      : draft.noResolve;
+                setDraft({
+                  ...draft,
+                  ruleType: nextType,
+                  payload: nextPayload,
+                  noResolve: autoNoResolve,
+                });
               }}
             />
           </div>

@@ -51,6 +51,8 @@ let previewState: AppStateSnapshot = {
       enableTun: false,
       systemProxy: true,
       autoStartCore: true,
+      launchAtLogin: false,
+      autoCloseConnections: true,
       testUrl: "https://www.gstatic.com/generate_204",
       theme: "light",
       bypassDomains: ["localhost", "127.0.0.0/8", "10.0.0.0/8", "192.168.0.0/16"],
@@ -405,6 +407,13 @@ export const api = {
       return structuredClone(previewState);
     }
     return invoke("toggle_system_proxy", { enable });
+  },
+  async toggleAutostart(enable: boolean): Promise<AppStateSnapshot> {
+    if (!isTauri()) {
+      previewState.config.settings.launchAtLogin = enable;
+      return structuredClone(previewState);
+    }
+    return invoke("toggle_autostart", { enable });
   },
   async toggleTun(enable: boolean): Promise<AppStateSnapshot> {
     if (!isTauri()) {

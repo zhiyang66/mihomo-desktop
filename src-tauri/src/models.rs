@@ -24,6 +24,10 @@ pub struct AppSettings {
     pub system_proxy: bool,
     #[serde(default = "default_true")]
     pub auto_start_core: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub auto_close_connections: bool,
     pub test_url: String,
     pub theme: String, // "light" | "dark"
     pub bypass_domains: Vec<String>,
@@ -53,6 +57,8 @@ impl Default for AppSettings {
             enable_tun: false,
             system_proxy: false,
             auto_start_core: true,
+            launch_at_login: false,
+            auto_close_connections: true,
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             theme: "light".to_string(),
             bypass_domains: vec![
@@ -278,6 +284,33 @@ pub fn default_rules() -> Vec<CustomRule> {
             action: "AI 服务".to_string(),
             enabled: true,
             comment: "Anthropic Claude 防风控走非港原生节点".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-antigravity-daily-sandbox".to_string(),
+            rule_type: "DOMAIN".to_string(),
+            payload: "daily-cloudcode-pa.sandbox.googleapis.com".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "Antigravity Daily 沙盒通道走非港 AI 线路".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-antigravity-autopush-sandbox".to_string(),
+            rule_type: "DOMAIN".to_string(),
+            payload: "autopush-cloudcode-pa.sandbox.googleapis.com".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "Antigravity Autopush 沙盒通道走非港 AI 线路".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-vertex-ai".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "aiplatform.googleapis.com".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "Google Vertex AI / Gemini Enterprise 平台走非港 AI 线路".to_string(),
             no_resolve: false,
         },
         CustomRule {
@@ -574,6 +607,8 @@ pub struct ProxyNodeItem {
     pub subscription_id: Option<String>,
     #[serde(default)]
     pub subscription_name: Option<String>,
+    #[serde(default)]
+    pub resolved_node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +617,8 @@ pub struct ProxyGroupItem {
     pub name: String,
     pub group_type: String,
     pub now: Option<String>,
+    #[serde(default)]
+    pub resolved_now: Option<String>,
     pub nodes: Vec<ProxyNodeItem>,
 }
 

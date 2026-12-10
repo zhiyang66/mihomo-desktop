@@ -1,6 +1,6 @@
 [package]
 name = "kaze"
-version = "1.0.0"
+version = "1.0.1"
 description = "Lightweight cross-platform desktop client powered by Mihomo"
 authors = ["zhiyang"]
 edition = "2021"
@@ -26,6 +26,7 @@ anyhow = "1"
 urlencoding = "2"
 flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+regex = "1"
 
 [profile.release]
 panic = "abort"

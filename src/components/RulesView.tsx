@@ -155,6 +155,9 @@ export function RulesView({
     };
   }, [useClientRules, selectedSubId]);
 
+  const onReorderGroupsRef = useRef(onReorderGroups);
+  onReorderGroupsRef.current = onReorderGroups;
+
   // Pointer-event custom drag sorting for 4-column proxy group cards
   useEffect(() => {
     if (!drag) return;
@@ -200,7 +203,7 @@ export function RulesView({
             const copy = [...ids];
             const [item] = copy.splice(from, 1);
             copy.splice(to, 0, item);
-            onReorderGroups(copy);
+            onReorderGroupsRef.current(copy);
           }
         }
       }
@@ -216,7 +219,7 @@ export function RulesView({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, [Boolean(drag), onReorderGroups]);
+  }, [Boolean(drag)]);
 
   const providerMap = useMemo(
     () => new Map(ruleProviders.map((p) => [p.name, p])),
@@ -276,6 +279,39 @@ export function RulesView({
       return true;
     });
   }, [rules, ruleTab, searchQuery]);
+
+  const singleSubGroupNameSet = useMemo(
+    () => new Set((inspection?.groups || []).map((g) => g.name)),
+    [inspection]
+  );
+
+  const singleSubPinnedRules = useMemo(() => {
+    return rules.filter((r) => {
+      if (r.id.startsWith("builtin-") || r.ruleType === "RULE-SET") return false;
+      return (
+        r.action === "DIRECT" ||
+        r.action === "REJECT" ||
+        singleSubGroupNameSet.has(r.action)
+      );
+    });
+  }, [rules, singleSubGroupNameSet]);
+
+  const filteredSinglePinnedRules = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return singleSubPinnedRules.filter((r) => {
+      if (!matchesRuleTab(r.ruleType)) return false;
+      if (
+        q &&
+        !r.payload.toLowerCase().includes(q) &&
+        !r.action.toLowerCase().includes(q) &&
+        !r.comment.toLowerCase().includes(q) &&
+        !r.ruleType.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [singleSubPinnedRules, ruleTab, searchQuery]);
 
   const inspectedRules = useMemo(() => {
     const list = inspection?.rules || [];
@@ -403,7 +439,7 @@ export function RulesView({
               </div>
             </div>
             <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
-              未开启多合一模式时，切换订阅将同步展示该订阅自带的代理分组与分流规则
+              未开启多合一模式时，采用所选订阅自带分组与规则，并自动置顶你的自定义规则
             </span>
           </div>
 
@@ -445,7 +481,7 @@ export function RulesView({
                 type="button"
                 className="btn btn-secondary"
                 onClick={onApplyBuiltinRuleset}
-                title="一键应用内置 10 组策略分组与 28 条 MetaCubeX .mrs 分流规则"
+                title="一键应用内置 10 组策略分组与 MetaCubeX .mrs 分流规则"
               >
                 <RotateCcw size={14} style={{ color: "var(--text-sub)" }} />
                 <span>恢复推荐内置规则</span>
@@ -675,25 +711,32 @@ export function RulesView({
             >
               {t.label}
               {t.id === "ALL"
-                ? ` (${useClientRules ? rules.length : inspection?.totalRules ?? 0})`
+                ? ` (${
+                    useClientRules
+                      ? rules.length
+                      : (inspection?.totalRules ?? 0) + singleSubPinnedRules.length
+                  })`
                 : ""}
             </button>
           ))}
         </div>
 
-        {useClientRules && (
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            {totalEffectiveRuleCount > rules.length && (
-              <span className="badge badge-primary mono">
-                实际生效 {totalEffectiveRuleCount.toLocaleString()} 条域名/IP
-              </span>
-            )}
-            <button type="button" className="btn btn-primary" onClick={onCreateRule}>
-              <Plus size={15} />
-              <span>新增规则</span>
-            </button>
-          </div>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {useClientRules && totalEffectiveRuleCount > rules.length && (
+            <span className="badge badge-primary mono">
+              实际生效 {totalEffectiveRuleCount.toLocaleString()} 条域名/IP
+            </span>
+          )}
+          {!useClientRules && singleSubPinnedRules.length > 0 && (
+            <span className="badge badge-primary mono">
+              置顶自定义 {singleSubPinnedRules.filter((r) => r.enabled).length} 条
+            </span>
+          )}
+          <button type="button" className="btn btn-primary" onClick={onCreateRule}>
+            <Plus size={15} />
+            <span>新增规则</span>
+          </button>
+        </div>
       </section>
 
       {/* Section 5: Separate Rules Table Card (Stitch 05_rules exact) */}
@@ -822,7 +865,7 @@ export function RulesView({
                     </tr>
                   )}
                 </>
-              ) : inspectedRules.length === 0 ? (
+              ) : filteredSinglePinnedRules.length === 0 && inspectedRules.length === 0 ? (
                 <tr>
                   <td
                     colSpan={5}
@@ -837,36 +880,93 @@ export function RulesView({
                   </td>
                 </tr>
               ) : (
-                inspectedRules.map((ir, idx) => (
-                  <tr key={`${ir.ruleType}-${ir.payload}-${idx}`}>
-                    <td>
-                      <span
-                        className={`tag-square mono ${
-                          ir.ruleType === "MATCH" ? "badge-primary" : "badge-neutral"
-                        }`}
-                      >
-                        {ir.ruleType}
-                      </span>
-                    </td>
-                    <td className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                      {ir.payload}
-                    </td>
-                    <td>{renderTargetCell(ir.target)}</td>
-                    <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
-                      订阅自带分流规则
-                    </td>
-                    <td
-                      className="mono"
-                      style={{
-                        textAlign: "right",
-                        fontSize: 11,
-                        color: "var(--text-sub)",
-                      }}
+                <>
+                  {filteredSinglePinnedRules.map((r) => (
+                    <tr
+                      key={`pinned-${r.id}`}
+                      className="clickable-row"
+                      style={{ opacity: r.enabled ? 1 : 0.52 }}
+                      onClick={() => onEditRule(r)}
+                      title={`${r.ruleType},${r.payload},${r.action}${r.noResolve ? ",no-resolve" : ""}`}
                     >
-                      只读
-                    </td>
-                  </tr>
-                ))
+                      <td>
+                        <span className="tag-square badge-primary mono">
+                          {r.ruleType}
+                        </span>
+                      </td>
+                      <td>
+                        <span
+                          className="mono"
+                          style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}
+                        >
+                          {r.payload}
+                        </span>
+                        <span
+                          className="tag-square badge-primary"
+                          style={{ marginLeft: 8, fontSize: 10.5 }}
+                        >
+                          自定义置顶
+                        </span>
+                        {r.noResolve && (
+                          <span
+                            className="tag-square badge-neutral mono"
+                            style={{ marginLeft: 6, fontSize: 10.5 }}
+                          >
+                            no-resolve
+                          </span>
+                        )}
+                      </td>
+                      <td>{renderTargetCell(r.action)}</td>
+                      <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
+                        {r.comment || "自定义置顶规则（单订阅模式下依然优先）"}
+                      </td>
+                      <td
+                        style={{ textAlign: "right" }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={r.enabled}
+                          className="switch sm"
+                          onClick={() => onToggleRule(r.id, !r.enabled)}
+                        >
+                          <span className="switch-thumb" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {inspectedRules.map((ir, idx) => (
+                    <tr key={`${ir.ruleType}-${ir.payload}-${idx}`}>
+                      <td>
+                        <span
+                          className={`tag-square mono ${
+                            ir.ruleType === "MATCH" ? "badge-primary" : "badge-neutral"
+                          }`}
+                        >
+                          {ir.ruleType}
+                        </span>
+                      </td>
+                      <td className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
+                        {ir.payload}
+                      </td>
+                      <td>{renderTargetCell(ir.target)}</td>
+                      <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
+                        订阅自带分流规则
+                      </td>
+                      <td
+                        className="mono"
+                        style={{
+                          textAlign: "right",
+                          fontSize: 11,
+                          color: "var(--text-sub)",
+                        }}
+                      >
+                        只读
+                      </td>
+                    </tr>
+                  ))}
+                </>
               )}
             </tbody>
           </table>

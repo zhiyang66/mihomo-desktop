@@ -200,6 +200,56 @@ fn insert(map: &mut Mapping, k: &str, v: Value) {
     map.insert(y_str(k), v);
 }
 
+fn normalize_rule_line(line: &str) -> String {
+    line.split(',')
+        .map(|part| part.trim())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Checks cached provider YAML files to determine whether at least one real (non-info)
+/// proxy node matches `filter_pattern`. Prevents emitting an empty hidden url-test helper
+/// that Mihomo would turn into `COMPATIBLE` (DIRECT), causing silent proxy bypass.
+fn cached_providers_match_filter(
+    runtime_dir: &Path,
+    provider_ids: &[String],
+    filter_pattern: &str,
+) -> bool {
+    let Ok(filter_re) = regex::Regex::new(filter_pattern) else {
+        return false;
+    };
+    let exclude_re = regex::Regex::new(EXCLUDE_INFO_REGEX).ok();
+
+    for pid in provider_ids {
+        let p = runtime_dir.join("providers").join(format!("{}.yaml", pid));
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(Value::Mapping(map)) = serde_yaml::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(Value::Sequence(proxies)) = map.get(&y_str("proxies")) else {
+            continue;
+        };
+        for item in proxies {
+            let Some(name) = item
+                .as_mapping()
+                .and_then(|m| m.get(&y_str("name")))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if exclude_re.as_ref().map(|re| re.is_match(name)).unwrap_or(false) {
+                continue;
+            }
+            if filter_re.is_match(name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     let s = &cfg.settings;
     insert(root, "mixed-port", y_u64(s.mixed_port as u64));
@@ -227,13 +277,29 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     insert(&mut profile, "store-fake-ip", y_bool(true));
     insert(root, "profile", Value::Mapping(profile));
 
-    // DNS configuration
+    // DNS configuration (universal across arbitrary subscriptions, supports subscription hosts & Fake-IP)
     let mut fake_ip_filter = vec![
         y_str("*.lan"),
         y_str("*.local"),
+        y_str("+.lan"),
+        y_str("+.local"),
         y_str("localhost.ptlogin2.qq.com"),
         y_str("+.msftconnecttest.com"),
         y_str("+.msftncsi.com"),
+        y_str("time.*.com"),
+        y_str("time.*.gov"),
+        y_str("time.*.edu.cn"),
+        y_str("time.*.apple.com"),
+        y_str("ntp.*.com"),
+        y_str("*.ntp.org.cn"),
+        y_str("+.pool.ntp.org"),
+        y_str("stun.*.*"),
+        y_str("stun.*.*.*"),
+        y_str("+.stun.*.*"),
+        y_str("+.stun.*.*.*"),
+        y_str("+.stun.*.*.*.*"),
+        y_str("lens.l.google.com"),
+        y_str("proxy.golang.org"),
     ];
     for r in cfg.rules.iter().filter(|r| r.enabled && r.action == "DIRECT") {
         let p = r.payload.trim();
@@ -250,6 +316,8 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     let mut dns = Mapping::new();
     insert(&mut dns, "enable", y_bool(true));
     insert(&mut dns, "ipv6", y_bool(s.ipv6));
+    insert(&mut dns, "use-hosts", y_bool(true));
+    insert(&mut dns, "use-system-hosts", y_bool(true));
     insert(
         &mut dns,
         "enhanced-mode",
@@ -264,12 +332,43 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     );
     insert(
         &mut dns,
+        "proxy-server-nameserver",
+        y_seq(vec![
+            y_str("https://doh.pub/dns-query"),
+            y_str("https://dns.alidns.com/dns-query"),
+            y_str("223.5.5.5"),
+            y_str("119.29.29.29"),
+        ]),
+    );
+    insert(
+        &mut dns,
         "nameserver",
         y_seq(vec![
             y_str("https://doh.pub/dns-query"),
             y_str("https://dns.alidns.com/dns-query"),
         ]),
     );
+    // In redir-host mode (Fake-IP disabled), add overseas DoH fallback with respect-rules so
+    // overseas domains resolve without GFW poisoning while proxy-server-nameserver stays direct.
+    if !s.dns_fake_ip {
+        insert(&mut dns, "respect-rules", y_bool(true));
+        insert(
+            &mut dns,
+            "fallback",
+            y_seq(vec![
+                y_str("https://1.1.1.1/dns-query"),
+                y_str("https://8.8.8.8/dns-query"),
+            ]),
+        );
+        let mut fb_filter = Mapping::new();
+        insert(&mut fb_filter, "geoip", y_bool(false));
+        insert(
+            &mut fb_filter,
+            "ipcidr",
+            y_seq(vec![y_str("240.0.0.0/4"), y_str("0.0.0.0/32")]),
+        );
+        insert(&mut dns, "fallback-filter", Value::Mapping(fb_filter));
+    }
     insert(root, "dns", Value::Mapping(dns));
 
     // TUN configuration
@@ -338,8 +437,13 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             if cached.is_file() {
                 if let Ok(raw) = fs::read_to_string(&cached) {
                     if let Ok(Value::Mapping(mut sub_map)) = serde_yaml::from_str::<Value>(&raw) {
-                        // Only enter single-sub exclusive mode when subscription carries its own proxy-groups
-                        if sub_map.contains_key(&y_str("proxy-groups")) {
+                        // Only enter single-sub exclusive mode when subscription carries non-empty proxy-groups
+                        let has_sub_groups = sub_map
+                            .get(&y_str("proxy-groups"))
+                            .and_then(|v| v.as_sequence())
+                            .map(|s| !s.is_empty())
+                            .unwrap_or(false);
+                        if has_sub_groups {
                             // Strip upstream ports & controller keys to prevent local port collisions
                             for conflict_key in [
                                 "port",
@@ -352,6 +456,86 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
                                 sub_map.remove(&y_str(conflict_key));
                             }
                             build_base_settings(&mut sub_map, cfg);
+
+                            // Preserve user's custom (non-builtin) rules at the top of single-sub rules
+                            // when targeting DIRECT, REJECT, or a valid group present in this subscription.
+                            let sub_group_names: HashSet<String> = sub_map
+                                .get(&y_str("proxy-groups"))
+                                .and_then(|v| v.as_sequence())
+                                .map(|seq| {
+                                    seq.iter()
+                                        .filter_map(|g| {
+                                            g.as_mapping()
+                                                .and_then(|m| m.get(&y_str("name")))
+                                                .and_then(|n| n.as_str())
+                                                .map(|s| s.to_string())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            let has_geoip = runtime_dir.join("geoip.metadb").exists()
+                                || runtime_dir.join("Country.mmdb").exists();
+                            let has_geosite = runtime_dir.join("geosite.dat").exists()
+                                || runtime_dir.join("GEOSITE.dat").exists();
+
+                            let mut custom_prefix: Vec<Value> = Vec::new();
+                            let mut seen_prefix: HashSet<String> = HashSet::new();
+                            for r in cfg
+                                .rules
+                                .iter()
+                                .filter(|r| r.enabled && !r.id.starts_with("builtin-"))
+                            {
+                                let payload = r.payload.trim();
+                                if payload.is_empty() || r.rule_type == "RULE-SET" {
+                                    continue;
+                                }
+                                if r.rule_type == "GEOIP" && !has_geoip {
+                                    continue;
+                                }
+                                if r.rule_type == "GEOSITE" && !has_geosite {
+                                    continue;
+                                }
+                                let action = r.action.trim();
+                                let valid_target = action == "DIRECT"
+                                    || action == "REJECT"
+                                    || sub_group_names.contains(action);
+                                if !valid_target {
+                                    continue;
+                                }
+                                let is_ip = matches!(
+                                    r.rule_type.as_str(),
+                                    "IP-CIDR" | "IP-CIDR6" | "GEOIP"
+                                );
+                                let line = if is_ip && r.no_resolve {
+                                    format!("{},{},{},no-resolve", r.rule_type, payload, action)
+                                } else {
+                                    format!("{},{},{}", r.rule_type, payload, action)
+                                };
+                                let norm = normalize_rule_line(&line);
+                                if seen_prefix.insert(norm) {
+                                    custom_prefix.push(y_str(&line));
+                                }
+                            }
+
+                            if !custom_prefix.is_empty() {
+                                let existing_rules = sub_map
+                                    .get(&y_str("rules"))
+                                    .and_then(|v| v.as_sequence())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for item in existing_rules {
+                                    let dup = item
+                                        .as_str()
+                                        .map(|s| seen_prefix.contains(&normalize_rule_line(s)))
+                                        .unwrap_or(false);
+                                    if !dup {
+                                        custom_prefix.push(item);
+                                    }
+                                }
+                                insert(&mut sub_map, "rules", y_seq(custom_prefix));
+                            }
+
                             return serde_yaml::to_string(&Value::Mapping(sub_map))
                                 .context("failed to serialize single-sub Mihomo YAML");
                         }
@@ -395,7 +579,11 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             let src = Path::new(sub.url.trim());
             let cached = runtime_dir.join("providers").join(format!("{}.yaml", sub.id));
             if src.is_file() {
-                let _ = fs::copy(src, &cached);
+                let same_file = cached.exists()
+                    && fs::canonicalize(src).ok() == fs::canonicalize(&cached).ok();
+                if !same_file {
+                    let _ = fs::copy(src, &cached);
+                }
             }
             if !cached.exists() {
                 continue;
@@ -448,6 +636,27 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
         insert(&mut root, "proxy-providers", Value::Mapping(providers));
     }
 
+    // Merge top-level `hosts:` from every enabled subscription's cached YAML so any
+    // subscription using custom host aliases for its proxy servers resolves cleanly in Mode A.
+    let mut merged_hosts = Mapping::new();
+    for sid in &all_ids {
+        let p = runtime_dir.join("providers").join(format!("{}.yaml", sid));
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(Value::Mapping(sub_yaml)) = serde_yaml::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(Value::Mapping(hmap)) = sub_yaml.get(&y_str("hosts")) {
+            for (k, v) in hmap {
+                merged_hosts.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    if !merged_hosts.is_empty() {
+        insert(&mut root, "hosts", Value::Mapping(merged_hosts));
+    }
+
     let effective_groups = if cfg.proxy_groups.is_empty() && !all_ids.is_empty() {
         crate::models::default_proxy_groups()
     } else {
@@ -494,6 +703,10 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             .map(|g| g.name.clone())
             .collect();
 
+        let user_group_names: HashSet<&str> =
+            effective_groups.iter().map(|g| g.name.as_str()).collect();
+        let mut hidden_auto_groups: Vec<Value> = Vec::new();
+
         for cg in &effective_groups {
             let mut g = Mapping::new();
             insert(&mut g, "name", y_str(&cg.name));
@@ -517,21 +730,23 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
                 continue;
             }
 
-            let selected_providers: Vec<Value> = if cg.subscription_ids.is_empty() {
-                all_ids.iter().map(|i| y_str(i)).collect()
+            let selected_provider_ids: Vec<String> = if cg.subscription_ids.is_empty() {
+                all_ids.clone()
             } else {
-                let matched: Vec<Value> = cg
+                let matched: Vec<String> = cg
                     .subscription_ids
                     .iter()
                     .filter(|id| enabled_set.contains(id.as_str()))
-                    .map(|i| y_str(i))
+                    .cloned()
                     .collect();
                 if matched.is_empty() {
-                    all_ids.iter().map(|i| y_str(i)).collect()
+                    all_ids.clone()
                 } else {
                     matched
                 }
             };
+            let selected_providers: Vec<Value> =
+                selected_provider_ids.iter().map(|i| y_str(i)).collect();
 
             if gtype == "fallback" && has_both_roles && cg.subscription_ids.is_empty() && cg.filter.trim().is_empty() {
                 // Multi-subscription failover: primary pool first, backup pool second
@@ -547,6 +762,45 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
                     if prefer_direct {
                         p_refs.push(y_str("DIRECT"));
                     }
+
+                    // For region-filtered select groups (e.g. AI 服务 excluding HK), only create and
+                    // prepend a hidden matching url-test helper when cached providers actually have
+                    // >= 1 matching node; otherwise fall back safely to global Auto 自动测速 so
+                    // empty filters never collapse into Mihomo COMPATIBLE (DIRECT).
+                    let filter_trimmed = cg.filter.trim();
+                    if !filter_trimmed.is_empty()
+                        && cached_providers_match_filter(
+                            runtime_dir,
+                            &selected_provider_ids,
+                            filter_trimmed,
+                        )
+                    {
+                        let helper_name = format!("{} · 自动优选", cg.name);
+                        if !user_group_names.contains(helper_name.as_str())
+                            && !valid_group_names.contains(&helper_name)
+                        {
+                            let mut hg = Mapping::new();
+                            insert(&mut hg, "name", y_str(&helper_name));
+                            insert(&mut hg, "type", y_str("url-test"));
+                            insert(&mut hg, "hidden", y_bool(true));
+                            insert(&mut hg, "use", y_seq(selected_providers.clone()));
+                            insert(&mut hg, "filter", y_str(filter_trimmed));
+                            insert(&mut hg, "exclude-filter", y_str(EXCLUDE_INFO_REGEX));
+                            let turl = if cg.test_url.trim().is_empty() {
+                                &s.test_url
+                            } else {
+                                cg.test_url.trim()
+                            };
+                            insert(&mut hg, "url", y_str(turl));
+                            insert(&mut hg, "interval", y_u64(cg.interval.max(30)));
+                            insert(&mut hg, "tolerance", y_u64(50));
+                            insert(&mut hg, "lazy", y_bool(false));
+                            hidden_auto_groups.push(Value::Mapping(hg));
+                            valid_group_names.insert(helper_name.clone());
+                            p_refs.push(y_str(&helper_name));
+                        }
+                    }
+
                     for cname in &auto_child_names {
                         if cname != &cg.name {
                             p_refs.push(y_str(cname));
@@ -582,11 +836,12 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             groups.push(Value::Mapping(g));
         }
 
-        // Put user's custom groups ahead of auxiliary 主力自动/备用自动
+        // Put user's custom groups ahead of auxiliary 主力自动/备用自动 & hidden regional auto-helpers
         if has_both_roles && groups.len() > 2 {
             let aux = groups.drain(0..2).collect::<Vec<_>>();
             groups.extend(aux);
         }
+        groups.extend(hidden_auto_groups);
     }
 
     if !groups.is_empty() {
@@ -655,7 +910,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
                 && BUILTIN_RULE_SETS
                     .iter()
                     .any(|sp| sp.name == payload && sp.behavior == "ipcidr"));
-        let line = if is_ip_or_ipset && (r.no_resolve || r.rule_type.starts_with("IP-CIDR")) {
+        let line = if is_ip_or_ipset && r.no_resolve {
             format!("{},{},{},no-resolve", r.rule_type, payload, target)
         } else {
             format!("{},{},{}", r.rule_type, payload, target)
@@ -903,6 +1158,134 @@ mod tests {
             "empty-sub mihomo -t failed!\nstdout:\n{}\nstderr:\n{}",
             stdout,
             stderr
+        );
+    }
+
+    #[test]
+    fn single_sub_preserves_custom_direct_rules_and_ai_uses_regional_helper() {
+        let tmp = std::env::temp_dir().join(format!("kaze_test_single_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("providers")).unwrap();
+
+        let sub_yaml = r#"hosts:
+  relay-alias.example.internal: 127.0.0.1
+proxies:
+  - name: "HK-01"
+    type: ss
+    server: relay-alias.example.internal
+    port: 10001
+    cipher: aes-128-gcm
+    password: pass
+  - name: "US-01"
+    type: ss
+    server: relay-alias.example.internal
+    port: 10002
+    cipher: aes-128-gcm
+    password: pass
+proxy-groups:
+  - name: "Final"
+    type: select
+    proxies: ["HK-01", "US-01", "DIRECT"]
+rules:
+  - MATCH,Final
+"#;
+        let sub_id = "sub-single-test";
+        let cached = tmp.join("providers").join(format!("{}.yaml", sub_id));
+        fs::write(&cached, sub_yaml).unwrap();
+
+        // 1. Single-sub mode preserves user custom DIRECT rule (cloudonward.net) while ignoring builtin multi-sub rules
+        let mut cfg = AppConfig::default();
+        cfg.settings.use_client_rules = false;
+        cfg.settings.active_single_sub_id = Some(sub_id.into());
+        cfg.subscriptions.push(Subscription {
+            id: sub_id.into(),
+            name: "测试单订阅".into(),
+            kind: "file".into(),
+            url: cached.display().to_string(),
+            role: "primary".into(),
+            enabled: true,
+            interval: 3600,
+            prefix: String::new(),
+            updated_at: None,
+        });
+
+        let single_out = generate_mihomo_yaml(&cfg, &tmp).unwrap();
+        let idx_custom = single_out
+            .find("DOMAIN-SUFFIX,cloudonward.net,DIRECT")
+            .expect("custom DIRECT rule missing in single-sub mode");
+        let idx_match = single_out
+            .find("MATCH,Final")
+            .expect("MATCH,Final missing in single-sub mode");
+        assert!(idx_custom < idx_match, "custom rule must precede MATCH");
+        assert!(
+            !single_out.contains("RULE-SET,ai-intl"),
+            "builtin multi-sub rule-set should not leak into single-sub mode"
+        );
+
+        let cfg_path = tmp.join("single.yaml");
+        fs::write(&cfg_path, &single_out).unwrap();
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(crate::mihomo::MihomoManager::target_sidecar_name());
+        let check_single = Command::new(&bin)
+            .args(["-t", "-d"])
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&cfg_path)
+            .output()
+            .expect("failed to execute mihomo -t");
+        assert!(
+            check_single.status.success(),
+            "single-sub mihomo -t failed:\n{}",
+            String::from_utf8_lossy(&check_single.stdout)
+        );
+
+        // 2. Multi-sub mode places regional hidden helper first in AI 服务 when US nodes exist
+        //    AND merges subscription-level `hosts:` with `use-hosts: true` & `proxy-server-nameserver`.
+        cfg.settings.use_client_rules = true;
+        let multi_out = generate_mihomo_yaml(&cfg, &tmp).unwrap();
+        assert!(multi_out.contains("AI 服务 · 自动优选"));
+        assert!(multi_out.contains("daily-cloudcode-pa.sandbox.googleapis.com,AI 服务"));
+        assert!(multi_out.contains("aiplatform.googleapis.com,AI 服务"));
+        assert!(
+            multi_out.contains("relay-alias.example.internal"),
+            "Mode A must merge subscription hosts into root config"
+        );
+        assert!(multi_out.contains("use-hosts: true"));
+        assert!(multi_out.contains("proxy-server-nameserver:"));
+
+        // 3. When subscription has ONLY HK nodes (0 matching AI 服务 filter), helper must be skipped
+        //    so AI 服务 never falls into COMPATIBLE (DIRECT).
+        let hk_only_yaml = r#"proxies:
+  - name: "HK-Only-01"
+    type: ss
+    server: 127.0.0.1
+    port: 10001
+    cipher: aes-128-gcm
+    password: pass
+"#;
+        fs::write(&cached, hk_only_yaml).unwrap();
+        let hk_multi_out = generate_mihomo_yaml(&cfg, &tmp).unwrap();
+        assert!(
+            !hk_multi_out.contains("AI 服务 · 自动优选"),
+            "AI helper must be omitted when 0 nodes match filter"
+        );
+        // Restore mixed yaml for mihomo -t validation of multi_out
+        fs::write(&cached, sub_yaml).unwrap();
+
+        let multi_path = tmp.join("multi.yaml");
+        fs::write(&multi_path, &multi_out).unwrap();
+        let check_multi = Command::new(&bin)
+            .args(["-t", "-d"])
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&multi_path)
+            .output()
+            .expect("failed to execute mihomo -t");
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            check_multi.status.success(),
+            "multi-sub mihomo -t failed:\n{}",
+            String::from_utf8_lossy(&check_multi.stdout)
         );
     }
 }

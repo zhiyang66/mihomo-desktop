@@ -1316,20 +1316,105 @@
   color: var(--on-primary-tint);
 }
 
+.conn-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--surface-low);
+  border-bottom: 1px solid var(--border);
+}
+
+.conn-filter-left,
+.conn-filter-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.conn-sort-label {
+  font-size: 12px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.conn-noise-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  color: var(--text-sub);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.conn-noise-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.conn-noise-btn.active {
+  background: var(--primary-tint);
+  border-color: rgba(29, 111, 232, 0.28);
+  color: var(--on-primary-tint);
+}
+
+[data-theme="dark"] .conn-noise-btn.active {
+  border-color: rgba(174, 198, 255, 0.36);
+}
+
 .conn-cell-host {
-  max-width: 230px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.conn-cell-chain {
+.conn-cell-rule {
+  font-size: 11px;
+  color: var(--text-sub);
+  max-width: 190px;
   display: inline-block;
-  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.conn-outbound-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 260px;
+}
+
+.conn-node-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  vertical-align: bottom;
+}
+
+.conn-chain-path {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- Connections & Rules Tables (Stitch 04 & 05 1:1) ---------- */
@@ -1339,7 +1424,7 @@
 }
 
 .table-scroll.tall {
-  max-height: calc(100vh - 236px);
+  max-height: calc(100vh - 280px);
 }
 
 .data-table {

@@ -52,22 +52,22 @@ function matchRegion(name: string, region: string): boolean {
   const u = name.toUpperCase();
   switch (region) {
     case "香港":
-      return name.includes("香港") || /\bHK\b|HK-|🇭🇰/.test(u);
+      return name.includes("香港") || /(?:^|[^A-Z])HK(?:\d|-|\b)|🇭🇰/.test(u);
     case "台湾":
       return (
         name.includes("台湾") ||
         name.includes("台北") ||
         name.includes("新北") ||
-        /\bTW\b|TW-|🇹🇼/.test(u)
+        /(?:^|[^A-Z])TW(?:\d|-|\b)|🇹🇼/.test(u)
       );
     case "新加坡":
-      return name.includes("新加坡") || name.includes("狮城") || /\bSG\b|SG-|🇸🇬/.test(u);
+      return name.includes("新加坡") || name.includes("狮城") || /(?:^|[^A-Z])SG(?:\d|-|\b)|🇸🇬/.test(u);
     case "日本":
       return (
         name.includes("日本") ||
         name.includes("东京") ||
         name.includes("大阪") ||
-        /\bJP\b|JP-|🇯🇵/.test(u)
+        /(?:^|[^A-Z])JP(?:\d|-|\b)|🇯🇵/.test(u)
       );
     case "美国":
       return (
@@ -75,7 +75,7 @@ function matchRegion(name: string, region: string): boolean {
         name.includes("洛杉矶") ||
         name.includes("硅谷") ||
         name.includes("圣何塞") ||
-        /\bUS\b|US-|🇺🇸/.test(u)
+        /(?:^|[^A-Z])US(?:\d|-|\b)|🇺🇸/.test(u)
       );
     default:
       return true;
@@ -208,20 +208,21 @@ export function HomeView({
     for (const g of proxies.groups) {
       for (const n of g.nodes) if (!nmap.has(n.name)) nmap.set(n.name, n);
     }
-    let cur = mainGroup.now || "";
+    let cur = mainGroup.resolvedNow || mainGroup.now || "";
     const seen = new Set<string>();
-    while (cur && gmap.has(cur) && !seen.has(cur)) {
+    while (cur && !seen.has(cur)) {
       seen.add(cur);
-      const next = gmap.get(cur)?.now;
-      if (!next) break;
+      const next = gmap.get(cur)?.resolvedNow || gmap.get(cur)?.now || nmap.get(cur)?.resolvedNode;
+      if (!next || next === cur) break;
       cur = next;
     }
     const name = cur || "DIRECT";
     const leaf = nmap.get(name);
+    const directCard = mainGroup.now ? nmap.get(mainGroup.now) : undefined;
     return {
       name,
-      nodeType: leaf?.nodeType || "Direct",
-      delay: leaf?.delay ?? null,
+      nodeType: leaf?.nodeType || directCard?.nodeType || "Direct",
+      delay: leaf?.delay ?? directCard?.delay ?? null,
     };
   }, [settings.mode, hasSubscriptions, subscriptions.length, proxies.groups, mainGroup]);
 

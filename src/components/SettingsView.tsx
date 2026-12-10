@@ -13,6 +13,7 @@ interface SettingsViewProps {
   settings: AppSettings;
   core: CoreStatus;
   busyTun: boolean;
+  busyAutostart: boolean;
   appUpdate: AppUpdateInfo | null;
   coreUpdate: CoreUpdateInfo | null;
   checkingAppUpdate: boolean;
@@ -21,6 +22,7 @@ interface SettingsViewProps {
   onUpdateSettings: (next: AppSettings) => void;
   onNotifyError: (msg: string) => void;
   onToggleTun: (enable: boolean) => void;
+  onToggleAutostart: (enable: boolean) => void;
   onGrantTun: () => void;
   onCheckAppUpdate: () => void;
   onOpenUpdateModal: () => void;
@@ -37,6 +39,7 @@ export function SettingsView({
   settings,
   core,
   busyTun,
+  busyAutostart,
   appUpdate,
   coreUpdate,
   checkingAppUpdate,
@@ -45,6 +48,7 @@ export function SettingsView({
   onUpdateSettings,
   onNotifyError,
   onToggleTun,
+  onToggleAutostart,
   onGrantTun,
   onCheckAppUpdate,
   onOpenUpdateModal,
@@ -100,7 +104,7 @@ export function SettingsView({
               开启后将统一使用客户端自定义的分组与分流规则，支持同时合并多个订阅节点并自动测速切换有效节点（覆盖订阅自带规则）。
             </span>
             <span className="setting-warn-inline">
-              注意：关闭此开关后将完全沿用单个订阅自带的分组与规则，此时无法同时启用多个订阅。
+              注意：关闭此开关后将沿用单个订阅自带的分组与规则（你在规则页手动添加的自定义规则仍会置顶生效），且无法同时启用多个订阅。
             </span>
           </div>
           <button
@@ -205,6 +209,39 @@ export function SettingsView({
           </button>
         </div>
 
+        <div
+          className="setting-row"
+          style={{ cursor: "pointer" }}
+          onClick={() =>
+            onUpdateSettings({
+              ...settings,
+              autoCloseConnections: !(settings.autoCloseConnections ?? true),
+            })
+          }
+        >
+          <div className="setting-info">
+            <div className="setting-title">策略/规则变更时自动断开旧连接</div>
+            <div className="setting-desc">
+              切换节点时仅精准断开该分组的旧连接（不影响直连与其它分组）；切换代理模式、多合一开关或改规则时清理旧连接，避免长连接停留在旧线路
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.autoCloseConnections ?? true}
+            className="switch"
+            onClick={(e) => {
+              e.stopPropagation();
+              onUpdateSettings({
+                ...settings,
+                autoCloseConnections: !(settings.autoCloseConnections ?? true),
+              });
+            }}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
+
         <div className="setting-row">
           <div className="setting-info">
             <div className="setting-title">日志记录级别</div>
@@ -238,6 +275,39 @@ export function SettingsView({
         <header className="setting-section-head">
           <h2 className="section-title">系统集成与 TUN</h2>
         </header>
+
+        <div
+          className="setting-row"
+          style={{ cursor: busyAutostart ? "wait" : "pointer" }}
+          onClick={() => {
+            if (!busyAutostart) onToggleAutostart(!settings.launchAtLogin);
+          }}
+        >
+          <div className="setting-info">
+            <div className="setting-title">
+              <span>开机自动启动</span>
+              {settings.launchAtLogin && (
+                <span className="badge badge-success">已开启</span>
+              )}
+            </div>
+            <div className="setting-desc">
+              登录系统后自动启动 Mihomo 客户端（原生支持 Linux / macOS / Windows）
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(settings.launchAtLogin)}
+            disabled={busyAutostart}
+            className="switch"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleAutostart(!settings.launchAtLogin);
+            }}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
 
         <div className="setting-row">
           <div className="setting-info">

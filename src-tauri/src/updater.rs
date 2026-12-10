@@ -334,8 +334,13 @@ pub async fn download_app_update(
     asset_name: &str,
 ) -> Result<DownloadedUpdateResult> {
     let trimmed = download_url.trim();
-    let allowed_prefix = format!("https://github.com/{}/releases/", APP_REPO);
-    if !trimmed.starts_with(&allowed_prefix) {
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| anyhow!("无效的下载地址"))?;
+    let expected_prefix = format!("/{}/releases/", APP_REPO);
+    let host_ok = parsed.scheme() == "https" && parsed.host_str() == Some("github.com");
+    let path_ok = parsed.path().starts_with(&expected_prefix)
+        && !parsed.path_segments().map(|mut segs| segs.any(|s| s == "..")).unwrap_or(true);
+    if !host_ok || !path_ok {
         return Err(anyhow!("仅允许从官方 GitHub Releases 仓库下载安装包"));
     }
 
@@ -360,6 +365,12 @@ pub async fn download_app_update(
 
     fs::write(&part_path, &bytes).context("写入安装包临时文件失败")?;
     fs::rename(&part_path, &final_path).context("保存安装包文件失败")?;
+
+    #[cfg(target_os = "linux")]
+    if safe_name.to_lowercase().ends_with(".appimage") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o755));
+    }
 
     Ok(DownloadedUpdateResult {
         file_path: final_path.display().to_string(),

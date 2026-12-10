@@ -245,11 +245,40 @@ fn win_silent_cmd(prog: &str) -> Command {
 }
 
 #[cfg(target_os = "windows")]
+fn cidr_to_wininet_patterns(entry: &str) -> Vec<String> {
+    let trimmed = entry.trim();
+    match trimmed {
+        "127.0.0.0/8" => vec!["127.*".to_string()],
+        "10.0.0.0/8" => vec!["10.*".to_string()],
+        "192.168.0.0/16" => vec!["192.168.*".to_string()],
+        "172.16.0.0/12" => (16..=31).map(|n| format!("172.{}.*", n)).collect(),
+        _ => {
+            if let Some(prefix) = trimmed.strip_suffix(".0.0.0/8") {
+                vec![format!("{}.*", prefix)]
+            } else if let Some(prefix) = trimmed.strip_suffix(".0.0/16") {
+                vec![format!("{}.*", prefix)]
+            } else if let Some(prefix) = trimmed.strip_suffix(".0/24") {
+                vec![format!("{}.*", prefix)]
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn apply_windows_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<()> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     if enable {
         let server = format!("127.0.0.1:{}", port);
-        let mut items: Vec<String> = bypass.to_vec();
+        let mut items: Vec<String> = Vec::new();
+        for entry in bypass {
+            for pat in cidr_to_wininet_patterns(entry) {
+                if !pat.is_empty() && !items.iter().any(|x| x.eq_ignore_ascii_case(&pat)) {
+                    items.push(pat);
+                }
+            }
+        }
         if !items.iter().any(|x| x.eq_ignore_ascii_case("<local>")) {
             items.push("<local>".to_string());
         }
