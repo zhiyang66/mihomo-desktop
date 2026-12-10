@@ -2,9 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   AppStateSnapshot,
+  AppUpdateInfo,
   ConnectionsSnapshot,
+  CoreUpdateInfo,
+  CoreUpgradeResult,
   CustomProxyGroup,
   CustomRule,
+  DownloadedUpdateResult,
   LogEntry,
   ProxiesOverview,
   ProxyMode,
@@ -175,6 +179,7 @@ let previewState: AppStateSnapshot = {
   core: {
     running: true,
     version: "v1.19.34",
+    appVersion: "1.0.0",
     binaryPath: "src-tauri/binaries/mihomo-x86_64-unknown-linux-gnu",
     configPath: "~/.config/kaze/runtime/config.yaml",
     dataDir: "~/.config/kaze",
@@ -544,6 +549,14 @@ export const api = {
     }
     return invoke("toggle_subscription", { id, enabled });
   },
+  async refreshSubscription(id: string): Promise<AppStateSnapshot> {
+    if (!isTauri()) {
+      const target = previewState.config.subscriptions.find((s) => s.id === id);
+      if (target) target.updatedAt = "刚刚";
+      return structuredClone(previewState);
+    }
+    return invoke("refresh_subscription", { id });
+  },
   async refreshProviders(): Promise<number> {
     if (!isTauri()) return previewState.config.subscriptions.filter((s) => s.enabled).length;
     return invoke("refresh_providers");
@@ -738,5 +751,74 @@ export const api = {
   async getGeneratedYaml(): Promise<string> {
     if (!isTauri()) return SAMPLE_YAML;
     return invoke("get_generated_yaml");
+  },
+  async checkAppUpdate(): Promise<AppUpdateInfo> {
+    if (!isTauri()) {
+      return {
+        currentVersion: "1.0.0",
+        latestVersion: "1.0.0",
+        hasUpdate: false,
+        releaseName: "Mihomo Meta Desktop v1.0.0",
+        releaseNotes:
+          "### v1.0.0 正式发布\n- 支持 Linux / macOS / Windows 跨平台桌面端与托盘双向同步\n- 内置 25 份 MetaCubeX 离线规则集与场景化地区过滤\n- 支持 10 并发流式逐节点测速、客户端更新检测与 Mihomo 内核在线升级",
+        publishedAt: new Date().toISOString(),
+        htmlUrl: "https://github.com/zhiyang66/mihomo-desktop/releases",
+        assetName: "Mihomo_1.0.0_amd64.deb",
+        assetSize: 26_800_000,
+        downloadUrl: "https://github.com/zhiyang66/mihomo-desktop/releases/download/v1.0.0/Mihomo_1.0.0_amd64.deb",
+        repoUrl: "https://github.com/zhiyang66/mihomo-desktop",
+        message: "当前已是最新版本 v1.0.0",
+      };
+    }
+    return invoke("check_app_update");
+  },
+  async downloadAppUpdate(
+    downloadUrl: string,
+    assetName: string
+  ): Promise<DownloadedUpdateResult> {
+    if (!isTauri()) {
+      await new Promise((r) => window.setTimeout(r, 800));
+      return { filePath: `~/Downloads/${assetName}`, sizeBytes: 14_200_000 };
+    }
+    return invoke("download_app_update", { downloadUrl, assetName });
+  },
+  async checkCoreUpdate(): Promise<CoreUpdateInfo> {
+    if (!isTauri()) {
+      return {
+        currentVersion: "v1.19.34",
+        latestVersion: "v1.19.34",
+        hasUpdate: false,
+        publishedAt: new Date().toISOString(),
+        htmlUrl: "https://github.com/MetaCubeX/mihomo/releases/latest",
+        assetName: "mihomo-linux-amd64-v2-v1.19.34.gz",
+        assetSize: 16_800_000,
+        downloadUrl: "https://github.com/MetaCubeX/mihomo/releases/latest",
+        target: "linux-amd64",
+        message: "当前 Mihomo 内核 v1.19.34 已是最新版本",
+      };
+    }
+    return invoke("check_core_update");
+  },
+  async upgradeMihomoCore(): Promise<CoreUpgradeResult> {
+    if (!isTauri()) {
+      await new Promise((r) => window.setTimeout(r, 900));
+      return {
+        snapshot: structuredClone(previewState),
+        newVersion: previewState.core.version || "v1.19.34",
+        tunNeedsRegrant: false,
+      };
+    }
+    return invoke("upgrade_mihomo_core");
+  },
+  async openExternalUrl(url: string): Promise<void> {
+    if (!isTauri()) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    return invoke("open_external_url", { url });
+  },
+  async openDownloadedFolder(filePath: string): Promise<void> {
+    if (!isTauri()) return;
+    return invoke("open_downloaded_folder", { filePath });
   },
 };

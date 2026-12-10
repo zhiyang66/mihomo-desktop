@@ -281,10 +281,16 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     let mut tun = Mapping::new();
     insert(&mut tun, "enable", y_bool(s.enable_tun));
     insert(&mut tun, "stack", y_str(stack));
+    // macOS requires utun[0-9]* interface names (omitting `device` lets Mihomo auto-allocate utunN)
+    #[cfg(not(target_os = "macos"))]
     insert(&mut tun, "device", y_str("kaze-tun"));
     insert(&mut tun, "auto-route", y_bool(true));
     insert(&mut tun, "auto-detect-interface", y_bool(true));
-    insert(&mut tun, "dns-hijack", y_seq(vec![y_str("any:53")]));
+    insert(
+        &mut tun,
+        "dns-hijack",
+        y_seq(vec![y_str("any:53"), y_str("tcp://any:53")]),
+    );
     insert(root, "tun", Value::Mapping(tun));
 
     // Sniffer: extract domains from TLS/HTTP/QUIC so domain rules & AI/Streaming work reliably
@@ -332,10 +338,19 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             if cached.is_file() {
                 if let Ok(raw) = fs::read_to_string(&cached) {
                     if let Ok(Value::Mapping(mut sub_map)) = serde_yaml::from_str::<Value>(&raw) {
-                        // Only take over runtime base settings while preserving its proxies/proxy-groups/rules
-                        if sub_map.contains_key(&y_str("proxy-groups"))
-                            || sub_map.contains_key(&y_str("proxies"))
-                        {
+                        // Only enter single-sub exclusive mode when subscription carries its own proxy-groups
+                        if sub_map.contains_key(&y_str("proxy-groups")) {
+                            // Strip upstream ports & controller keys to prevent local port collisions
+                            for conflict_key in [
+                                "port",
+                                "socks-port",
+                                "redir-port",
+                                "tproxy-port",
+                                "external-controller-tls",
+                                "external-controller-unix",
+                            ] {
+                                sub_map.remove(&y_str(conflict_key));
+                            }
                             build_base_settings(&mut sub_map, cfg);
                             return serde_yaml::to_string(&Value::Mapping(sub_map))
                                 .context("failed to serialize single-sub Mihomo YAML");
@@ -362,6 +377,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             .as_ref()
             .and_then(|id| cfg.subscriptions.iter().find(|x| &x.id == id))
             .or_else(|| cfg.subscriptions.iter().find(|x| x.enabled))
+            .or_else(|| cfg.subscriptions.first())
             .into_iter()
             .collect()
     };
@@ -581,7 +597,8 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
         "DIRECT"
     } else {
         effective_groups
-            .first()
+            .iter()
+            .find(|g| g.id != "grp-reject" && g.name != "广告拦截")
             .map(|g| g.name.as_str())
             .unwrap_or("DIRECT")
     };

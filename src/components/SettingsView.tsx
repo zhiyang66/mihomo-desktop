@@ -1,15 +1,31 @@
 import { useEffect, useState } from "react";
-import { ShieldCheck } from "lucide-react";
-import type { AppSettings, CoreStatus } from "../types";
+import { Download, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
+import type {
+  AppSettings,
+  AppUpdateInfo,
+  CoreStatus,
+  CoreUpdateInfo,
+} from "../types";
 import { SelectMenu } from "./SelectMenu";
+import { formatCoreVersion } from "./Titlebar";
 
 interface SettingsViewProps {
   settings: AppSettings;
   core: CoreStatus;
   busyTun: boolean;
+  appUpdate: AppUpdateInfo | null;
+  coreUpdate: CoreUpdateInfo | null;
+  checkingAppUpdate: boolean;
+  checkingCoreUpdate: boolean;
+  upgradingCore: boolean;
   onUpdateSettings: (next: AppSettings) => void;
+  onNotifyError: (msg: string) => void;
   onToggleTun: (enable: boolean) => void;
   onGrantTun: () => void;
+  onCheckAppUpdate: () => void;
+  onOpenUpdateModal: () => void;
+  onCheckCoreUpdate: () => void;
+  onUpgradeCore: () => void;
   onOpenLogs: () => void;
   onOpenConfigDir: () => void;
   onInspectGeneratedYaml: () => void;
@@ -21,9 +37,19 @@ export function SettingsView({
   settings,
   core,
   busyTun,
+  appUpdate,
+  coreUpdate,
+  checkingAppUpdate,
+  checkingCoreUpdate,
+  upgradingCore,
   onUpdateSettings,
+  onNotifyError,
   onToggleTun,
   onGrantTun,
+  onCheckAppUpdate,
+  onOpenUpdateModal,
+  onCheckCoreUpdate,
+  onUpgradeCore,
   onOpenLogs,
   onOpenConfigDir,
   onInspectGeneratedYaml,
@@ -38,9 +64,12 @@ export function SettingsView({
 
   const commitMixedPort = () => {
     const num = Number(mixedPort);
-    if (Number.isInteger(num) && num >= 1024 && num <= 65535 && num !== settings.mixedPort) {
-      onUpdateSettings({ ...settings, mixedPort: num });
+    if (Number.isInteger(num) && num >= 1024 && num <= 65535) {
+      if (num !== settings.mixedPort) {
+        onUpdateSettings({ ...settings, mixedPort: num });
+      }
     } else {
+      onNotifyError("混合代理端口需为 1024 ~ 65535 之间的整数");
       setMixedPort(String(settings.mixedPort));
     }
   };
@@ -108,12 +137,19 @@ export function SettingsView({
           </div>
           <input
             type="number"
+            aria-label="混合代理端口"
+            min={1024}
+            max={65535}
             className="input mono"
             style={{ width: 112, textAlign: "right" }}
             value={mixedPort}
             onChange={(e) => setMixedPort(e.target.value)}
             onBlur={commitMixedPort}
-            onKeyDown={(e) => e.key === "Enter" && commitMixedPort()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.currentTarget.blur();
+              }
+            }}
           />
         </div>
 
@@ -290,20 +326,105 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Section 3: Core & External Controller (Stitch 06_settings exact) */}
-      <section aria-label="内核与外部控制" className="card setting-section">
+      {/* Section 3: Core, Version & Updates */}
+      <section aria-label="内核与版本更新" className="card setting-section">
         <header className="setting-section-head">
-          <h2 className="section-title">内核与外部控制</h2>
+          <h2 className="section-title">内核与版本更新</h2>
         </header>
 
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-title">Mihomo 内核版本</div>
+            <div className="setting-title">
+              <span>客户端版本 (Mihomo Meta Desktop)</span>
+              {appUpdate?.hasUpdate ? (
+                <span className="badge badge-primary mono">
+                  发现新版本 v{appUpdate.latestVersion}
+                </span>
+              ) : appUpdate ? (
+                <span className="badge badge-success">已是最新</span>
+              ) : null}
+            </div>
             <div className="setting-desc mono" style={{ fontSize: 11 }}>
-              Mihomo Meta {core.version || "v1.19.34"} (amd64) · 启动软件自动拉起
+              {core.appVersion
+                ? `v${core.appVersion.replace(/^v/i, "")}`
+                : "—"}{" "}
+              · GitHub Releases (zhiyang66/mihomo-desktop)
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {appUpdate?.hasUpdate ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={onOpenUpdateModal}
+              >
+                <Download size={13} />
+                <span>下载 v{appUpdate.latestVersion}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checkingAppUpdate}
+                onClick={onCheckAppUpdate}
+              >
+                {checkingAppUpdate ? (
+                  <Loader2 size={13} className="is-spinning" />
+                ) : (
+                  <RefreshCw size={13} />
+                )}
+                <span>{checkingAppUpdate ? "检查中..." : "检查更新"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-title">
+              <span>Mihomo 内核版本</span>
+              {coreUpdate?.hasUpdate ? (
+                <span className="badge badge-primary mono">
+                  可升级 {coreUpdate.latestVersion}
+                </span>
+              ) : coreUpdate ? (
+                <span className="badge badge-success">已是最新</span>
+              ) : null}
+            </div>
+            <div className="setting-desc mono" style={{ fontSize: 11 }}>
+              Mihomo Meta {formatCoreVersion(core.version)} · 启动软件自动拉起
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {coreUpdate?.hasUpdate ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={upgradingCore}
+                onClick={onUpgradeCore}
+              >
+                {upgradingCore ? (
+                  <Loader2 size={13} className="is-spinning" />
+                ) : (
+                  <Download size={13} />
+                )}
+                <span>{upgradingCore ? "升级并重启中..." : "一键升级内核"}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checkingCoreUpdate || upgradingCore}
+                onClick={onCheckCoreUpdate}
+              >
+                {checkingCoreUpdate ? (
+                  <Loader2 size={13} className="is-spinning" />
+                ) : (
+                  <RefreshCw size={13} />
+                )}
+                <span>{checkingCoreUpdate ? "检查中..." : "检查内核更新"}</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-secondary btn-sm"

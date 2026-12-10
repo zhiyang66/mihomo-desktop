@@ -6,9 +6,11 @@ import type {
   TrafficSnapshot,
 } from "../types";
 
+export type ClosedConnectionItem = ConnectionItem & { closedAt?: number };
+
 interface ConnectionsViewProps {
   snapshot: ConnectionsSnapshot;
-  closedConnections: ConnectionItem[];
+  closedConnections: ClosedConnectionItem[];
   traffic: TrafficSnapshot;
   paused: boolean;
   searchQuery: string;
@@ -30,10 +32,10 @@ function formatRate(bps: number): string {
   return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
-function formatDuration(iso: string): string {
+function formatDuration(iso: string, endMs?: number): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "—";
-  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const sec = Math.max(0, Math.floor(((endMs ?? Date.now()) - ts) / 1000));
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
@@ -209,9 +211,10 @@ export function ConnectionsView({
                 </tr>
               ) : (
                 rows.map((c) => {
-                  const chainList = [...c.chains]
-                    .reverse()
-                    .map((item) => item.replace(/^\[[^\]]+\]\s*/, ""));
+                  // Backend (mihomo.rs) already reverses Mihomo's leaf-first chains to [root_group, ..., leaf_node]
+                  const chainList = c.chains.map((item) =>
+                    item.replace(/^\[[^\]]+\]\s*/, "")
+                  );
                   const chainText = chainList.join(" ▸ ") || "DIRECT";
                   const isDirect =
                     chainText === "DIRECT" || chainList.every((x) => x === "DIRECT");
@@ -228,12 +231,15 @@ export function ConnectionsView({
                           title={`${c.host}:${c.dstPort}${c.process ? ` (${c.process})` : ""}`}
                         >
                           <span
-                            className="mono"
+                            className="mono conn-cell-host"
                             style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}
                           >
                             {c.host}:{c.dstPort}
                           </span>
-                          <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                          <span
+                            className="conn-cell-host"
+                            style={{ fontSize: 11, color: "var(--text-sub)" }}
+                          >
                             {c.process || c.connType || "系统进程"}
                           </span>
                         </div>
@@ -269,13 +275,13 @@ export function ConnectionsView({
 
                       <td>
                         <span
+                          className="conn-cell-chain"
                           style={{
                             fontSize: 13,
                             fontWeight: 500,
                             color: isDirect
                               ? "var(--success-fg)"
                               : "var(--primary)",
-                            whiteSpace: "nowrap",
                           }}
                           title={isDirect ? "Direct 本地直连" : chainText}
                         >
@@ -313,7 +319,12 @@ export function ConnectionsView({
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {formatDuration(c.start)}
+                        {formatDuration(
+                          c.start,
+                          tab === "closed"
+                            ? (c as ClosedConnectionItem).closedAt
+                            : undefined
+                        )}
                       </td>
 
                       <td style={{ textAlign: "right" }}>

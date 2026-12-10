@@ -1,5 +1,5 @@
 use crate::models::{default_proxy_groups, default_rules, is_builtin_group_id, AppConfig};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,19 @@ pub fn runtime_dir() -> PathBuf {
 
 pub fn providers_dir() -> PathBuf {
     runtime_dir().join("providers")
+}
+
+pub fn validate_sub_id(sub_id: &str) -> Result<()> {
+    let trimmed = sub_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(anyhow!("无效的订阅标识: {}", sub_id));
+    }
+    Ok(())
 }
 
 pub fn provider_file_path(sub_id: &str) -> PathBuf {
@@ -97,6 +110,7 @@ pub fn save_config(cfg: &AppConfig) -> Result<()> {
 }
 
 pub fn copy_local_provider_file(source: &Path, sub_id: &str) -> Result<PathBuf> {
+    validate_sub_id(sub_id)?;
     ensure_dirs()?;
     let dest = provider_file_path(sub_id);
     fs::copy(source, &dest)
@@ -105,6 +119,7 @@ pub fn copy_local_provider_file(source: &Path, sub_id: &str) -> Result<PathBuf> 
 }
 
 pub fn write_uploaded_provider_content(sub_id: &str, content: &str) -> Result<PathBuf> {
+    validate_sub_id(sub_id)?;
     ensure_dirs()?;
     let dest = provider_file_path(sub_id);
     fs::write(&dest, content)
@@ -113,6 +128,9 @@ pub fn write_uploaded_provider_content(sub_id: &str, content: &str) -> Result<Pa
 }
 
 pub fn read_provider_content(sub_id: &str) -> String {
+    if validate_sub_id(sub_id).is_err() {
+        return String::new();
+    }
     let path = provider_file_path(sub_id);
     fs::read_to_string(path).unwrap_or_default()
 }

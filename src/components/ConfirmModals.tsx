@@ -1,4 +1,5 @@
-import { AlertTriangle, BrushCleaning, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle, BrushCleaning, Loader2, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
 
 interface ConfirmDangerModalProps {
@@ -6,9 +7,10 @@ interface ConfirmDangerModalProps {
   title: string;
   description: string;
   hint?: string;
+  icon?: React.ReactNode;
   confirmLabel?: string;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => Promise<void> | void;
 }
 
 export function ConfirmDangerModal({
@@ -16,22 +18,40 @@ export function ConfirmDangerModal({
   title,
   description,
   hint,
+  icon,
   confirmLabel = "确认执行",
   onClose,
   onConfirm,
 }: ConfirmDangerModalProps) {
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) setBusy(false);
+  }, [open]);
+
+  const handleConfirm = async () => {
+    setBusy(true);
+    try {
+      await onConfirm();
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Modal
       open={open}
       title={title}
       size="compact"
       hideHeader
-      onClose={onClose}
+      onClose={() => !busy && onClose()}
       footer={
         <>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
+            disabled={busy}
             onClick={onClose}
           >
             暂不执行
@@ -39,19 +59,18 @@ export function ConfirmDangerModal({
           <button
             type="button"
             className="btn btn-danger btn-sm"
-            onClick={() => {
-              onConfirm();
-              onClose();
-            }}
+            disabled={busy}
+            onClick={() => void handleConfirm()}
           >
-            {confirmLabel}
+            {busy && <Loader2 size={13} className="is-spinning" />}
+            <span>{busy ? "执行中..." : confirmLabel}</span>
           </button>
         </>
       }
     >
       <div className="alert-dialog-body">
         <span className="alert-icon-circle warning">
-          <BrushCleaning size={19} />
+          {icon ?? <BrushCleaning size={19} />}
         </span>
         <div
           style={{
@@ -81,7 +100,7 @@ interface ConfirmDeleteModalProps {
   targetName: string;
   impactText?: string;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => Promise<void> | void;
 }
 
 export function ConfirmDeleteModal({
@@ -91,18 +110,35 @@ export function ConfirmDeleteModal({
   onClose,
   onConfirm,
 }: ConfirmDeleteModalProps) {
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) setBusy(false);
+  }, [open]);
+
+  const handleConfirm = async () => {
+    setBusy(true);
+    try {
+      await onConfirm();
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Modal
       open={open}
       title="确认删除该配置？"
       size="compact"
       hideHeader
-      onClose={onClose}
+      onClose={() => !busy && onClose()}
       footer={
         <>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
+            disabled={busy}
             onClick={onClose}
           >
             取消
@@ -110,12 +146,11 @@ export function ConfirmDeleteModal({
           <button
             type="button"
             className="btn btn-danger btn-sm"
-            onClick={() => {
-              onConfirm();
-              onClose();
-            }}
+            disabled={busy}
+            onClick={() => void handleConfirm()}
           >
-            确认删除
+            {busy && <Loader2 size={13} className="is-spinning" />}
+            <span>{busy ? "删除中..." : "确认删除"}</span>
           </button>
         </>
       }

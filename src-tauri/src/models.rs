@@ -46,7 +46,7 @@ impl Default for AppSettings {
         Self {
             mixed_port: 7897,
             controller_port: 19097,
-            controller_secret: "kaze-local-token".to_string(),
+            controller_secret: format!("kaze-{}", uuid::Uuid::new_v4().simple()),
             mode: "rule".to_string(),
             allow_lan: false,
             ipv6: false,
@@ -537,6 +537,8 @@ pub struct TunPermissionInfo {
 pub struct CoreStatus {
     pub running: bool,
     pub version: Option<String>,
+    #[serde(default)]
+    pub app_version: String,
     pub binary_path: Option<String>,
     pub config_path: String,
     pub data_dir: String,
@@ -676,4 +678,51 @@ pub struct RuleProviderItem {
     pub rule_count: usize,
     pub updated_at: Option<String>,
     pub vehicle_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub download_url: Option<String>,
+    pub repo_url: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub download_url: Option<String>,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedUpdateResult {
+    pub file_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreUpgradeResult {
+    pub snapshot: AppStateSnapshot,
+    pub new_version: String,
+    pub tun_needs_regrant: bool,
 }

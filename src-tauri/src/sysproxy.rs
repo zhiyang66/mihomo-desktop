@@ -6,7 +6,7 @@ use std::process::Command;
 pub fn apply_system_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        apply_linux_gnome_proxy(enable, port, bypass)
+        apply_linux_proxy(enable, port, bypass)
     }
 
     #[cfg(target_os = "macos")]
@@ -27,47 +27,110 @@ pub fn apply_system_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_gnome_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<()> {
+fn apply_linux_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<()> {
     let has_gsettings = Command::new("which")
         .arg("gsettings")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
 
-    if !has_gsettings {
-        return Ok(());
+    if has_gsettings {
+        if enable {
+            let port_str = port.to_string();
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "mode", "manual"])
+                .status();
+            for proto in ["http", "https", "socks"] {
+                let schema = format!("org.gnome.system.proxy.{}", proto);
+                let _ = Command::new("gsettings")
+                    .args(["set", &schema, "host", "127.0.0.1"])
+                    .status();
+                let _ = Command::new("gsettings")
+                    .args(["set", &schema, "port", &port_str])
+                    .status();
+            }
+            if !bypass.is_empty() {
+                let formatted = bypass
+                    .iter()
+                    .map(|b| format!("'{}'", b.replace('\'', "")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let list_val = format!("[{}]", formatted);
+                let _ = Command::new("gsettings")
+                    .args(["set", "org.gnome.system.proxy", "ignore-hosts", &list_val])
+                    .status();
+            }
+        } else {
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy", "mode", "none"])
+                .status();
+        }
     }
 
-    if enable {
-        let port_str = port.to_string();
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy", "mode", "manual"])
+    // Also configure KDE Plasma system proxy when kwriteconfig6/5 is available
+    let kwrite = find_linux_tool(&[
+        "/usr/bin/kwriteconfig6",
+        "/usr/bin/kwriteconfig5",
+        "/bin/kwriteconfig6",
+        "/bin/kwriteconfig5",
+    ]);
+    if let Some(kw) = kwrite {
+        let proxy_url = format!("http://127.0.0.1:{}", port);
+        let socks_url = format!("socks://127.0.0.1:{}", port);
+        let mode_val = if enable { "1" } else { "0" };
+        let _ = Command::new(&kw)
+            .args([
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+                mode_val,
+            ])
             .status();
-        for proto in ["http", "https", "socks"] {
-            let schema = format!("org.gnome.system.proxy.{}", proto);
-            let _ = Command::new("gsettings")
-                .args(["set", &schema, "host", "127.0.0.1"])
-                .status();
-            let _ = Command::new("gsettings")
-                .args(["set", &schema, "port", &port_str])
-                .status();
+        if enable {
+            for (k, v) in [
+                ("httpProxy", proxy_url.as_str()),
+                ("httpsProxy", proxy_url.as_str()),
+                ("socksProxy", socks_url.as_str()),
+            ] {
+                let _ = Command::new(&kw)
+                    .args([
+                        "--file",
+                        "kioslaverc",
+                        "--group",
+                        "Proxy Settings",
+                        "--key",
+                        k,
+                        v,
+                    ])
+                    .status();
+            }
+            if !bypass.is_empty() {
+                let _ = Command::new(&kw)
+                    .args([
+                        "--file",
+                        "kioslaverc",
+                        "--group",
+                        "Proxy Settings",
+                        "--key",
+                        "NoProxyFor",
+                        &bypass.join(","),
+                    ])
+                    .status();
+            }
         }
-        if !bypass.is_empty() {
-            let formatted = bypass
-                .iter()
-                .map(|b| format!("'{}'", b.replace('\'', "")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let list_val = format!("[{}]", formatted);
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "ignore-hosts", &list_val])
-                .status();
-        }
-    } else {
-        let _ = Command::new("gsettings")
-            .args(["set", "org.gnome.system.proxy", "mode", "none"])
+        let _ = Command::new("dbus-send")
+            .args([
+                "--type=signal",
+                "/KIO/Scheduler",
+                "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                "string:",
+            ])
             .status();
     }
+
     Ok(())
 }
 
@@ -115,24 +178,118 @@ fn apply_macos_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut std::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut std::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(
+        process_handle: *mut std::ffi::c_void,
+        desired_access: u32,
+        token_handle: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: *mut std::ffi::c_void,
+        token_information_class: u32,
+        token_information: *mut std::ffi::c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    unsafe {
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevation as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_silent_cmd(prog: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut cmd = Command::new(prog);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "windows")]
 fn apply_windows_proxy(enable: bool, port: u16, bypass: &[String]) -> Result<()> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     if enable {
         let server = format!("127.0.0.1:{}", port);
-        let override_str = bypass.join(";");
-        let _ = Command::new("reg")
+        let mut items: Vec<String> = bypass.to_vec();
+        if !items.iter().any(|x| x.eq_ignore_ascii_case("<local>")) {
+            items.push("<local>".to_string());
+        }
+        let override_str = items.join(";");
+        let s1 = win_silent_cmd("reg")
             .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
-            .status();
-        let _ = Command::new("reg")
+            .status()?;
+        let s2 = win_silent_cmd("reg")
             .args(["add", key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &server, "/f"])
-            .status();
-        let _ = Command::new("reg")
+            .status()?;
+        let s3 = win_silent_cmd("reg")
             .args(["add", key, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &override_str, "/f"])
-            .status();
+            .status()?;
+        if !s1.success() || !s2.success() || !s3.success() {
+            return Err(anyhow!("写入 Windows 系统代理注册表失败"));
+        }
     } else {
-        let _ = Command::new("reg")
+        let s = win_silent_cmd("reg")
             .args(["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
-            .status();
+            .status()?;
+        if !s.success() {
+            return Err(anyhow!("关闭 Windows 系统代理注册表失败"));
+        }
+    }
+    // Notify WinINet directly via wininet.dll (0ms, no PowerShell/csc.exe overhead)
+    unsafe {
+        const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+        const INTERNET_OPTION_REFRESH: u32 = 37;
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
     }
     Ok(())
 }
@@ -153,6 +310,40 @@ const POLKIT_RESOLVED_RULE_PATH: &str = "/etc/polkit-1/rules.d/49-mihomo-tun-res
 #[cfg(target_os = "linux")]
 fn needs_polkit_resolved_rule() -> bool {
     Path::new("/run/systemd/resolve").exists() && Path::new("/etc/polkit-1/rules.d").is_dir()
+}
+
+#[cfg(target_os = "linux")]
+fn has_polkit_resolved_permission() -> bool {
+    if !needs_polkit_resolved_rule() {
+        return true;
+    }
+    // /etc/polkit-1/rules.d is root:polkitd 0750 on Ubuntu, so non-root Path::is_file() returns EACCES.
+    // Query polkitd directly via non-interactive pkcheck to verify real effective authorization.
+    if let Some(pkcheck) = find_linux_tool(&["/usr/bin/pkcheck", "/bin/pkcheck"]) {
+        let pid = std::process::id().to_string();
+        let dns_ok = Command::new(&pkcheck)
+            .args([
+                "--action-id",
+                "org.freedesktop.resolve1.set-dns-servers",
+                "--process",
+                &pid,
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let dom_ok = Command::new(&pkcheck)
+            .args([
+                "--action-id",
+                "org.freedesktop.resolve1.set-domains",
+                "--process",
+                &pid,
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        return dns_ok && dom_ok;
+    }
+    Path::new(POLKIT_RESOLVED_RULE_PATH).is_file()
 }
 
 #[cfg(target_os = "linux")]
@@ -206,8 +397,7 @@ pub fn check_tun_permission(mihomo_bin: Option<&Path>) -> TunPermissionInfo {
             .map(|o| String::from_utf8_lossy(&o.stdout).contains("cap_net_admin"))
             .unwrap_or(false);
 
-        let has_resolved_rule =
-            !needs_polkit_resolved_rule() || Path::new(POLKIT_RESOLVED_RULE_PATH).is_file();
+        let has_resolved_rule = has_polkit_resolved_permission();
 
         if has_cap && has_resolved_rule {
             TunPermissionInfo {
@@ -232,17 +422,25 @@ pub fn check_tun_permission(mihomo_bin: Option<&Path>) -> TunPermissionInfo {
 
     #[cfg(target_os = "macos")]
     {
-        let has_suid = mihomo_bin
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| {
-                use std::os::unix::fs::PermissionsExt;
-                (m.permissions().mode() & 0o4000) != 0
-            })
+        let is_root = Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim() == "0")
             .unwrap_or(false);
+        let has_suid_root = is_root
+            || mihomo_bin
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    m.uid() == 0 && (m.permissions().mode() & 0o4000) != 0
+                })
+                .unwrap_or(false);
         TunPermissionInfo {
-            ready: has_suid,
+            ready: has_suid_root,
             platform: "macos".into(),
-            message: if has_suid {
+            message: if has_suid_root {
                 "已授权，可直接开启 TUN".into()
             } else {
                 "首次开启 TUN 将弹出 macOS 管理员授权框".into()
@@ -254,18 +452,14 @@ pub fn check_tun_permission(mihomo_bin: Option<&Path>) -> TunPermissionInfo {
     #[cfg(target_os = "windows")]
     {
         let _ = mihomo_bin;
-        let is_admin = Command::new("net")
-            .arg("session")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let is_admin = is_windows_elevated();
         TunPermissionInfo {
             ready: is_admin,
             platform: "windows".into(),
             message: if is_admin {
                 "管理员权限已就绪，可直接开启 TUN".into()
             } else {
-                "首次开启 TUN 将弹出 UAC 权限确认框".into()
+                "首次开启 TUN 将弹出 UAC 权限确认框并自动以管理员身份重启".into()
             },
             hint_command: None,
         }
@@ -281,7 +475,28 @@ pub fn grant_tun_permission(mihomo_bin: &Path) -> Result<()> {
         let setcap = find_linux_tool(&["/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"])
             .ok_or_else(|| anyhow!("系统缺少 setcap 工具（libcap2-bin）"))?;
 
-        let bin_str = mihomo_bin.display().to_string();
+        // Under AppImage (read-only /tmp/.mount_* SquashFS) or non-writable mounts, copy the
+        // sidecar to our persistent writable managed path before applying setcap.
+        let src_str = mihomo_bin.to_string_lossy();
+        let is_ro_mount =
+            std::env::var("APPIMAGE").is_ok() || src_str.starts_with("/tmp/.mount_");
+        let target_bin = if is_ro_mount {
+            let managed = crate::mihomo::MihomoManager::managed_binary_path();
+            if mihomo_bin != managed.as_path() {
+                if let Some(parent) = managed.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::copy(mihomo_bin, &managed)
+                    .map_err(|e| anyhow!("复制 AppImage 内核至可写目录失败: {}", e))?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755));
+            }
+            managed
+        } else {
+            mihomo_bin.to_path_buf()
+        };
+
+        let bin_str = target_bin.display().to_string();
         let output = if needs_polkit_resolved_rule() {
             let username = current_linux_username().unwrap_or_else(|| "root".to_string());
             let polkit_rule = format!(
@@ -314,7 +529,7 @@ polkit.addRule(function(action, subject) {{\n\
             Command::new(&pkexec)
                 .arg(&setcap)
                 .arg("cap_net_admin,cap_net_bind_service=+ep")
-                .arg(mihomo_bin)
+                .arg(&target_bin)
                 .output()?
         };
 
@@ -331,22 +546,52 @@ polkit.addRule(function(action, subject) {{\n\
             }));
         }
 
-        if !check_tun_permission(Some(mihomo_bin)).ready {
-            return Err(anyhow!("权限已执行但校验未通过，请确认内核文件可写"));
+        // Wait briefly for polkitd to reload the newly written rules.d file
+        for _ in 0..8 {
+            if check_tun_permission(Some(&target_bin)).ready {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+
+        let final_status = check_tun_permission(Some(&target_bin));
+        if !final_status.ready {
+            return Err(anyhow!("权限已执行但校验未通过：{}", final_status.message));
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     {
-        let escaped = mihomo_bin
-            .display()
-            .to_string()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        // Copy bundled binary to writable managed path so we never mutate/invalidate the signed .app bundle.
+        // Use single-quoted shell escaping inside AppleScript to prevent any $ / backtick expansion.
+        let target_bin = crate::mihomo::MihomoManager::managed_binary_path();
+        if let Some(parent) = target_bin.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let sh_quote = |p: &Path| -> String {
+            let s = p.display().to_string().replace('\'', "'\\''");
+            format!("'{}'", s)
+        };
+        let shell_cmd = if mihomo_bin != target_bin.as_path() {
+            format!(
+                "cp -f {} {} && chown root:wheel {} && chmod 4755 {}",
+                sh_quote(mihomo_bin),
+                sh_quote(&target_bin),
+                sh_quote(&target_bin),
+                sh_quote(&target_bin),
+            )
+        } else {
+            format!(
+                "chown root:wheel {} && chmod 4755 {}",
+                sh_quote(&target_bin),
+                sh_quote(&target_bin),
+            )
+        };
+        let as_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!(
-            "do shell script \"chown root:wheel \\\"{}\\\" && chmod +s \\\"{}\\\"\" with administrator privileges",
-            escaped, escaped
+            "do shell script \"{}\" with administrator privileges",
+            as_escaped
         );
         let output = Command::new("osascript")
             .args(["-e", &script])
@@ -354,18 +599,22 @@ polkit.addRule(function(action, subject) {{\n\
         if !output.status.success() {
             return Err(anyhow!("已取消 macOS 管理员授权"));
         }
+        if !check_tun_permission(Some(&target_bin)).ready {
+            return Err(anyhow!("macOS 权限校验未通过，请重试"));
+        }
         Ok(())
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = mihomo_bin;
         let exe = std::env::current_exe()?;
         let ps = format!(
-            "Start-Process -FilePath '{}' -Verb RunAs",
+            "try {{ Start-Process -FilePath '{}' -Verb RunAs -ErrorAction Stop }} catch {{ exit 1 }}",
             exe.display().to_string().replace('\'', "''")
         );
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
+        let output = win_silent_cmd("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
             .output()?;
         if !output.status.success() {
             return Err(anyhow!("已取消 Windows UAC 提权"));

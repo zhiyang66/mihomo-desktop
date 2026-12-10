@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   Globe,
   Home,
@@ -17,10 +18,11 @@ interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   activeConnCount: number;
+  hasAppUpdate?: boolean;
   subLabel: string;
   subRightMeta: string;
   progressPercent: number;
-  uptimeText: string;
+  startedAt?: number | null;
   footerRightText: string;
   platform: DesktopPlatform;
   onMinimize: () => void;
@@ -38,14 +40,24 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Home }[] = [
   { id: "settings", label: "设置", icon: Settings },
 ];
 
+function formatUptime(startedAt?: number | null): string {
+  if (!startedAt) return "00:00:00";
+  const sec = Math.max(0, Math.floor(Date.now() / 1000) - startedAt);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
 export function Sidebar({
   activeTab,
   onSelectTab,
   activeConnCount,
+  hasAppUpdate = false,
   subLabel,
   subRightMeta,
   progressPercent,
-  uptimeText,
+  startedAt,
   footerRightText,
   platform,
   onMinimize,
@@ -53,6 +65,17 @@ export function Sidebar({
   onClose,
   onStartDrag,
 }: SidebarProps) {
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!startedAt) return;
+    const id = window.setInterval(() => setTick((v) => v + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+
+  void tick;
+  const uptimeText = formatUptime(startedAt);
+
   return (
     <aside className="sidebar">
       <div className="sidebar-top">
@@ -62,6 +85,8 @@ export function Sidebar({
               type="button"
               className="mac-dot close"
               title="隐藏到托盘"
+              aria-label="隐藏到托盘"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={onClose}
             >
               <X size={8} strokeWidth={2.5} />
@@ -70,6 +95,8 @@ export function Sidebar({
               type="button"
               className="mac-dot minimize"
               title="最小化"
+              aria-label="最小化"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={onMinimize}
             >
               <Minus size={8} strokeWidth={2.5} />
@@ -78,6 +105,8 @@ export function Sidebar({
               type="button"
               className="mac-dot maximize"
               title="最大化 / 还原"
+              aria-label="最大化 / 还原"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={onToggleMaximize}
             >
               <Square size={6} strokeWidth={2.5} />
@@ -128,13 +157,18 @@ export function Sidebar({
                 {id === "connections" && (
                   <span className="nav-pill-count">{activeConnCount}</span>
                 )}
+                {id === "settings" && hasAppUpdate && (
+                  <span className="badge badge-primary" style={{ padding: "1px 6px", fontSize: 10 }}>
+                    新版本
+                  </span>
+                )}
               </button>
             );
           })}
         </nav>
       </div>
 
-      {/* Stitch Sidebar Footer Status (border-t directly in sidebar, NO inner card) */}
+      {/* Stitch Sidebar Footer Status */}
       <div className="sidebar-foot">
         <div className="summary-row">
           <span className="summary-title" title={subLabel}>
@@ -144,8 +178,8 @@ export function Sidebar({
         </div>
         <div className="progress-track">
           <div
-            className={`progress-fill ${progressPercent > 85 ? "warn" : ""}`}
-            style={{ width: `${Math.max(4, Math.min(100, progressPercent))}%` }}
+            className="progress-fill"
+            style={{ width: `${Math.max(0, Math.min(100, progressPercent))}%` }}
           />
         </div>
         <div className="summary-row" style={{ paddingTop: 4 }}>

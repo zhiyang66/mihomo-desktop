@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Code2, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { Code2, RefreshCw, RotateCcw, Terminal, Trash2, X } from "lucide-react";
 import { api, isTauri } from "./lib/api";
 import { Sidebar, type DesktopPlatform } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { HomeView } from "./components/HomeView";
 import { ProxiesView } from "./components/ProxiesView";
 import { SubscriptionsView } from "./components/SubscriptionsView";
-import { ConnectionsView } from "./components/ConnectionsView";
+import {
+  ConnectionsView,
+  type ClosedConnectionItem,
+} from "./components/ConnectionsView";
 import { RulesView } from "./components/RulesView";
 import { SettingsView } from "./components/SettingsView";
 import { GroupModal } from "./components/GroupModal";
 import { RuleModal } from "./components/RuleModal";
 import { YamlEditorModal } from "./components/YamlEditorModal";
 import { ImportLocalModal } from "./components/ImportLocalModal";
+import { UpdateModal } from "./components/UpdateModal";
 import {
   ConfirmDangerModal,
   ConfirmDeleteModal,
@@ -22,10 +27,13 @@ import { Modal } from "./components/Modal";
 import type {
   AppSettings,
   AppStateSnapshot,
+  AppUpdateInfo,
   ConnectionItem,
   ConnectionsSnapshot,
+  CoreUpdateInfo,
   CustomProxyGroup,
   CustomRule,
+  DownloadedUpdateResult,
   LogEntry,
   NavTab,
   ProxiesOverview,
@@ -57,7 +65,7 @@ const PREVIEW_SEED_UP = [
   920_000, 1_180_000, 980_000, 1_450_000, 1_320_000, 1_680_000, 1_240_000,
   2_100_000, 1_960_000, 1_540_000, 1_420_000, 1_600_000,
 ];
-const ZERO_SERIES = Array(12).fill(0);
+const ZERO_SERIES = Array(30).fill(0);
 
 function detectPlatform(hint?: string): DesktopPlatform {
   if (hint === "macos" || hint === "windows" || hint === "linux") return hint;
@@ -65,15 +73,6 @@ function detectPlatform(hint?: string): DesktopPlatform {
   if (ua.includes("mac")) return "macos";
   if (ua.includes("win")) return "windows";
   return "linux";
-}
-
-function formatUptime(startedAt?: number | null): string {
-  if (!startedAt) return "00:00:00";
-  const sec = Math.max(0, Math.floor(Date.now() / 1000) - startedAt);
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 export function App() {
@@ -90,14 +89,13 @@ export function App() {
   );
   const [connections, setConnections] =
     useState<ConnectionsSnapshot>(EMPTY_CONNECTIONS);
-  const [closedHistory, setClosedHistory] = useState<ConnectionItem[]>([]);
+  const [closedHistory, setClosedHistory] = useState<ClosedConnectionItem[]>([]);
   const prevConnsRef = useRef<Map<string, ConnectionItem>>(new Map());
   const [connPaused, setConnPaused] = useState(false);
 
   const [ruleProviders, setRuleProviders] = useState<RuleProviderItem[]>([]);
   const [updatingProvider, setUpdatingProvider] = useState<string | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [uptimeTick, setUptimeTick] = useState(0);
 
   // Loading states
   const [testingNodes, setTestingNodes] = useState<Set<string>>(() => new Set());
@@ -106,6 +104,7 @@ export function App() {
   >({});
   const [testingAll, setTestingAll] = useState(false);
   const [refreshingSubs, setRefreshingSubs] = useState(false);
+  const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
   const [busyTun, setBusyTun] = useState(false);
 
   const proxiesRef = useRef<ProxiesOverview>(proxies);
@@ -124,6 +123,18 @@ export function App() {
   const [logsModalOpen, setLogsModalOpen] = useState(false);
   const [genYamlPreview, setGenYamlPreview] = useState<string | null>(null);
 
+  // App & Core Updater states
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const [appUpdateError, setAppUpdateError] = useState<string | null>(null);
+  const [coreUpdate, setCoreUpdate] = useState<CoreUpdateInfo | null>(null);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
+  const [downloadingAppUpdate, setDownloadingAppUpdate] = useState(false);
+  const [downloadedAppFile, setDownloadedAppFile] =
+    useState<DownloadedUpdateResult | null>(null);
+  const [checkingCoreUpdate, setCheckingCoreUpdate] = useState(false);
+  const [upgradingCore, setUpgradingCore] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+
   const [deleteDialog, setDeleteDialog] = useState<{
     name: string;
     impact?: string;
@@ -134,6 +145,7 @@ export function App() {
     title: string;
     description: string;
     hint?: string;
+    icon?: React.ReactNode;
     confirmLabel: string;
     onConfirm: () => Promise<void>;
   } | null>(null);
@@ -141,17 +153,26 @@ export function App() {
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
 
+  const navigateTab = useCallback((nextTab: NavTab) => {
+    setTab(nextTab);
+    setSearchQuery("");
+  }, []);
+
   const notify = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3000);
+    toastTimer.current = window.setTimeout(
+      () => setToast(null),
+      error ? 4500 : 3000
+    );
   }, []);
 
   const mergeConnections = useCallback((next: ConnectionsSnapshot) => {
     const nextIds = new Set(next.connections.map((c) => c.id));
-    const newlyClosed: ConnectionItem[] = [];
+    const nowMs = Date.now();
+    const newlyClosed: ClosedConnectionItem[] = [];
     for (const [id, oldItem] of prevConnsRef.current.entries()) {
-      if (!nextIds.has(id)) newlyClosed.push(oldItem);
+      if (!nextIds.has(id)) newlyClosed.push({ ...oldItem, closedAt: nowMs });
     }
     if (newlyClosed.length > 0) {
       setClosedHistory((prev) => [...newlyClosed, ...prev].slice(0, 80));
@@ -177,6 +198,8 @@ export function App() {
         setRuleProviders(rp);
       } else {
         setProxies(EMPTY_PROXIES);
+        setConnections(EMPTY_CONNECTIONS);
+        prevConnsRef.current = new Map();
       }
     } catch (err) {
       notify(String(err), true);
@@ -186,7 +209,29 @@ export function App() {
   useEffect(() => {
     void loadAll();
     const timer = window.setTimeout(() => void loadAll(), 1400);
-    return () => window.clearTimeout(timer);
+    const silentUpdateTimer = window.setTimeout(() => {
+      void api
+        .checkAppUpdate()
+        .then((info) => {
+          if (info.hasUpdate) setAppUpdate(info);
+        })
+        .catch(() => {
+          // Silent background check
+        });
+    }, 3800);
+    let unlistenTray: (() => void) | null = null;
+    if (isTauri()) {
+      void listen("tray-state-updated", () => {
+        void loadAll();
+      }).then((fn) => {
+        unlistenTray = fn;
+      });
+    }
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(silentUpdateTimer);
+      if (unlistenTray) unlistenTray();
+    };
   }, [loadAll]);
 
   useEffect(() => {
@@ -194,10 +239,14 @@ export function App() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [state?.config.settings.theme]);
 
+  // Keep polling during cold boot until core becomes ready or reports an error
   useEffect(() => {
-    const id = window.setInterval(() => setUptimeTick((v) => v + 1), 1000);
+    if (!state || state.core.running || state.core.lastError) return;
+    const id = window.setInterval(() => {
+      void loadAll();
+    }, 1500);
     return () => window.clearInterval(id);
-  }, []);
+  }, [state, loadAll]);
 
   // Poll live traffic (30 samples x 2s = 60s window)
   useEffect(() => {
@@ -276,9 +325,15 @@ export function App() {
     };
   }, [logsModalOpen]);
 
-  // 3-OS frameless window actions
+  // 3-OS frameless window actions (never hijack clicks on buttons/inputs; handle double-click maximize cleanly)
   const handleStartDrag = (e: React.MouseEvent) => {
     if (e.button !== 0 || !isTauri()) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, a, [role='button'], [role='switch']")) return;
+    if (e.detail === 2) {
+      void getCurrentWindow().toggleMaximize();
+      return;
+    }
     void getCurrentWindow().startDragging();
   };
   const handleMinimize = () => {
@@ -532,6 +587,18 @@ export function App() {
   };
 
   const handleTestSingle = async (name: string) => {
+    let matchedType = "";
+    for (const g of proxiesRef.current.groups) {
+      const found = g.nodes.find((n) => n.name === name);
+      if (found) {
+        matchedType = found.nodeType;
+        break;
+      }
+    }
+    if (!isTestableNode(name, matchedType)) {
+      notify(`${name} 为内置本地策略，无需测速`);
+      return;
+    }
     markNodesTesting([name], 1);
     try {
       const delay = await api.testProxyDelay(name);
@@ -595,7 +662,7 @@ export function App() {
   };
 
   // Subscription actions
-  const handleImportUrl = async (url: string) => {
+  const handleImportUrl = async (url: string): Promise<boolean> => {
     try {
       const next = await api.importUrlSubscription(url);
       setState(next);
@@ -604,8 +671,10 @@ export function App() {
         setProxies(await api.getProxies());
       }
       notify("已导入订阅并重载内核");
+      return true;
     } catch (err) {
       notify(String(err), true);
+      return false;
     }
   };
 
@@ -622,6 +691,22 @@ export function App() {
     }
   };
 
+  const handleRefreshOneSub = async (id: string) => {
+    setRefreshingSubId(id);
+    try {
+      const next = await api.refreshSubscription(id);
+      setState(next);
+      if (next.core.running) {
+        setProxies(await api.getProxies());
+      }
+      notify("订阅已更新并重载节点");
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setRefreshingSubId(null);
+    }
+  };
+
   const handleOpenEditYaml = async (sub: Subscription) => {
     try {
       const payload = await api.getSubscriptionYaml(sub.id);
@@ -629,6 +714,83 @@ export function App() {
       setYamlModalOpen(true);
     } catch (err) {
       notify(String(err), true);
+    }
+  };
+
+  const handleCheckAppUpdate = async (openModal = true) => {
+    setCheckingAppUpdate(true);
+    setAppUpdateError(null);
+    if (openModal) setUpdateModalOpen(true);
+    try {
+      const info = await api.checkAppUpdate();
+      setAppUpdate(info);
+      setDownloadedAppFile(null);
+      notify(info.message);
+    } catch (err) {
+      const msg = String(err);
+      setAppUpdateError(msg);
+      notify(msg, true);
+    } finally {
+      setCheckingAppUpdate(false);
+    }
+  };
+
+  const handleDownloadAppUpdate = async (downloadUrl: string, assetName: string) => {
+    setDownloadingAppUpdate(true);
+    try {
+      const res = await api.downloadAppUpdate(downloadUrl, assetName);
+      setDownloadedAppFile(res);
+      notify(`安装包已下载至 ${res.filePath}`);
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setDownloadingAppUpdate(false);
+    }
+  };
+
+  const handleCheckCoreUpdate = async () => {
+    setCheckingCoreUpdate(true);
+    try {
+      const info = await api.checkCoreUpdate();
+      setCoreUpdate(info);
+      notify(info.message);
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setCheckingCoreUpdate(false);
+    }
+  };
+
+  const handleUpgradeCore = async () => {
+    setUpgradingCore(true);
+    try {
+      const res = await api.upgradeMihomoCore();
+      setState(res.snapshot);
+      if (res.snapshot.core.running) {
+        setProxies(await api.getProxies());
+      }
+      setCoreUpdate((prev) =>
+        prev
+          ? {
+              ...prev,
+              currentVersion: res.newVersion,
+              latestVersion: res.newVersion,
+              hasUpdate: false,
+              message: `当前 Mihomo 内核 ${res.newVersion} 已是最新版本`,
+            }
+          : null
+      );
+      if (res.tunNeedsRegrant) {
+        notify(
+          `内核已升级至 ${res.newVersion}，新内核开启 TUN 需点击「一次授权」重新赋权`
+        );
+      } else {
+        notify(`Mihomo 内核已升级至 ${res.newVersion} 并重启生效`);
+      }
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setUpgradingCore(false);
     }
   };
 
@@ -671,26 +833,43 @@ export function App() {
   const progressPct =
     subscriptions.length === 0
       ? 0
-      : Math.min(100, Math.max(20, enabledSubs.length * 25));
+      : settings.useClientRules
+        ? Math.round((enabledSubs.length / subscriptions.length) * 100)
+        : activeSingleSub
+          ? 100
+          : 0;
 
-  // Keep uptime ticking smoothly
-  void uptimeTick;
-  const uptimeText = formatUptime(state.core.startedAt);
   const footerRightText = settings.useClientRules ? "多合一" : "单订阅";
+  const firstGroup = proxies.groups[0];
+  const isMainGroupTesting =
+    testingAll || Boolean(firstGroup && groupTestProgress[firstGroup.name]);
+
+  const requestRestartCoreDialog = () =>
+    setDangerDialog({
+      title: "确认重启 Mihomo 内核？",
+      description: `执行后将重启本地 Mihomo 内核进程，并短暂中断当前 ${connections.connections.length} 条活跃连接。`,
+      hint: "提示：客户端会在 1-2 秒内自动恢复连接，不影响已保存的订阅与规则。",
+      icon: <RefreshCw size={19} />,
+      confirmLabel: "确认重启",
+      onConfirm: async () => {
+        const next = await api.restartCore();
+        setState(next);
+        if (next.core.running) setProxies(await api.getProxies());
+        notify("Mihomo 内核已重启");
+      },
+    });
 
   return (
     <div className="app-shell">
       <Sidebar
         activeTab={tab}
-        onSelectTab={(nextTab) => {
-          setTab(nextTab);
-          setSearchQuery("");
-        }}
+        onSelectTab={navigateTab}
         activeConnCount={connections.connections.length}
+        hasAppUpdate={Boolean(appUpdate?.hasUpdate)}
         subLabel={subLabel}
         subRightMeta={subRightMeta}
         progressPercent={progressPct}
-        uptimeText={uptimeText}
+        startedAt={state.core.startedAt}
         footerRightText={footerRightText}
         platform={platform}
         onMinimize={handleMinimize}
@@ -703,11 +882,13 @@ export function App() {
         <Titlebar
           activeTab={tab}
           running={state.core.running}
+          lastError={state.core.lastError}
           version={state.core.version}
           memoryBytes={connections.memory}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
-          testingDelay={testingAll}
+          testingDelay={isMainGroupTesting}
+          canDelayTest={Boolean(firstGroup && firstGroup.nodes.length > 0)}
           onRunDelayTest={() => void handleDelayTestAll()}
           theme={settings.theme}
           onToggleTheme={handleToggleTheme}
@@ -739,7 +920,9 @@ export function App() {
               onToggleTun={(e) => void handleToggleTun(e)}
               onSelectProxy={(g, n) => void handleSelectProxy(g, n)}
               onTestSingle={(n) => void handleTestSingle(n)}
-              onGoTab={(t) => setTab(t)}
+              onOpenLogs={() => setLogsModalOpen(true)}
+              onRequestRestartCore={requestRestartCoreDialog}
+              onGoTab={navigateTab}
             />
           )}
 
@@ -761,7 +944,7 @@ export function App() {
               onReorderSingleGroups={(sid, names) =>
                 void handleReorderSingleGroups(sid, names)
               }
-              onGoSubscriptions={() => setTab("subscriptions")}
+              onGoSubscriptions={() => navigateTab("subscriptions")}
             />
           )}
 
@@ -774,9 +957,11 @@ export function App() {
               activeSingleSubId={settings.activeSingleSubId}
               searchQuery={searchQuery}
               refreshing={refreshingSubs}
+              refreshingSubId={refreshingSubId}
               onImportUrl={handleImportUrl}
               onOpenLocalImport={() => setImportLocalOpen(true)}
               onRefreshAll={() => void handleRefreshAllSubs()}
+              onRefreshOne={(id) => void handleRefreshOneSub(id)}
               onToggleMultiSub={(id, en) =>
                 void api
                   .toggleSubscription(id, en)
@@ -809,7 +994,7 @@ export function App() {
                   },
                 })
               }
-              onGoSettings={() => setTab("settings")}
+              onGoSettings={() => navigateTab("settings")}
             />
           )}
 
@@ -832,6 +1017,7 @@ export function App() {
                   title: "确认断开全部活跃连接？",
                   description: `即将中断当前 ${connections.connections.length} 条活跃连接，正在进行中的下载或长连接将短暂重连。`,
                   hint: "提示：不会影响已保存的订阅、代理分组与自定义规则。",
+                  icon: <X size={19} />,
                   confirmLabel: "确认断开",
                   onConfirm: async () => {
                     await api.closeAllConnections();
@@ -853,7 +1039,7 @@ export function App() {
               ruleProviders={ruleProviders}
               updatingProvider={updatingProvider}
               searchQuery={searchQuery}
-              onGoSettings={() => setTab("settings")}
+              onGoSettings={() => navigateTab("settings")}
               onCreateGroup={() => {
                 setEditingGroup(null);
                 setGroupModalOpen(true);
@@ -863,7 +1049,19 @@ export function App() {
                 setGroupModalOpen(true);
               }}
               onReorderGroups={(ids) => void handleReorderGroups(ids)}
-              onApplyBuiltinRuleset={() => void handleApplyBuiltinRuleset()}
+              onApplyBuiltinRuleset={() =>
+                setDangerDialog({
+                  title: "恢复推荐内置代理分组与规则？",
+                  description:
+                    "执行后将重置为客户端内置的 10 个策略分组与 28 条 MetaCubeX 规则集（保留你手动添加的非内置自定义规则）。",
+                  hint: "注意：你此前自定义新增或修改过的代理分组将被重置为默认配置。",
+                  icon: <RotateCcw size={19} />,
+                  confirmLabel: "确认恢复",
+                  onConfirm: async () => {
+                    await handleApplyBuiltinRuleset();
+                  },
+                })
+              }
               onUpdateRuleProvider={(name) => void handleUpdateRuleProvider(name)}
               onCreateRule={() => {
                 setEditingRule(null);
@@ -890,9 +1088,19 @@ export function App() {
               settings={settings}
               core={state.core}
               busyTun={busyTun}
+              appUpdate={appUpdate}
+              coreUpdate={coreUpdate}
+              checkingAppUpdate={checkingAppUpdate}
+              checkingCoreUpdate={checkingCoreUpdate}
+              upgradingCore={upgradingCore}
               onUpdateSettings={(next) => void handleUpdateSettings(next)}
+              onNotifyError={(msg) => notify(msg, true)}
               onToggleTun={(en) => void handleToggleTun(en)}
               onGrantTun={() => void handleGrantTun()}
+              onCheckAppUpdate={() => void handleCheckAppUpdate(true)}
+              onOpenUpdateModal={() => setUpdateModalOpen(true)}
+              onCheckCoreUpdate={() => void handleCheckCoreUpdate()}
+              onUpgradeCore={() => void handleUpgradeCore()}
               onOpenLogs={() => setLogsModalOpen(true)}
               onOpenConfigDir={() =>
                 void api
@@ -906,20 +1114,7 @@ export function App() {
                   .then(setGenYamlPreview)
                   .catch((err) => notify(String(err), true))
               }
-              onRequestRestartCore={() =>
-                setDangerDialog({
-                  title: "确认重启 Mihomo 内核？",
-                  description: `执行后将重启本地 Mihomo 内核进程，并短暂中断当前 ${connections.connections.length} 条活跃连接。`,
-                  hint: "提示：客户端会在 1-2 秒内自动恢复连接，不影响已保存的订阅与规则。",
-                  confirmLabel: "确认重启",
-                  onConfirm: async () => {
-                    const next = await api.restartCore();
-                    setState(next);
-                    if (next.core.running) setProxies(await api.getProxies());
-                    notify("Mihomo 内核已重启");
-                  },
-                })
-              }
+              onRequestRestartCore={requestRestartCoreDialog}
               onRequestClearCache={() =>
                 setDangerDialog({
                   title: "确认清除缓存并重置连接？",
@@ -938,6 +1133,29 @@ export function App() {
           )}
         </main>
       </div>
+
+      {/* Modal 4: Client Version & Release Update */}
+      <UpdateModal
+        open={updateModalOpen}
+        info={appUpdate}
+        checkError={appUpdateError}
+        checking={checkingAppUpdate}
+        downloading={downloadingAppUpdate}
+        downloaded={downloadedAppFile}
+        onClose={() => setUpdateModalOpen(false)}
+        onRecheck={() => void handleCheckAppUpdate(true)}
+        onDownload={(u, n) => void handleDownloadAppUpdate(u, n)}
+        onOpenExternal={(target) =>
+          void api
+            .openExternalUrl(target)
+            .catch((err) => notify(String(err), true))
+        }
+        onOpenFolder={(fp) =>
+          void api
+            .openDownloadedFolder(fp)
+            .catch((err) => notify(String(err), true))
+        }
+      />
 
       {/* Modal 1: Create / Edit Proxy Group */}
       <GroupModal
@@ -1026,13 +1244,16 @@ export function App() {
         title={dangerDialog?.title || ""}
         description={dangerDialog?.description || ""}
         hint={dangerDialog?.hint}
+        icon={dangerDialog?.icon}
         confirmLabel={dangerDialog?.confirmLabel}
         onClose={() => setDangerDialog(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (dangerDialog) {
-            void dangerDialog
-              .onConfirm()
-              .catch((err) => notify(String(err), true));
+            try {
+              await dangerDialog.onConfirm();
+            } catch (err) {
+              notify(String(err), true);
+            }
           }
         }}
       />
@@ -1043,11 +1264,13 @@ export function App() {
         targetName={deleteDialog?.name || ""}
         impactText={deleteDialog?.impact}
         onClose={() => setDeleteDialog(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteDialog) {
-            void deleteDialog
-              .onConfirm()
-              .catch((err) => notify(String(err), true));
+            try {
+              await deleteDialog.onConfirm();
+            } catch (err) {
+              notify(String(err), true);
+            }
           }
         }}
       />
@@ -1065,10 +1288,13 @@ export function App() {
             type="button"
             className="btn btn-text-danger btn-sm"
             onClick={() =>
-              void api.clearLogs().then(() => {
-                setLogs([]);
-                notify("运行日志已清空");
-              })
+              void api
+                .clearLogs()
+                .then(() => {
+                  setLogs([]);
+                  notify("运行日志已清空");
+                })
+                .catch((err) => notify(String(err), true))
             }
           >
             <Trash2 size={14} />
@@ -1080,7 +1306,12 @@ export function App() {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => void api.getLogs().then(setLogs)}
+              onClick={() =>
+                void api
+                  .getLogs()
+                  .then(setLogs)
+                  .catch((err) => notify(String(err), true))
+              }
             >
               <RefreshCw size={14} />
               <span>刷新</span>
@@ -1109,8 +1340,8 @@ export function App() {
                     color:
                       entry.level === "error"
                         ? "var(--error)"
-                        : entry.level === "warning"
-                          ? "var(--warning)"
+                        : entry.level === "warning" || entry.level === "warn"
+                          ? "var(--warning-fg)"
                           : "var(--text)",
                     wordBreak: "break-all",
                   }}
@@ -1150,7 +1381,14 @@ export function App() {
       </Modal>
 
       {toast && (
-        <div className={`toast ${toast.error ? "error" : ""}`}>{toast.msg}</div>
+        <div
+          role={toast.error ? "alert" : "status"}
+          className={`toast ${toast.error ? "error" : ""}`}
+          onClick={() => setToast(null)}
+          title="点击关闭提示"
+        >
+          {toast.msg}
+        </div>
       )}
     </div>
   );

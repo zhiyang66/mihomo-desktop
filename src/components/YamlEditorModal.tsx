@@ -35,6 +35,7 @@ export function YamlEditorModal({
   const [content, setContent] = useState("");
   const [lintMsg, setLintMsg] = useState<string>("YAML 语法校验通过");
   const [lintOk, setLintOk] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const gutterRef = useRef<HTMLDivElement>(null);
 
@@ -42,12 +43,24 @@ export function YamlEditorModal({
     if (open && payload) {
       setName(payload.subscription.name);
       setUrl(payload.subscription.url);
-      setInterval(String(payload.subscription.interval || 86400));
+      setInterval(String(payload.subscription.interval ?? 86400));
       setContent(payload.content);
       setLintOk(true);
       setLintMsg("YAML 语法校验通过");
+      setError(null);
     }
   }, [open, payload]);
+
+  const intervalOptions = useMemo(() => {
+    if (INTERVAL_OPTIONS.some((o) => o.value === interval)) {
+      return INTERVAL_OPTIONS;
+    }
+    const hrs = Math.max(1, Math.round(Number(interval) / 3600));
+    return [
+      { value: interval, label: `自定义 (${hrs} 小时)` },
+      ...INTERVAL_OPTIONS,
+    ];
+  }, [interval]);
 
   const lineCount = useMemo(
     () => Math.max(13, content.split("\n").length),
@@ -71,6 +84,7 @@ export function YamlEditorModal({
     e.preventDefault();
     if (!payload) return;
     setSaving(true);
+    setError(null);
     try {
       await onSave({
         id: payload.subscription.id,
@@ -80,6 +94,11 @@ export function YamlEditorModal({
         yamlContent: content,
       });
       onClose();
+    } catch (err) {
+      const msg = String(err);
+      setLintOk(false);
+      setLintMsg("保存校验失败");
+      setError(msg);
     } finally {
       setSaving(false);
     }
@@ -129,6 +148,7 @@ export function YamlEditorModal({
         onSubmit={handleSubmit}
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
+        {error && <div className="form-error-banner" role="alert">{error}</div>}
         {/* Stitch 09_modal_yaml exact 4-column metadata row */}
         <div className="form-grid-4">
           <div className="field">
@@ -159,8 +179,9 @@ export function YamlEditorModal({
             <label className="field-label">自动更新间隔</label>
             <SelectMenu
               ariaLabel="自动更新间隔"
-              value={interval}
-              options={INTERVAL_OPTIONS}
+              value={payload?.subscription.kind === "file" ? "0" : interval}
+              disabled={payload?.subscription.kind === "file"}
+              options={intervalOptions}
               onChange={setInterval}
             />
           </div>
@@ -183,7 +204,11 @@ export function YamlEditorModal({
               spellCheck={false}
               value={content}
               placeholder="# 若远程订阅尚未缓存到本地，请先点击「更新」拉取后编辑，或直接在此粘贴 YAML"
-              onChange={(e) => setContent(e.target.value)}
+              onChange={(e) => {
+                setContent(e.target.value);
+                setLintOk(true);
+                setLintMsg("已修改，待校验");
+              }}
               onScroll={(e) => {
                 if (gutterRef.current) {
                   gutterRef.current.scrollTop = e.currentTarget.scrollTop;

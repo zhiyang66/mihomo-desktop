@@ -5,8 +5,10 @@ set -euo pipefail
 # Usage:
 #   ./scripts/download-mihomo.sh                              # auto-detect current host
 #   ./scripts/download-mihomo.sh aarch64-apple-darwin         # macOS Apple Silicon
+#   ./scripts/download-mihomo.sh x86_64-apple-darwin          # macOS Intel
 #   ./scripts/download-mihomo.sh x86_64-pc-windows-msvc       # Windows x64
 #   ./scripts/download-mihomo.sh x86_64-unknown-linux-gnu     # Linux x64
+#   ./scripts/download-mihomo.sh aarch64-unknown-linux-gnu    # Linux arm64
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="$ROOT_DIR/src-tauri/binaries"
@@ -29,32 +31,46 @@ if [ -z "$TARGET" ]; then
 fi
 
 case "$TARGET" in
-  x86_64-unknown-linux-gnu)   PREFIX="mihomo-linux-amd64-v2-"; EXT="gz"; OUT="mihomo-${TARGET}" ;;
-  aarch64-unknown-linux-gnu)  PREFIX="mihomo-linux-arm64-";    EXT="gz"; OUT="mihomo-${TARGET}" ;;
-  aarch64-apple-darwin)       PREFIX="mihomo-darwin-arm64-";   EXT="gz"; OUT="mihomo-${TARGET}" ;;
-  x86_64-apple-darwin)        PREFIX="mihomo-darwin-amd64-";   EXT="gz"; OUT="mihomo-${TARGET}" ;;
+  x86_64-unknown-linux-gnu)   PREFIX="mihomo-linux-amd64-v2-";   EXT="gz";  OUT="mihomo-${TARGET}" ;;
+  aarch64-unknown-linux-gnu)  PREFIX="mihomo-linux-arm64-";      EXT="gz";  OUT="mihomo-${TARGET}" ;;
+  aarch64-apple-darwin)       PREFIX="mihomo-darwin-arm64-";     EXT="gz";  OUT="mihomo-${TARGET}" ;;
+  x86_64-apple-darwin)        PREFIX="mihomo-darwin-amd64-v2-";  EXT="gz";  OUT="mihomo-${TARGET}" ;;
   x86_64-pc-windows-msvc)     PREFIX="mihomo-windows-amd64-v2-"; EXT="zip"; OUT="mihomo-${TARGET}.exe" ;;
+  aarch64-pc-windows-msvc)    PREFIX="mihomo-windows-arm64-";    EXT="zip"; OUT="mihomo-${TARGET}.exe" ;;
   *)
     echo "Unsupported target: $TARGET"
     exit 1
     ;;
 esac
 
-URL=$(curl -sSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | python3 -c "
+AUTH_ARGS=(-H "Accept: application/vnd.github+json" -H "User-Agent: mihomo-meta-desktop-downloader")
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  AUTH_ARGS+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+fi
+
+RELEASE_JSON="$(curl -fsSL --retry 3 "${AUTH_ARGS[@]}" https://api.github.com/repos/MetaCubeX/mihomo/releases/latest)"
+
+URL="$(printf '%s' "$RELEASE_JSON" | python3 -c "
 import sys, json
 d = json.load(sys.stdin)
-for a in d.get('assets', []):
-    n = a['name']
-    if n.startswith('${PREFIX}') and n.endswith('.${EXT}') and 'go12' not in n:
-        print(a['browser_download_url'])
-        sys.exit(0)
-sys.exit(1)
-")
+prefix = '${PREFIX}'
+ext = '.${EXT}'
+def pick(pfx):
+    for a in d.get('assets', []):
+        n = a['name']
+        if n.startswith(pfx) and n.endswith(ext) and all(x not in n for x in ('go12', 'compatible', 'alpha')):
+            return a['browser_download_url']
+    return None
+url = pick(prefix) or pick(prefix.replace('-v2-', '-'))
+if not url:
+    sys.exit(1)
+print(url)
+")"
 
 echo "Target : $TARGET"
 echo "URL    : $URL"
 TMP_FILE="$(mktemp)"
-curl -fL --retry 3 "$URL" -o "$TMP_FILE"
+curl -fsSL --retry 3 "$URL" -o "$TMP_FILE"
 
 if [ "$EXT" = "gz" ]; then
   gunzip -f -c "$TMP_FILE" > "$BIN_DIR/$OUT"

@@ -71,6 +71,7 @@ export function RuleModal({
   onRequestDelete,
 }: RuleModalProps) {
   const [draft, setDraft] = useState<CustomRule>(EMPTY_RULE);
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const targetOptions = useMemo(() => {
@@ -85,6 +86,7 @@ export function RuleModal({
   useEffect(() => {
     if (open) {
       setDraft(initial ? { ...initial } : { ...EMPTY_RULE });
+      setError(null);
     }
   }, [open, initial]);
 
@@ -92,9 +94,12 @@ export function RuleModal({
     e.preventDefault();
     if (!draft.payload.trim()) return;
     setSaving(true);
+    setError(null);
     try {
       await onSave(draft);
       onClose();
+    } catch (err) {
+      setError(String(err));
     } finally {
       setSaving(false);
     }
@@ -143,6 +148,7 @@ export function RuleModal({
         onSubmit={handleSubmit}
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
+        {error && <div className="form-error-banner" role="alert">{error}</div>}
         <div className="form-grid-2">
           <div className="field">
             <label className="field-label">规则类型</label>
@@ -150,9 +156,18 @@ export function RuleModal({
               ariaLabel="规则类型"
               value={draft.ruleType}
               options={RULE_TYPE_OPTIONS}
-              onChange={(val) =>
-                setDraft({ ...draft, ruleType: val as CustomRule["ruleType"] })
-              }
+              onChange={(val) => {
+                const nextType = val as CustomRule["ruleType"];
+                const nextPayload =
+                  nextType === "RULE-SET"
+                    ? BUILTIN_RULESET_NAMES.includes(draft.payload)
+                      ? draft.payload
+                      : BUILTIN_RULESET_NAMES[0]
+                    : draft.ruleType === "RULE-SET"
+                      ? ""
+                      : draft.payload;
+                setDraft({ ...draft, ruleType: nextType, payload: nextPayload });
+              }}
             />
           </div>
 

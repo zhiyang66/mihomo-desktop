@@ -182,6 +182,12 @@ code,
   background-clip: content-box;
 }
 
+:root[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(174, 198, 255, 0.55);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
 /* Keyframes (exact Stitch motion spec) */
 @keyframes status-pulse {
   0%,
@@ -230,8 +236,10 @@ code,
 
 @media (prefers-reduced-motion: reduce) {
   .status-dot,
-  .workspace > section,
+  .workspace-inner > section,
   .modal-card,
+  .group-help-popover,
+  .toast,
   .is-spinning {
     animation: none !important;
   }

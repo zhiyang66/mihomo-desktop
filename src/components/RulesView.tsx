@@ -42,10 +42,11 @@ interface RulesViewProps {
 const RULE_TABS = [
   { id: "ALL", label: "全部" },
   { id: "RULE-SET", label: "规则集" },
-  { id: "DOMAIN-SUFFIX", label: "域名后缀" },
+  { id: "DOMAIN_ALL", label: "域名" },
   { id: "GEOSITE", label: "站点集合" },
   { id: "GEOIP", label: "IP 归属地" },
   { id: "IP-CIDR", label: "IP 网段" },
+  { id: "PROCESS-NAME", label: "进程" },
 ] as const;
 
 const FEATURED_PROVIDERS = [
@@ -127,8 +128,14 @@ export function RulesView({
   const [inspection, setInspection] = useState<SubscriptionInspection | null>(null);
 
   useEffect(() => {
-    if (!selectedSubId && subscriptions.length > 0) {
-      setSelectedSubId(activeSingleSubId || subscriptions[0].id);
+    const exists = subscriptions.some((s) => s.id === selectedSubId);
+    if (!exists && subscriptions.length > 0) {
+      const preferred =
+        subscriptions.find((s) => s.id === activeSingleSubId)?.id ||
+        subscriptions[0].id;
+      setSelectedSubId(preferred);
+    } else if (subscriptions.length === 0 && selectedSubId) {
+      setSelectedSubId("");
     }
   }, [activeSingleSubId, subscriptions, selectedSubId]);
 
@@ -241,10 +248,22 @@ export function RulesView({
     return total;
   }, [rules, providerMap]);
 
+  const matchesRuleTab = (ruleType: string) => {
+    if (ruleTab === "ALL") return true;
+    if (ruleTab === "DOMAIN_ALL") {
+      return (
+        ruleType === "DOMAIN" ||
+        ruleType === "DOMAIN-SUFFIX" ||
+        ruleType === "DOMAIN-KEYWORD"
+      );
+    }
+    return ruleType === ruleTab;
+  };
+
   const filteredRules = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return rules.filter((r) => {
-      if (ruleTab !== "ALL" && r.ruleType !== ruleTab) return false;
+      if (!matchesRuleTab(r.ruleType)) return false;
       if (
         q &&
         !r.payload.toLowerCase().includes(q) &&
@@ -262,7 +281,7 @@ export function RulesView({
     const list = inspection?.rules || [];
     const q = searchQuery.trim().toLowerCase();
     return list.filter((r) => {
-      if (ruleTab !== "ALL" && r.ruleType !== ruleTab) return false;
+      if (!matchesRuleTab(r.ruleType)) return false;
       if (
         q &&
         !r.payload.toLowerCase().includes(q) &&
@@ -308,47 +327,45 @@ export function RulesView({
 
   return (
     <div className="workspace-inner">
-      {/* Section 1: 3-Column Rule Providers Status (Stitch 05_rules exact) */}
-      <section aria-label="规则集状态" className="provider-grid-3">
-        {top3Providers.map((prov) => (
-          <article key={prov.name} className="card provider-card">
-            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-              <span className="section-title mono" style={{ fontSize: 14 }}>
-                {prov.name}
-              </span>
-              <span
-                className="mono"
-                style={{
-                  fontSize: 12.5,
-                  color: "var(--text-sub)",
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
+      {/* Section 1: 3-Column Rule Providers Status (only active in client-rules multi-sub mode) */}
+      {useClientRules && (
+        <section aria-label="规则集状态" className="provider-grid-3">
+          {top3Providers.map((prov) => (
+            <article key={prov.name} className="card provider-card">
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <span className="section-title mono" style={{ fontSize: 14 }}>
+                  {prov.name}
+                </span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 12.5,
+                    color: "var(--text-sub)",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {prov.subtitle}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-icon provider-refresh-btn"
+                disabled={updatingProvider === prov.name}
+                onClick={() => onUpdateRuleProvider(prov.name)}
+                title={`更新规则集 ${prov.name}`}
+                aria-label={`更新 ${prov.name}`}
               >
-                {prov.subtitle}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="btn btn-icon"
-              style={{
-                background: "var(--surface-container)",
-                color: "var(--primary)",
-              }}
-              disabled={updatingProvider === prov.name}
-              onClick={() => onUpdateRuleProvider(prov.name)}
-              title={`更新规则集 ${prov.name}`}
-              aria-label={`更新 ${prov.name}`}
-            >
-              <RefreshCw
-                size={15}
-                className={updatingProvider === prov.name ? "is-spinning" : ""}
-              />
-            </button>
-          </article>
-        ))}
-      </section>
+                <RefreshCw
+                  size={15}
+                  className={updatingProvider === prov.name ? "is-spinning" : ""}
+                />
+              </button>
+            </article>
+          ))}
+        </section>
+      )}
 
       {/* Section 2: Subscription Source Selector — ONLY shown when Multi-Sub Mode is OFF */}
       {!useClientRules && (

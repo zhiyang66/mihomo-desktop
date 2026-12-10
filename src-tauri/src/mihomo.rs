@@ -21,6 +21,7 @@ const MAX_LOGS: usize = 250;
 
 pub struct MihomoManager {
     child: Arc<Mutex<Option<Child>>>,
+    lifecycle_lock: Arc<Mutex<()>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     last_error: Arc<Mutex<Option<String>>>,
     version: Arc<Mutex<Option<String>>>,
@@ -38,6 +39,7 @@ impl MihomoManager {
             .expect("failed to build local reqwest client");
         Self {
             child: Arc::new(Mutex::new(None)),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
             last_error: Arc::new(Mutex::new(None)),
             version: Arc::new(Mutex::new(None)),
@@ -68,16 +70,27 @@ impl MihomoManager {
         {
             "mihomo-x86_64-pc-windows-msvc.exe"
         }
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        {
+            "mihomo-aarch64-pc-windows-msvc.exe"
+        }
         #[cfg(not(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "linux", target_arch = "aarch64"),
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "macos", target_arch = "x86_64"),
-            all(target_os = "windows", target_arch = "x86_64")
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64")
         )))]
         {
             "mihomo"
         }
+    }
+
+    pub fn managed_binary_path() -> PathBuf {
+        store::app_data_dir()
+            .join("bin")
+            .join(Self::target_sidecar_name())
     }
 
     pub fn find_binary() -> Option<PathBuf> {
@@ -85,6 +98,8 @@ impl MihomoManager {
         let sidecar_name = Self::target_sidecar_name();
 
         let mut candidates: Vec<PathBuf> = Vec::new();
+        // Prefer user-upgraded core binary stored in writable app data directory
+        candidates.push(Self::managed_binary_path());
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join(plain_name));
@@ -179,6 +194,7 @@ impl MihomoManager {
         CoreStatus {
             running,
             version,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             binary_path: bin.map(|p| p.display().to_string()),
             config_path: store::mihomo_config_path().display().to_string(),
             data_dir: store::app_data_dir().display().to_string(),
@@ -194,6 +210,11 @@ impl MihomoManager {
     }
 
     pub async fn start(&self, cfg: &AppConfig) -> Result<()> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.start_unlocked(cfg).await
+    }
+
+    async fn start_unlocked(&self, cfg: &AppConfig) -> Result<()> {
         let (running, _) = self.is_running().await;
         if running {
             return Ok(());
@@ -234,10 +255,14 @@ impl MihomoManager {
 
         if let Some(stdout) = child.stdout.take() {
             let logs = self.logs.clone();
+            let last_err = self.last_error.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let level = detect_log_level(&line);
+                    if level == "error" {
+                        *last_err.lock().await = Some(line.clone());
+                    }
                     let mut guard = logs.lock().await;
                     if guard.len() >= MAX_LOGS {
                         guard.pop_front();
@@ -276,8 +301,8 @@ impl MihomoManager {
 
         *self.child.lock().await = Some(child);
 
-        // Wait up to 4.5s for external-controller to become ready
-        for _ in 0..30 {
+        // Wait up to ~8s for external-controller to become ready (handles cold provider loads)
+        for _ in 0..54 {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let (still_alive, _) = self.is_running().await;
             if !still_alive {
@@ -299,26 +324,79 @@ impl MihomoManager {
             }
         }
 
+        // Never leave a timed-out orphan child process behind
+        let _ = self.stop_unlocked().await;
         let msg = "等待 Mihomo 控制接口就绪超时".to_string();
         *self.last_error.lock().await = Some(msg.clone());
         Err(anyhow!(msg))
     }
 
     pub async fn stop(&self) -> Result<()> {
-        let mut guard = self.child.lock().await;
-        if let Some(mut ch) = guard.take() {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.stop_unlocked().await
+    }
+
+    async fn stop_unlocked(&self) -> Result<()> {
+        let maybe_child = self.child.lock().await.take();
+        if let Some(mut ch) = maybe_child {
+            let pid = ch.id();
+
+            // Send graceful SIGTERM first on Unix so Mihomo cleanly restores TUN routes & DNS
+            #[cfg(unix)]
+            if let Some(p) = pid {
+                let term_ok = std::process::Command::new("kill")
+                    .args(["-TERM", &p.to_string()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+
+                if term_ok {
+                    let exited =
+                        tokio::time::timeout(Duration::from_millis(1800), ch.wait()).await;
+                    if exited.is_ok() {
+                        *self.started_at.lock().await = None;
+                        *self.version.lock().await = None;
+                        self.push_log("info", "Mihomo 内核已停止").await;
+                        return Ok(());
+                    }
+                } else {
+                    // On macOS, a setuid-root child raises EPERM when signaled by non-root GUI;
+                    // terminate it via AppleScript instead of deadlocking on ch.wait().
+                    #[cfg(target_os = "macos")]
+                    {
+                        let script = format!(
+                            "do shell script \"kill -TERM {} 2>/dev/null || true\" with administrator privileges",
+                            p
+                        );
+                        let _ = tokio::task::spawn_blocking(move || {
+                            std::process::Command::new("osascript")
+                                .args(["-e", &script])
+                                .status()
+                        })
+                        .await;
+                        let _ = tokio::time::timeout(Duration::from_millis(2000), ch.wait()).await;
+                        *self.started_at.lock().await = None;
+                        *self.version.lock().await = None;
+                        self.push_log("info", "Mihomo 内核已停止").await;
+                        return Ok(());
+                    }
+                }
+            }
+
             let _ = ch.kill().await;
-            let _ = ch.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(1500), ch.wait()).await;
             *self.started_at.lock().await = None;
+            *self.version.lock().await = None;
             self.push_log("info", "Mihomo 内核已停止").await;
         }
         Ok(())
     }
 
     pub async fn restart(&self, cfg: &AppConfig) -> Result<()> {
-        self.stop().await?;
+        let _guard = self.lifecycle_lock.lock().await;
+        self.stop_unlocked().await?;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        self.start(cfg).await
+        self.start_unlocked(cfg).await
     }
 
     pub async fn reload_config(&self, cfg: &AppConfig) -> Result<()> {
@@ -381,11 +459,16 @@ impl MihomoManager {
             .timeout(Duration::from_secs(2))
             .send()
             .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("控制接口返回状态 {}", resp.status()));
+        }
         let val: Value = resp.json().await?;
         let ver = val
             .get("version")
             .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("控制接口未返回有效版本信息"))?
             .to_string();
         Ok(ver)
     }
@@ -981,7 +1064,7 @@ impl MihomoManager {
     }
 
     pub async fn get_connections(&self, cfg: &AppConfig) -> Result<ConnectionsSnapshot> {
-        let (running, _) = self.is_running().await;
+        let (running, pid) = self.is_running().await;
         if !running {
             return Ok(ConnectionsSnapshot::default());
         }
@@ -1004,7 +1087,18 @@ impl MihomoManager {
             .get("uploadTotal")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let memory = val.get("memory").and_then(|v| v.as_u64()).unwrap_or(0);
+        let raw_memory = val.get("memory").and_then(|v| v.as_u64()).unwrap_or(0);
+        let memory = if raw_memory > 0 {
+            raw_memory
+        } else if let Some(p) = pid {
+            tokio::task::spawn_blocking(move || read_process_rss_bytes(p))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         let mut connections = Vec::new();
         if let Some(arr) = val.get("connections").and_then(|v| v.as_array()) {
@@ -1146,6 +1240,59 @@ fn detect_log_level(line: &str) -> String {
     }
 }
 
+fn read_process_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(kb * 1024)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        // Last quoted CSV column is memory like "42,312 K" (split by "," so thousands commas stay intact)
+        let mem_col = line.trim().rsplit("\",\"").next()?;
+        let digits: String = mem_col.chars().filter(|c| c.is_ascii_digit()).collect();
+        let kb: u64 = digits.parse().ok()?;
+        Some(kb * 1024)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,7 +1363,11 @@ mod tests {
             }
         }
         let ver = version.expect("mihomo controller did not respond");
-        assert!(ver.contains("1.19"), "unexpected mihomo version: {}", ver);
+        assert!(
+            !ver.is_empty() && ver != "unknown" && ver.chars().any(|c| c.is_ascii_digit()),
+            "unexpected mihomo version: {}",
+            ver
+        );
 
         let overview = mgr.get_proxies(&cfg).await.expect("get_proxies failed");
         let primary_group = overview

@@ -44,19 +44,26 @@ export function GroupModal({
   onRequestDelete,
 }: GroupModalProps) {
   const [draft, setDraft] = useState<CustomProxyGroup>(EMPTY_GROUP);
+  const [intervalText, setIntervalText] = useState("300");
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setDraft(initial ? { ...initial } : { ...EMPTY_GROUP });
+      const next = initial ? { ...initial } : { ...EMPTY_GROUP };
+      setDraft(next);
+      setIntervalText(String(next.interval || 300));
+      setError(null);
     }
   }, [open, initial]);
 
   const enabledSubs = subscriptions.filter((s) => s.enabled);
+  const enabledIdSet = new Set(enabledSubs.map((s) => s.id));
+  const cleanedSelected = draft.subscriptionIds.filter((id) => enabledIdSet.has(id));
   const effectiveIds =
-    draft.subscriptionIds.length === 0
+    cleanedSelected.length === 0
       ? enabledSubs.map((s) => s.id)
-      : draft.subscriptionIds;
+      : cleanedSelected;
 
   const selectedNodesTotal = enabledSubs
     .filter((s) => effectiveIds.includes(s.id))
@@ -80,10 +87,24 @@ export function GroupModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft.name.trim()) return;
+    const parsedInt = Number(intervalText);
+    const clampedInterval = Number.isFinite(parsedInt)
+      ? Math.max(30, Math.min(3600, Math.round(parsedInt)))
+      : 300;
     setSaving(true);
+    setError(null);
     try {
-      await onSave(draft);
+      await onSave({
+        ...draft,
+        interval: clampedInterval,
+        subscriptionIds:
+          cleanedSelected.length === 0 || cleanedSelected.length === enabledSubs.length
+            ? []
+            : cleanedSelected,
+      });
       onClose();
+    } catch (err) {
+      setError(String(err));
     } finally {
       setSaving(false);
     }
@@ -132,6 +153,7 @@ export function GroupModal({
         onSubmit={handleSubmit}
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
+        {error && <div className="form-error-banner" role="alert">{error}</div>}
         <div className="form-grid-2">
           <div className="field">
             <label className="field-label">分组名称</label>
@@ -189,10 +211,14 @@ export function GroupModal({
                 style={{ textAlign: "right" }}
                 min={30}
                 max={3600}
-                value={draft.interval}
-                onChange={(e) =>
-                  setDraft({ ...draft, interval: Number(e.target.value) || 300 })
-                }
+                value={intervalText}
+                onChange={(e) => setIntervalText(e.target.value)}
+                onBlur={() => {
+                  const n = Number(intervalText);
+                  if (!Number.isFinite(n) || n < 30 || n > 3600) {
+                    setIntervalText(String(Math.max(30, Math.min(3600, Math.round(n || 300)))));
+                  }
+                }}
               />
             </div>
           </div>
@@ -253,6 +279,8 @@ export function GroupModal({
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={checked && effectiveIds.length <= 1}
+                        title={checked && effectiveIds.length <= 1 ? "至少保留 1 个订阅" : undefined}
                         onChange={() => toggleSub(sub.id)}
                       />
                       <span

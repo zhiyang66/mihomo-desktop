@@ -1,0 +1,198 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate tag vs package version
+        id: meta
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}"
+          if [ -z "$TAG" ]; then
+            echo "Release tag cannot be empty" >&2
+            exit 1
+          fi
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          echo "Tag=$TAG, package.json=$PKG_VER, tauri.conf.json=$TAURI_VER"
+          if [ "v$PKG_VER" != "$TAG" ] || [ "v$TAURI_VER" != "$TAG" ]; then
+            echo "Warning: version mismatch (tag=$TAG, package=$PKG_VER, tauri=$TAURI_VER)"
+          fi
+
+      - name: Create draft GitHub Release
+        id: create
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = "${{ steps.meta.outputs.tag_name }}";
+            const { owner, repo } = context.repo;
+            try {
+              const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              core.setOutput("release_id", String(existing.data.id));
+              return;
+            } catch (e) {
+              if (e.status !== 404) throw e;
+            }
+            const created = await github.rest.repos.createRelease({
+              owner,
+              repo,
+              tag_name: tag,
+              name: `Mihomo Meta Desktop ${tag}`,
+              draft: true,
+              prerelease: false,
+              generate_release_notes: true,
+              body: [
+                "### 多端安装包说明",
+                "- **Linux (x64)**：Debian/Ubuntu 推荐 `.deb`，其他发行版可选 `.AppImage` / `.rpm`",
+                "- **macOS (Apple Silicon M 系列)**：下载 `aarch64.dmg`",
+                "- **macOS (Intel)**：下载 `x64.dmg`",
+                "- **Windows (x64)**：推荐 `x64-setup.exe` 或 `.msi`",
+                "",
+                "> macOS 首次打开如遇未签名提示，可在终端执行 `xattr -cr /Applications/Mihomo.app` 或在「系统设置 → 隐私与安全性」点击「仍要打开」。",
+                "",
+                "也可在客户端「设置 → 内核与版本更新」中直接检查并一键下载当前平台安装包，以及在线升级 Mihomo 内核。",
+              ].join("\n"),
+            });
+            core.setOutput("release_id", String(created.data.id));
+
+  build-tauri:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            args: ""
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin"
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: ${{ matrix.target }}
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2
+
+      - name: Download Mihomo sidecar (Linux / macOS)
+        if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x ./scripts/download-mihomo.sh
+          ./scripts/download-mihomo.sh "${{ matrix.target }}"
+
+      - name: Download Mihomo sidecar (Windows)
+        if: runner.os == 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/binaries" | Out-Null
+          $headers = @{
+            "User-Agent" = "mihomo-meta-desktop-ci"
+            "Accept" = "application/vnd.github+json"
+          }
+          if ($env:GITHUB_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object {
+            $_.name -like "mihomo-windows-amd64-v2-*.zip" -and $_.name -notmatch "go12|compatible|alpha"
+          } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $release.assets | Where-Object {
+              $_.name -like "mihomo-windows-amd64-*.zip" -and $_.name -notmatch "go12|compatible|alpha"
+            } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            throw "Failed to locate Windows Mihomo release asset"
+          }
+          $zipPath = Join-Path $env:TEMP "mihomo.zip"
+          $extractDir = Join-Path $env:TEMP "mihomo-extract"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $exe = Get-ChildItem -Path $extractDir -Filter "*.exe" -Recurse | Select-Object -First 1
+          Copy-Item -Path $exe.FullName -Destination "src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe" -Force
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and upload Tauri artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: ${{ matrix.args }}
+
+  publish-release:
+    needs: [create-release, build-tauri]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Publish GitHub Release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            await github.rest.repos.updateRelease({
+              owner,
+              repo,
+              release_id: Number("${{ needs.create-release.outputs.release_id }}"),
+              draft: false,
+            });

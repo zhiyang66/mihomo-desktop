@@ -1,7 +1,5 @@
 import { useMemo, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
   Loader2,
   Network,
   Rss,
@@ -42,6 +40,8 @@ interface HomeViewProps {
   onToggleTun: (enable: boolean) => void;
   onSelectProxy: (group: string, name: string) => void;
   onTestSingle: (name: string) => void;
+  onOpenLogs: () => void;
+  onRequestRestartCore: () => void;
   onGoTab: (tab: "subscriptions" | "proxies" | "connections") => void;
 }
 
@@ -181,6 +181,8 @@ export function HomeView({
   onToggleTun,
   onSelectProxy,
   onTestSingle,
+  onOpenLogs,
+  onRequestRestartCore,
   onGoTab,
 }: HomeViewProps) {
   const [region, setRegion] = useState<string>("全部");
@@ -191,8 +193,15 @@ export function HomeView({
   const mainGroup = proxies.groups[0];
 
   const resolved = useMemo(() => {
+    if (settings.mode === "direct") {
+      return { name: "Direct 本地直连", nodeType: "Direct", delay: 1 as number | null };
+    }
     if (!hasSubscriptions || !mainGroup) {
-      return { name: "未导入订阅", nodeType: "直连待机", delay: null as number | null };
+      return {
+        name: subscriptions.length === 0 ? "未导入订阅" : "未启用订阅",
+        nodeType: "直连待机",
+        delay: null as number | null,
+      };
     }
     const gmap = new Map(proxies.groups.map((g) => [g.name, g]));
     const nmap = new Map<string, ProxyNodeItem>();
@@ -214,7 +223,7 @@ export function HomeView({
       nodeType: leaf?.nodeType || "Direct",
       delay: leaf?.delay ?? null,
     };
-  }, [hasSubscriptions, proxies.groups, mainGroup]);
+  }, [settings.mode, hasSubscriptions, subscriptions.length, proxies.groups, mainGroup]);
 
   const tcpCount = useMemo(
     () => connections.connections.filter((c) => c.network === "TCP").length,
@@ -257,6 +266,15 @@ export function HomeView({
       activeSubFilter: active,
     };
   }, [hasSubscriptions, mainGroup, subFilter]);
+
+  const subFilteredCount = useMemo(() => {
+    if (!hasSubscriptions || !mainGroup) return 0;
+    if (activeSubFilter === "__all__") return mainGroup.nodes.length;
+    return mainGroup.nodes.filter((n) => {
+      const skey = getNodeSourceKey(n);
+      return activeSubFilter === "__builtin__" ? skey === null : skey === activeSubFilter;
+    }).length;
+  }, [hasSubscriptions, mainGroup, activeSubFilter]);
 
   const quickNodes = useMemo(() => {
     if (!hasSubscriptions || !mainGroup) return [];
@@ -343,29 +361,20 @@ export function HomeView({
           </div>
 
           <div className="toggle-inline-group">
-            <label
-              className="toggle-label"
-              onClick={() => onToggleSystemProxy(!settings.systemProxy)}
-            >
+            <label className="toggle-label">
               <span>系统代理</span>
               <button
                 type="button"
                 role="switch"
                 aria-checked={settings.systemProxy}
                 className="switch"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleSystemProxy(!settings.systemProxy);
-                }}
+                onClick={() => onToggleSystemProxy(!settings.systemProxy)}
               >
                 <span className="switch-thumb" />
               </button>
             </label>
 
-            <label
-              className="toggle-label"
-              onClick={() => !busyTun && onToggleTun(!settings.enableTun)}
-            >
+            <label className="toggle-label">
               <span>{busyTun ? "等待授权..." : "TUN 模式"}</span>
               <button
                 type="button"
@@ -373,43 +382,57 @@ export function HomeView({
                 aria-checked={settings.enableTun}
                 disabled={busyTun}
                 className="switch"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!busyTun) onToggleTun(!settings.enableTun);
-                }}
+                onClick={() => !busyTun && onToggleTun(!settings.enableTun)}
               >
                 <span className="switch-thumb" />
               </button>
             </label>
           </div>
         </div>
-
-        <div className="rate-inline">
-          <span
-            style={{
-              color: "var(--download)",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 3,
-            }}
-          >
-            <ArrowDown size={15} />
-            <span>{formatRate(traffic.down)}</span>
-          </span>
-          <span style={{ color: "var(--border)" }}>·</span>
-          <span
-            style={{
-              color: "var(--upload)",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 3,
-            }}
-          >
-            <ArrowUp size={15} />
-            <span>{formatRate(traffic.up)}</span>
-          </span>
-        </div>
       </section>
+
+      {!core.running && core.lastError && (
+        <section
+          aria-label="内核异常告警"
+          className="card"
+          style={{
+            padding: "12px 16px",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            borderColor: "rgba(220, 38, 38, 0.35)",
+            background: "var(--error-bg)",
+          }}
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--error-fg)" }}>
+              Mihomo 内核未能正常启动
+            </div>
+            <div
+              className="mono"
+              style={{
+                fontSize: 11.5,
+                color: "var(--error-fg)",
+                opacity: 0.9,
+                wordBreak: "break-word",
+                marginTop: 2,
+              }}
+            >
+              {core.lastError}
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenLogs}>
+              查看日志
+            </button>
+            <button type="button" className="btn btn-danger btn-sm" onClick={onRequestRestartCore}>
+              重试启动
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Section 2: 4-Column KPI Summary Row (Stitch 01_home exact) */}
       <section aria-label="核心状态概览" className="kpi-grid">
@@ -463,7 +486,8 @@ export function HomeView({
           <div>
             <div className="kpi-value-lg mono">{connections.connections.length}</div>
             <div className="kpi-sub mono">
-              TCP {tcpCount} · UDP {udpCount} · 规则 {enabledRulesCount} 条
+              TCP {tcpCount} · UDP {udpCount} ·{" "}
+              {settings.useClientRules ? `规则 ${enabledRulesCount} 条` : "订阅自带规则"}
             </div>
           </div>
         </article>
@@ -500,7 +524,9 @@ export function HomeView({
             <ShieldCheck size={18} style={{ color: "var(--success)" }} />
           </header>
           <div>
-            <div className="kpi-value-md mono">127.0.0.1:{settings.mixedPort}</div>
+            <div className="kpi-value-md mono">
+              {settings.allowLan ? "0.0.0.0" : "127.0.0.1"}:{settings.mixedPort}
+            </div>
             <div className="kpi-sub">
               {settings.useClientRules
                 ? `多合一模式 · 已启用 ${enabledSubs.length} 个订阅`
@@ -550,12 +576,12 @@ export function HomeView({
           >
             <defs>
               <linearGradient id="downloadGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#1D6FE8" stopOpacity="0.22" />
-                <stop offset="100%" stopColor="#1D6FE8" stopOpacity="0.01" />
+                <stop offset="0%" stopColor="var(--download)" stopOpacity="0.22" />
+                <stop offset="100%" stopColor="var(--download)" stopOpacity="0.01" />
               </linearGradient>
               <linearGradient id="uploadGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#EA580C" stopOpacity="0.20" />
-                <stop offset="100%" stopColor="#EA580C" stopOpacity="0.01" />
+                <stop offset="0%" stopColor="var(--upload)" stopOpacity="0.20" />
+                <stop offset="100%" stopColor="var(--upload)" stopOpacity="0.01" />
               </linearGradient>
             </defs>
 
@@ -655,7 +681,7 @@ export function HomeView({
                     onClick={() => setRegion(r)}
                   >
                     {r}
-                    {r === "全部" ? ` (${mainGroup?.nodes.length || 0})` : ""}
+                    {r === "全部" ? ` (${subFilteredCount})` : ""}
                   </button>
                 ))}
               </div>
@@ -702,6 +728,7 @@ export function HomeView({
           <div className="node-grid-4 home-node-scroll">
             {quickNodes.map((node) => {
               const selected = mainGroup?.now === node.name;
+              const canSelect = mainGroup?.groupType === "Selector";
               const isTesting = testingNodes.has(node.name);
               const d = node.delay;
               const parsed = splitNodePrefix(node.name);
@@ -727,8 +754,11 @@ export function HomeView({
                   key={node.name}
                   type="button"
                   className={`node-card ${selected ? "selected" : ""}`}
-                  onClick={() => mainGroup && onSelectProxy(mainGroup.name, node.name)}
-                  onDoubleClick={() => onTestSingle(node.name)}
+                  onClick={() => {
+                    if (!mainGroup) return;
+                    if (canSelect) onSelectProxy(mainGroup.name, node.name);
+                    else onTestSingle(node.name);
+                  }}
                   title={nodeTooltip}
                 >
                   <header className="node-card-head">
@@ -740,7 +770,14 @@ export function HomeView({
                         <Loader2 size={11} className="is-spinning" />
                       </span>
                     ) : (
-                      <span className={`${delayBadgeClass(d, node.alive)} mono`}>
+                      <span
+                        className={`${delayBadgeClass(d, node.alive)} mono`}
+                        title="点击单独测速"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTestSingle(node.name);
+                        }}
+                      >
                         {node.nodeType === "Direct"
                           ? "1 ms"
                           : d && d > 0

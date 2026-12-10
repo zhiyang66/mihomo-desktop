@@ -87,6 +87,7 @@ export interface TunPermissionInfo {
 export interface CoreStatus {
   running: boolean;
   version?: string | null;
+  appVersion?: string;
   binaryPath?: string | null;
   configPath: string;
   dataDir: string;
@@ -195,4 +196,43 @@ export interface RuleProviderItem {
   ruleCount: number;
   updatedAt?: string | null;
   vehicleType: string;
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt?: string | null;
+  htmlUrl: string;
+  assetName?: string | null;
+  assetSize?: number | null;
+  downloadUrl?: string | null;
+  repoUrl: string;
+  message: string;
+}
+
+export interface CoreUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  publishedAt?: string | null;
+  htmlUrl: string;
+  assetName?: string | null;
+  assetSize?: number | null;
+  downloadUrl?: string | null;
+  target: string;
+  message: string;
+}
+
+export interface DownloadedUpdateResult {
+  filePath: string;
+  sizeBytes: number;
+}
+
+export interface CoreUpgradeResult {
+  snapshot: AppStateSnapshot;
+  newVersion: string;
+  tunNeedsRegrant: boolean;
 }

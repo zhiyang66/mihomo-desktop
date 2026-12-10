@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FileUp, FolderOpen } from "lucide-react";
 import { Modal } from "./Modal";
 import { SelectMenu } from "./SelectMenu";
@@ -36,20 +36,40 @@ export function ImportLocalModal({
   const [role, setRole] = useState<"primary" | "backup">("primary");
   const [enableNow, setEnableNow] = useState(true);
   const [dragging, setDragging] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setFile(null);
+      setDisplayName("");
+      setRole("primary");
+      setEnableNow(true);
+      setDragging(false);
+      setError(null);
+    }
+  }, [open]);
 
   const resetAndClose = () => {
     setFile(null);
     setDisplayName("");
     setRole("primary");
     setEnableNow(true);
+    setDragging(false);
+    setError(null);
     onClose();
   };
 
   const readPicked = async (f: File) => {
+    setError(null);
     const content = await f.text();
+    if (!content.trim()) {
+      setFile(null);
+      setError("所选配置文件为空，请选择包含有效 YAML 内容的配置文件");
+      return;
+    }
     const sizeKb = (f.size / 1024).toFixed(1);
     setFile({ name: f.name, content, sizeKb });
     // Keep displayName manual so users name their own local profile clearly
@@ -60,6 +80,7 @@ export function ImportLocalModal({
     e.preventDefault();
     if (!file || !displayName.trim()) return;
     setSaving(true);
+    setError(null);
     try {
       await onImport({
         id: "",
@@ -71,6 +92,8 @@ export function ImportLocalModal({
         enableNow,
       });
       resetAndClose();
+    } catch (err) {
+      setError(String(err));
     } finally {
       setSaving(false);
     }
@@ -98,6 +121,13 @@ export function ImportLocalModal({
             form="stitch-import-form"
             className="btn btn-primary btn-sm"
             disabled={saving || !file || !displayName.trim()}
+            title={
+              !file
+                ? "请先选择或拖入本地 YAML 文件"
+                : !displayName.trim()
+                  ? "请填写配置显示名称"
+                  : undefined
+            }
           >
             {saving ? "导入中..." : "确认导入"}
           </button>
@@ -109,6 +139,7 @@ export function ImportLocalModal({
         onSubmit={handleSubmit}
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
+        {error && <div className="form-error-banner" role="alert">{error}</div>}
         <input
           ref={inputRef}
           type="file"
@@ -137,7 +168,11 @@ export function ImportLocalModal({
             e.preventDefault();
             setDragging(true);
           }}
-          onDragLeave={() => setDragging(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setDragging(false);
+            }
+          }}
           onDrop={(e) => {
             e.preventDefault();
             setDragging(false);

@@ -39,6 +39,7 @@ interface ProxiesViewProps {
 const REGIONS = ["全部", "香港", "台湾", "新加坡", "日本", "美国"] as const;
 
 const RULESET_PLATFORM_LABELS: Record<string, string> = {
+  "ai-intl": "ChatGPT / Claude / Gemini",
   openai: "ChatGPT / OpenAI",
   anthropic: "Claude",
   "google-gemini": "Google Gemini",
@@ -48,23 +49,28 @@ const RULESET_PLATFORM_LABELS: Record<string, string> = {
   disney: "Disney+",
   tiktok: "TikTok",
   spotify: "Spotify",
-  telegram: "Telegram",
+  bilibili: "哔哩哔哩 (Bilibili)",
+  "telegram-domain": "Telegram 域名",
   "telegram-ip": "Telegram IP",
+  telegram: "Telegram",
   discord: "Discord",
   twitter: "X (Twitter)",
   steam: "Steam",
+  "steam-cn": "Steam 国内下载",
   epicgames: "Epic Games",
   apple: "Apple / iCloud",
   "apple-cn": "Apple 国内 CDN",
-  microsoft: "Microsoft",
+  microsoft: "Microsoft / OneDrive",
+  "microsoft-cn": "Microsoft 国内 CDN",
   onedrive: "OneDrive",
   google: "Google",
   gfw: "常见境外站点 (GFW)",
   "reject-ads": "常见广告与追踪域名",
   "geosite-cn": "中国大陆常见站点",
   "geoip-cn": "中国大陆 IP",
+  "private-domain": "局域网私有域名",
+  "private-ip": "局域网私有 IP",
   private: "局域网私有网段",
-  "steam-cn": "Steam 国内下载",
 };
 
 function matchRegion(name: string, region: string): boolean {
@@ -135,11 +141,11 @@ function delayBadgeClass(delay?: number | null, alive = true): string {
   return "badge badge-neutral";
 }
 
-function formatGroupTypePill(groupType: string): string {
+function formatGroupTypePill(groupType: string, interval?: number): string {
   switch (groupType) {
     case "URLTest":
     case "url-test":
-      return "URL-Test · 300s";
+      return `URL-Test · ${interval && interval > 0 ? interval : 300}s`;
     case "Fallback":
     case "fallback":
       return "Fallback";
@@ -336,7 +342,7 @@ export function ProxiesView({
   const useClientRulesRef = useRef(useClientRules);
   useClientRulesRef.current = useClientRules;
   const effectiveSingleSubId =
-    activeSingleSubId ||
+    subscriptions.find((s) => s.id === activeSingleSubId)?.id ||
     subscriptions.find((s) => s.enabled)?.id ||
     subscriptions[0]?.id ||
     "";
@@ -445,6 +451,23 @@ export function ProxiesView({
     };
   }, [Boolean(drag), onReorderGroups, onReorderSingleGroups]);
 
+  // Dismiss floating ? popover on scroll, resize, or Escape so it never detaches
+  useEffect(() => {
+    if (!hoverHelp) return;
+    const dismiss = () => setHoverHelp(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHoverHelp(null);
+    };
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [Boolean(hoverHelp)]);
+
   const showHelpPopover = (
     el: HTMLElement,
     info: GroupHitInfo
@@ -531,15 +554,13 @@ export function ProxiesView({
           ? subFilter
           : "__all__";
 
-        const filteredNodes = group.nodes.filter((n) => {
-          if (activeSubFilter !== "__all__") {
-            const skey = getNodeSourceKey(n);
-            if (activeSubFilter === "__builtin__") {
-              if (skey !== null) return false;
-            } else if (skey !== activeSubFilter) {
-              return false;
-            }
-          }
+        const subMatchedNodes = group.nodes.filter((n) => {
+          if (activeSubFilter === "__all__") return true;
+          const skey = getNodeSourceKey(n);
+          return activeSubFilter === "__builtin__" ? skey === null : skey === activeSubFilter;
+        });
+
+        const filteredNodes = subMatchedNodes.filter((n) => {
           if (!matchRegion(n.name, region)) return false;
           if (
             q &&
@@ -635,7 +656,7 @@ export function ProxiesView({
                   />
                   <span className="section-title">{group.name}</span>
                   <span className="badge badge-neutral">
-                    {formatGroupTypePill(group.groupType)}
+                    {formatGroupTypePill(group.groupType, customMeta?.interval)}
                   </span>
                 </button>
 
@@ -760,7 +781,7 @@ export function ProxiesView({
                         }
                       >
                         {r}
-                        {r === "全部" ? ` (${group.nodes.length})` : ""}
+                        {r === "全部" ? ` (${subMatchedNodes.length})` : ""}
                       </button>
                     ))}
                   </div>
@@ -805,6 +826,7 @@ export function ProxiesView({
                     <div className="node-grid-4">
                       {filteredNodes.map((node) => {
                         const selected = group.now === node.name;
+                        const canSelect = group.groupType === "Selector";
                         const isTesting = testingNodes.has(node.name);
                         const parsed = splitNodePrefix(node.name);
                         const sourceLabel = node.subscriptionName || parsed.source;
@@ -830,8 +852,10 @@ export function ProxiesView({
                             key={node.name}
                             type="button"
                             className={`node-card ${selected ? "selected" : ""}`}
-                            onClick={() => onSelectProxy(group.name, node.name)}
-                            onDoubleClick={() => onTestSingle(node.name)}
+                            onClick={() => {
+                              if (canSelect) onSelectProxy(group.name, node.name);
+                              else onTestSingle(node.name);
+                            }}
                             title={nodeTooltip}
                           >
                             <header className="node-card-head">
@@ -846,6 +870,11 @@ export function ProxiesView({
                               ) : (
                                 <span
                                   className={`${delayBadgeClass(node.delay, node.alive)} mono`}
+                                  title="点击单独测速"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onTestSingle(node.name);
+                                  }}
                                 >
                                   {node.nodeType === "Direct"
                                     ? "1 ms"

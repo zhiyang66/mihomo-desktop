@@ -18,9 +18,11 @@ interface SubscriptionsViewProps {
   activeSingleSubId?: string | null;
   searchQuery: string;
   refreshing: boolean;
-  onImportUrl: (url: string) => Promise<void>;
+  refreshingSubId: string | null;
+  onImportUrl: (url: string) => Promise<boolean>;
   onOpenLocalImport: () => void;
   onRefreshAll: () => void;
+  onRefreshOne: (id: string) => void;
   onToggleMultiSub: (id: string, enabled: boolean) => void;
   onActivateSingleSub: (id: string) => void;
   onEditYaml: (sub: Subscription) => void;
@@ -58,9 +60,11 @@ export function SubscriptionsView({
   activeSingleSubId,
   searchQuery,
   refreshing,
+  refreshingSubId,
   onImportUrl,
   onOpenLocalImport,
   onRefreshAll,
+  onRefreshOne,
   onToggleMultiSub,
   onActivateSingleSub,
   onEditYaml,
@@ -71,9 +75,13 @@ export function SubscriptionsView({
   const [importing, setImporting] = useState(false);
 
   const effectiveSingleId =
-    activeSingleSubId ||
+    subscriptions.find((s) => s.id === activeSingleSubId)?.id ||
     subscriptions.find((s) => s.enabled)?.id ||
     subscriptions[0]?.id;
+
+  const hasRefreshableSub = useClientRules
+    ? subscriptions.some((s) => s.enabled && s.kind === "http")
+    : subscriptions.some((s) => s.id === effectiveSingleId && s.kind === "http");
 
   const filtered = subscriptions.filter((s) => {
     const q = searchQuery.trim().toLowerCase();
@@ -88,8 +96,8 @@ export function SubscriptionsView({
     if (!trimmed) return;
     setImporting(true);
     try {
-      await onImportUrl(trimmed);
-      setUrlInput("");
+      const ok = await onImportUrl(trimmed);
+      if (ok) setUrlInput("");
     } finally {
       setImporting(false);
     }
@@ -153,8 +161,9 @@ export function SubscriptionsView({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={refreshing || subscriptions.length === 0}
+            disabled={refreshing || !hasRefreshableSub}
             onClick={onRefreshAll}
+            title={hasRefreshableSub ? "刷新当前已启用的远程订阅" : "暂无可刷新的已启用远程订阅"}
           >
             <RefreshCw
               size={15}
@@ -415,12 +424,14 @@ export function SubscriptionsView({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={refreshing}
-                        onClick={onRefreshAll}
+                        disabled={refreshing || refreshingSubId === sub.id}
+                        onClick={() => onRefreshOne(sub.id)}
                       >
                         <RefreshCw
                           size={14}
-                          className={refreshing ? "is-spinning" : ""}
+                          className={
+                            refreshing || refreshingSubId === sub.id ? "is-spinning" : ""
+                          }
                           style={{ color: "var(--primary)" }}
                         />
                         <span>更新</span>
