@@ -29,6 +29,7 @@ interface RulesViewProps {
   updatingProvider: string | null;
   searchQuery: string;
   onGoSettings: () => void;
+  onToggleClientRules?: (enable: boolean) => void;
   onCreateGroup: () => void;
   onEditGroup: (group: CustomProxyGroup) => void;
   onReorderGroups: (ids: string[]) => void;
@@ -100,6 +101,7 @@ export function RulesView({
   updatingProvider,
   searchQuery,
   onGoSettings,
+  onToggleClientRules,
   onCreateGroup,
   onEditGroup,
   onReorderGroups,
@@ -443,9 +445,27 @@ export function RulesView({
             </span>
           </div>
 
-          <button type="button" className="text-link" onClick={onGoSettings}>
-            前往设置开启多合一
-          </button>
+          {onToggleClientRules ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text)" }}>
+                开启多合一
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-label="开启多合一模式"
+                aria-checked={false}
+                className="switch sm"
+                onClick={() => onToggleClientRules(true)}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+          ) : (
+            <button type="button" className="text-link" onClick={onGoSettings}>
+              前往设置开启多合一
+            </button>
+          )}
         </section>
       )}
 

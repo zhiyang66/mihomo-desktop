@@ -1,12 +1,24 @@
 export type ProxyMode = "rule" | "global" | "direct";
 export type ThemeMode = "light" | "dark";
+export type RuntimeMode = "desktop" | "openwrt" | "preview";
 export type NavTab =
   | "home"
   | "proxies"
+  | "health"
   | "subscriptions"
   | "connections"
   | "rules"
   | "settings";
+
+export interface RuntimeInfo {
+  runtime: RuntimeMode;
+  version: string;
+  arch: string;
+  authRequired: boolean;
+  authenticated: boolean;
+  hasCore: boolean;
+  tunReady: boolean;
+}
 
 export interface AppSettings {
   mixedPort: number;
@@ -41,6 +53,7 @@ export interface Subscription {
   interval: number;
   prefix: string;
   updatedAt?: string | null;
+  trafficInfo?: SubscriptionTrafficInfo | null;
 }
 
 export interface CustomProxyGroup {
@@ -133,6 +146,8 @@ export interface SubscriptionTrafficInfo {
   download: number;
   total: number;
   expire: number;
+  remainingBytes?: number | null;
+  source?: string | null;
 }
 
 export interface ProxiesOverview {

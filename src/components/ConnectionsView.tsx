@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Filter, Pause, Play, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Filter, Pause, Play, PlusCircle, X } from "lucide-react";
 import type {
   ConnectionItem,
   ConnectionsSnapshot,
@@ -19,6 +19,7 @@ interface ConnectionsViewProps {
   searchQuery: string;
   onTogglePause: () => void;
   onCloseOne: (id: string) => void;
+  onQuickCreateRule?: (host: string) => void;
   onRequestCloseAll: () => void;
 }
 
@@ -161,6 +162,7 @@ export function ConnectionsView({
   searchQuery,
   onTogglePause,
   onCloseOne,
+  onQuickCreateRule,
   onRequestCloseAll,
 }: ConnectionsViewProps) {
   const [tab, setTab] = useState<"active" | "closed">("active");
@@ -594,21 +596,34 @@ export function ConnectionsView({
                       </td>
 
                       <td style={{ textAlign: "right" }}>
-                        {tab === "active" ? (
-                          <button
-                            type="button"
-                            className="win-btn close"
-                            title="断开连接"
-                            aria-label="断开连接"
-                            onClick={() => onCloseOne(c.id)}
-                          >
-                            <X size={15} />
-                          </button>
-                        ) : (
-                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            已关闭
-                          </span>
-                        )}
+                        <div className="conn-row-actions">
+                          {onQuickCreateRule && c.host.trim() && (
+                            <button
+                              type="button"
+                              className="win-btn"
+                              title={`为 ${c.host} 快速创建分流规则`}
+                              aria-label={`为 ${c.host} 创建规则`}
+                              onClick={() => onQuickCreateRule(c.host)}
+                            >
+                              <PlusCircle size={14} />
+                            </button>
+                          )}
+                          {tab === "active" ? (
+                            <button
+                              type="button"
+                              className="win-btn close"
+                              title="断开连接"
+                              aria-label="断开连接"
+                              onClick={() => onCloseOne(c.id)}
+                            >
+                              <X size={15} />
+                            </button>
+                          ) : (
+                            <span style={{ fontSize: 11, color: "var(--text-muted)", paddingLeft: 4 }}>
+                              已关闭
+                            </span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

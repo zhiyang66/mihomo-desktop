@@ -1,4 +1,4 @@
-/* Stitch Design System — Mihomo Client exact light & dark tokens */
+/* Mio Design System — light & dark tokens */
 :root {
   --font-display: "Alata", "Instrument Sans", "PingFang SC", "Noto Sans CJK SC",
     "Microsoft YaHei", system-ui, -apple-system, sans-serif;
@@ -20,8 +20,8 @@
   --text-sub: #424754;
   --text-muted: #727785;
 
-  --border: #d5dae6;
-  --border-strong: #b8c0d4;
+  --border: #e1e5ef;
+  --border-strong: #c5cde0;
 
   --primary: #0057c0;
   --on-primary: #ffffff;
@@ -46,6 +46,14 @@
   --download: #1d6fe8;
   --upload: #c2410c;
 
+  --map-canvas-bg: linear-gradient(180deg, #f6f8fd 0%, #eef3fb 100%);
+  --map-glow-center: rgba(29, 111, 232, 0.08);
+  --map-graticule: rgba(148, 163, 184, 0.22);
+  --map-land-fill: #e1e8f5;
+  --map-land-hover: #d4dff2;
+  --map-land-stroke: #c0cde3;
+  --map-pin-stroke: #ffffff;
+
   --radius-xs: 6px;
   --radius-sm: 8px;
   --radius: 10px;
@@ -53,8 +61,9 @@
   --radius-lg: 16px;
   --radius-full: 9999px;
 
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-hover: 0 6px 16px -4px rgba(15, 23, 42, 0.08);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.02);
+  --shadow-hover: 0 8px 20px -6px rgba(15, 23, 42, 0.1),
+    0 2px 6px -2px rgba(15, 23, 42, 0.04);
   --shadow-modal: 0 20px 44px -10px rgba(15, 23, 42, 0.18),
     0 4px 12px -2px rgba(15, 23, 42, 0.08);
 
@@ -94,13 +103,21 @@
   --warning-bg: rgba(245, 158, 11, 0.16);
   --warning-fg: #fcd34d;
 
-  --error: #ef4444;
+  --error: #dc2626;
   --on-error: #ffffff;
   --error-bg: rgba(239, 68, 68, 0.18);
   --error-fg: #fca5a5;
 
   --download: #60a5fa;
   --upload: #fb923c;
+
+  --map-canvas-bg: linear-gradient(180deg, #0b1220 0%, #0f172a 100%);
+  --map-glow-center: rgba(16, 185, 129, 0.14);
+  --map-graticule: rgba(148, 163, 184, 0.1);
+  --map-land-fill: #172338;
+  --map-land-hover: #213252;
+  --map-land-stroke: #2c4063;
+  --map-pin-stroke: #0b1220;
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-hover: 0 8px 20px -4px rgba(0, 0, 0, 0.45);
@@ -240,7 +257,8 @@ code,
   .modal-card,
   .group-help-popover,
   .toast,
-  .is-spinning {
+  .is-spinning,
+  .world-pin-pulse {
     animation: none !important;
   }
   *,

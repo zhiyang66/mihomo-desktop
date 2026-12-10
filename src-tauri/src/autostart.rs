@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "linux", test))]
@@ -67,7 +68,9 @@ fn macos_plist_path() -> Result<PathBuf> {
 #[cfg(target_os = "windows")]
 const WIN_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(target_os = "windows")]
-const WIN_RUN_VALUE: &str = "MihomoMetaDesktop";
+const WIN_RUN_VALUE: &str = "Mio";
+#[cfg(target_os = "windows")]
+const WIN_RUN_LEGACY_VALUE: &str = "MihomoMetaDesktop";
 
 #[cfg(target_os = "windows")]
 fn win_silent_reg() -> std::process::Command {
@@ -97,8 +100,16 @@ pub fn is_enabled() -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        win_silent_reg()
+        let cur = win_silent_reg()
             .args(["query", WIN_RUN_KEY, "/v", WIN_RUN_VALUE])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if cur {
+            return true;
+        }
+        win_silent_reg()
+            .args(["query", WIN_RUN_KEY, "/v", WIN_RUN_LEGACY_VALUE])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -134,8 +145,8 @@ pub fn set_enabled(enable: bool) -> Result<()> {
             "[Desktop Entry]\n\
              Type=Application\n\
              Version=1.0\n\
-             Name=Mihomo\n\
-             Comment=Lightweight cross-platform desktop client powered by Mihomo\n\
+             Name=Mio\n\
+             Comment=Lightweight cross-platform proxy client powered by Mihomo\n\
              Exec={}\n\
              Icon=kaze\n\
              Terminal=false\n\
@@ -203,6 +214,9 @@ pub fn set_enabled(enable: bool) -> Result<()> {
             let _ = win_silent_reg()
                 .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/f"])
                 .status();
+            let _ = win_silent_reg()
+                .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_LEGACY_VALUE, "/f"])
+                .status();
             if is_enabled() {
                 return Err(anyhow!("关闭 Windows 开机自启失败"));
             }
@@ -231,6 +245,9 @@ pub fn set_enabled(enable: bool) -> Result<()> {
         if !st.success() {
             return Err(anyhow!("写入 Windows 开机自启注册表项失败"));
         }
+        let _ = win_silent_reg()
+            .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_LEGACY_VALUE, "/f"])
+            .status();
         Ok(())
     }
 

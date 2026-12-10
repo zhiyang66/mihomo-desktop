@@ -5,6 +5,7 @@ import type {
   AppUpdateInfo,
   CoreStatus,
   CoreUpdateInfo,
+  RuntimeMode,
 } from "../types";
 import { SelectMenu } from "./SelectMenu";
 import { formatCoreVersion } from "./Titlebar";
@@ -12,6 +13,7 @@ import { formatCoreVersion } from "./Titlebar";
 interface SettingsViewProps {
   settings: AppSettings;
   core: CoreStatus;
+  runtimeMode?: RuntimeMode;
   busyTun: boolean;
   busyAutostart: boolean;
   appUpdate: AppUpdateInfo | null;
@@ -38,6 +40,7 @@ interface SettingsViewProps {
 export function SettingsView({
   settings,
   core,
+  runtimeMode = "desktop",
   busyTun,
   busyAutostart,
   appUpdate,
@@ -270,57 +273,65 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Section 2: System Integration & TUN (Stitch 06_settings exact + native elevation) */}
+      {/* Section 2: System Integration & TUN */}
       <section aria-label="系统与 TUN 设置" className="card setting-section">
         <header className="setting-section-head">
-          <h2 className="section-title">系统集成与 TUN</h2>
+          <h2 className="section-title">
+            {runtimeMode === "openwrt" ? "路由器透明代理与 TUN" : "系统集成与 TUN"}
+          </h2>
         </header>
 
-        <div
-          className="setting-row"
-          style={{ cursor: busyAutostart ? "wait" : "pointer" }}
-          onClick={() => {
-            if (!busyAutostart) onToggleAutostart(!settings.launchAtLogin);
-          }}
-        >
-          <div className="setting-info">
-            <div className="setting-title">
-              <span>开机自动启动</span>
-              {settings.launchAtLogin && (
-                <span className="badge badge-success">已开启</span>
-              )}
-            </div>
-            <div className="setting-desc">
-              登录系统后自动启动 Mihomo 客户端（原生支持 Linux / macOS / Windows）
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={Boolean(settings.launchAtLogin)}
-            disabled={busyAutostart}
-            className="switch"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleAutostart(!settings.launchAtLogin);
+        {runtimeMode !== "openwrt" && (
+          <div
+            className="setting-row"
+            style={{ cursor: busyAutostart ? "wait" : "pointer" }}
+            onClick={() => {
+              if (!busyAutostart) onToggleAutostart(!settings.launchAtLogin);
             }}
           >
-            <span className="switch-thumb" />
-          </button>
-        </div>
+            <div className="setting-info">
+              <div className="setting-title">
+                <span>开机自动启动</span>
+                {settings.launchAtLogin && (
+                  <span className="badge badge-success">已开启</span>
+                )}
+              </div>
+              <div className="setting-desc">
+                登录系统后自动启动 Mio 客户端（原生支持 Linux / macOS / Windows）
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.launchAtLogin)}
+              disabled={busyAutostart}
+              className="switch"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleAutostart(!settings.launchAtLogin);
+              }}
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+        )}
 
         <div className="setting-row">
           <div className="setting-info">
             <div className="setting-title">
-              <span>TUN 虚拟网卡模式</span>
+              <span>
+                {runtimeMode === "openwrt" ? "TUN 路由器透明代理" : "TUN 虚拟网卡模式"}
+              </span>
               {core.tunPermission.ready && (
-                <span className="badge badge-success">已免密授权</span>
+                <span className="badge badge-success">
+                  {runtimeMode === "openwrt" ? "已就绪" : "已免密授权"}
+                </span>
               )}
             </div>
             <div className="setting-desc">{core.tunPermission.message}</div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            {!core.tunPermission.ready && (
+            {!core.tunPermission.ready && runtimeMode !== "openwrt" && (
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -405,7 +416,7 @@ export function SettingsView({
         <div className="setting-row">
           <div className="setting-info">
             <div className="setting-title">
-              <span>客户端版本 (Mihomo Meta Desktop)</span>
+              <span>{runtimeMode === "openwrt" ? "服务端版本 (Mio · OpenWrt)" : "客户端版本 (Mio)"}</span>
               {appUpdate?.hasUpdate ? (
                 <span className="badge badge-primary mono">
                   发现新版本 v{appUpdate.latestVersion}
@@ -429,7 +440,7 @@ export function SettingsView({
                 onClick={onOpenUpdateModal}
               >
                 <Download size={13} />
-                <span>下载 v{appUpdate.latestVersion}</span>
+                <span>查看 v{appUpdate.latestVersion}</span>
               </button>
             ) : (
               <button
@@ -453,7 +464,9 @@ export function SettingsView({
           <div className="setting-info">
             <div className="setting-title">
               <span>Mihomo 内核版本</span>
-              {coreUpdate?.hasUpdate ? (
+              {!core.binaryPath ? (
+                <span className="badge badge-warning">未安装</span>
+              ) : coreUpdate?.hasUpdate ? (
                 <span className="badge badge-primary mono">
                   可升级 {coreUpdate.latestVersion}
                 </span>
@@ -462,11 +475,13 @@ export function SettingsView({
               ) : null}
             </div>
             <div className="setting-desc mono" style={{ fontSize: 11 }}>
-              Mihomo Meta {formatCoreVersion(core.version)} · 启动软件自动拉起
+              {core.binaryPath
+                ? `Mihomo Meta ${formatCoreVersion(core.version)} · 启动自动拉起`
+                : "尚未检测到内核，点击右侧一键在线下载适配当前架构的最新版本"}
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
-            {coreUpdate?.hasUpdate ? (
+            {!core.binaryPath || coreUpdate?.hasUpdate ? (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -478,7 +493,13 @@ export function SettingsView({
                 ) : (
                   <Download size={13} />
                 )}
-                <span>{upgradingCore ? "升级并重启中..." : "一键升级内核"}</span>
+                <span>
+                  {upgradingCore
+                    ? "下载并重启中..."
+                    : !core.binaryPath
+                      ? "一键下载内核"
+                      : "一键升级内核"}
+                </span>
               </button>
             ) : (
               <button
@@ -518,16 +539,18 @@ export function SettingsView({
               外部控制接口 (External Controller)
             </div>
             <div className="setting-desc mono" style={{ fontSize: 11 }}>
-              127.0.0.1:{settings.controllerPort}
+              127.0.0.1:{settings.controllerPort} · 数据目录 {core.dataDir}
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={onOpenConfigDir}
-          >
-            打开配置目录
-          </button>
+          {runtimeMode !== "openwrt" && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onOpenConfigDir}
+            >
+              打开配置目录
+            </button>
+          )}
         </div>
       </section>
 
@@ -545,7 +568,7 @@ export function SettingsView({
             className="btn btn-secondary"
             onClick={onRequestRestartCore}
           >
-            重启内核
+            {core.running ? "重启内核" : "启动内核"}
           </button>
           <button
             type="button"

@@ -1,0 +1,294 @@
+use crate::models::{
+    default_proxy_groups, default_rules, is_builtin_group_id, AppConfig,
+    CURRENT_CONFIG_SCHEMA_VERSION,
+};
+use anyhow::{anyhow, Context, Result};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn app_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("KAZE_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("kaze")
+}
+
+pub fn config_json_path() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
+pub fn runtime_dir() -> PathBuf {
+    app_data_dir().join("runtime")
+}
+
+pub fn providers_dir() -> PathBuf {
+    runtime_dir().join("providers")
+}
+
+pub fn validate_sub_id(sub_id: &str) -> Result<()> {
+    let trimmed = sub_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(anyhow!("无效的订阅标识: {}", sub_id));
+    }
+    Ok(())
+}
+
+pub fn provider_file_path(sub_id: &str) -> PathBuf {
+    providers_dir().join(format!("{}.yaml", sub_id))
+}
+
+pub fn mihomo_config_path() -> PathBuf {
+    runtime_dir().join("config.yaml")
+}
+
+pub fn ensure_dirs() -> Result<()> {
+    fs::create_dir_all(app_data_dir()).context("failed to create app data dir")?;
+    fs::create_dir_all(runtime_dir()).context("failed to create runtime dir")?;
+    fs::create_dir_all(providers_dir()).context("failed to create providers dir")?;
+    Ok(())
+}
+
+/// Applies idempotent one-time migrations for older `config.json` files.
+/// Returns `true` if `cfg` was modified and should be persisted.
+pub fn migrate_config_in_place(cfg: &mut AppConfig) -> bool {
+    let mut migrated = false;
+
+    if cfg.subscriptions.is_empty()
+        && cfg.proxy_groups.iter().all(|g| is_builtin_group_id(&g.id))
+    {
+        if !cfg.proxy_groups.is_empty() {
+            cfg.proxy_groups.clear();
+            migrated = true;
+        }
+    } else if !cfg.subscriptions.is_empty()
+        && !cfg.rules.iter().any(|r| r.id.starts_with("builtin-"))
+    {
+        // Legacy pre-builtin-ruleset upgrade
+        let existing_ids: HashSet<String> =
+            cfg.proxy_groups.iter().map(|g| g.id.clone()).collect();
+        for dg in default_proxy_groups() {
+            if !existing_ids.contains(&dg.id) {
+                cfg.proxy_groups.push(dg);
+            }
+        }
+        let custom_rules: Vec<_> = cfg
+            .rules
+            .iter()
+            .filter(|r| !r.id.starts_with("builtin-") && r.id != "default-cloudonward")
+            .cloned()
+            .collect();
+        let mut next_rules = default_rules();
+        for (i, cr) in custom_rules.into_iter().enumerate() {
+            next_rules.insert(1 + i, cr);
+        }
+        cfg.rules = next_rules;
+        migrated = true;
+    }
+
+    // Schema v2 migration: unify Google & Antigravity / Cloud Code / Vertex AI into AI 服务
+    // so Google OAuth & AI traffic never split onto Hong Kong nodes on existing installations.
+    if cfg.config_schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
+        let has_builtin = cfg.rules.iter().any(|r| r.id.starts_with("builtin-"));
+        let has_ai_group = cfg.proxy_groups.is_empty()
+            || cfg.proxy_groups.iter().any(|g| g.name == "AI 服务");
+
+        if has_builtin && has_ai_group {
+            // 1. Move builtin-google from "Proxy 节点选择" -> "AI 服务"
+            if let Some(google_rule) = cfg.rules.iter_mut().find(|r| r.id == "builtin-google") {
+                if google_rule.action == "Proxy 节点选择" {
+                    google_rule.action = "AI 服务".to_string();
+                    google_rule.comment =
+                        "Google 搜索、账号认证与云端全家桶（与 AI 共享非港原生线路防地区不一致）"
+                            .to_string();
+                }
+            }
+
+            // 2. Insert missing critical Antigravity / Cloud Code / Vertex AI builtin rules
+            let defaults = default_rules();
+            let required_ai_ids = [
+                "builtin-antigravity-daily-sandbox",
+                "builtin-antigravity-autopush-sandbox",
+                "builtin-cloudcode-pa",
+                "builtin-vertex-ai",
+            ];
+            let existing_rule_ids: HashSet<String> =
+                cfg.rules.iter().map(|r| r.id.clone()).collect();
+            let missing: Vec<_> = required_ai_ids
+                .iter()
+                .filter(|id| !existing_rule_ids.contains(**id))
+                .filter_map(|id| defaults.iter().find(|r| r.id == *id).cloned())
+                .collect();
+
+            if !missing.is_empty() {
+                let anchor = cfg
+                    .rules
+                    .iter()
+                    .position(|r| r.id == "builtin-claude")
+                    .or_else(|| cfg.rules.iter().position(|r| r.id == "builtin-openai"))
+                    .or_else(|| cfg.rules.iter().position(|r| r.id == "builtin-ai-set"))
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0);
+                for (offset, rule) in missing.into_iter().enumerate() {
+                    cfg.rules.insert(anchor + offset, rule);
+                }
+            }
+
+            // 3. Refresh grp-ai comment if outdated
+            if let Some(ai_grp) = cfg.proxy_groups.iter_mut().find(|g| g.id == "grp-ai") {
+                if !ai_grp.comment.contains("Google") {
+                    ai_grp.comment =
+                        "Antigravity / ChatGPT / Claude / Gemini / Google 全家桶海外原生线路（已过滤香港及冷门地区）"
+                            .to_string();
+                }
+            }
+        }
+
+        cfg.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+        migrated = true;
+    }
+
+    migrated
+}
+
+pub fn load_config() -> Result<AppConfig> {
+    ensure_dirs()?;
+    let path = config_json_path();
+    if !path.exists() {
+        let cfg = AppConfig::default();
+        save_config(&cfg)?;
+        return Ok(cfg);
+    }
+    let raw = fs::read_to_string(&path).context("failed to read config.json")?;
+    let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_else(|_| AppConfig::default());
+    if migrate_config_in_place(&mut cfg) {
+        let _ = save_config(&cfg);
+    }
+    Ok(cfg)
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<()> {
+    ensure_dirs()?;
+    let path = config_json_path();
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_string_pretty(cfg).context("failed to serialize config")?;
+    fs::write(&tmp, data).context("failed to write temp config")?;
+    fs::rename(&tmp, &path).context("failed to replace config.json")?;
+    Ok(())
+}
+
+pub fn copy_local_provider_file(source: &Path, sub_id: &str) -> Result<PathBuf> {
+    validate_sub_id(sub_id)?;
+    ensure_dirs()?;
+    let dest = provider_file_path(sub_id);
+    let same_file = dest.exists() && fs::canonicalize(source).ok() == fs::canonicalize(&dest).ok();
+    if !same_file {
+        fs::copy(source, &dest)
+            .with_context(|| format!("failed to copy local yaml from {}", source.display()))?;
+    }
+    Ok(dest)
+}
+
+pub fn write_uploaded_provider_content(sub_id: &str, content: &str) -> Result<PathBuf> {
+    validate_sub_id(sub_id)?;
+    ensure_dirs()?;
+    let dest = provider_file_path(sub_id);
+    fs::write(&dest, content)
+        .with_context(|| format!("failed to save uploaded yaml to {}", dest.display()))?;
+    Ok(dest)
+}
+
+pub fn read_provider_content(sub_id: &str) -> String {
+    if validate_sub_id(sub_id).is_err() {
+        return String::new();
+    }
+    let path = provider_file_path(sub_id);
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+pub fn clear_runtime_cache() -> Result<()> {
+    let rdir = runtime_dir();
+    for name in ["cache.db", "cache.db-shm", "cache.db-wal"] {
+        let p = rdir.join(name);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CustomRule, Subscription};
+
+    #[test]
+    fn schema_v2_migrates_legacy_google_and_missing_antigravity_rules() {
+        let mut cfg = AppConfig {
+            config_schema_version: 0,
+            settings: Default::default(),
+            subscriptions: vec![Subscription {
+                id: "sub-1".into(),
+                name: "Test".into(),
+                kind: "http".into(),
+                url: "https://example.com/sub".into(),
+                role: "primary".into(),
+                enabled: true,
+                interval: 86400,
+                prefix: String::new(),
+                updated_at: None,
+                traffic_info: None,
+            }],
+            proxy_groups: default_proxy_groups(),
+            rules: vec![
+                CustomRule {
+                    id: "builtin-claude".into(),
+                    rule_type: "DOMAIN-SUFFIX".into(),
+                    payload: "claude.ai".into(),
+                    action: "AI 服务".into(),
+                    enabled: true,
+                    comment: String::new(),
+                    no_resolve: false,
+                },
+                CustomRule {
+                    id: "builtin-google".into(),
+                    rule_type: "RULE-SET".into(),
+                    payload: "google".into(),
+                    action: "Proxy 节点选择".into(),
+                    enabled: true,
+                    comment: "Google 搜索".into(),
+                    no_resolve: false,
+                },
+            ],
+        };
+
+        assert!(migrate_config_in_place(&mut cfg));
+        assert_eq!(cfg.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        let g = cfg.rules.iter().find(|r| r.id == "builtin-google").unwrap();
+        assert_eq!(g.action, "AI 服务");
+        assert!(cfg.rules.iter().any(|r| r.id == "builtin-antigravity-daily-sandbox"));
+        assert!(cfg.rules.iter().any(|r| r.id == "builtin-cloudcode-pa"));
+        assert!(cfg.rules.iter().any(|r| r.id == "builtin-vertex-ai"));
+
+        // Running again is a no-op and respects subsequent user manual edits
+        cfg.rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-google")
+            .unwrap()
+            .action = "Proxy 节点选择".to_string();
+        assert!(!migrate_config_in_place(&mut cfg));
+        assert_eq!(
+            cfg.rules.iter().find(|r| r.id == "builtin-google").unwrap().action,
+            "Proxy 节点选择"
+        );
+    }
+}

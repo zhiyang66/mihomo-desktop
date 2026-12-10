@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+
 fn default_true() -> bool {
     true
 }
@@ -79,6 +81,29 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionTrafficInfo {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    pub expire: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl SubscriptionTrafficInfo {
+    pub fn has_any_data(&self) -> bool {
+        self.total > 0
+            || self.upload > 0
+            || self.download > 0
+            || self.expire > 0
+            || self.remaining_bytes.map(|v| v > 0).unwrap_or(false)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subscription {
@@ -91,6 +116,8 @@ pub struct Subscription {
     pub interval: u64,
     pub prefix: String,
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_info: Option<SubscriptionTrafficInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +167,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             subscription_ids: Vec::new(),
             filter: "(?i)(美国|日本|新加坡|台湾|US|JP|SG|TW|America|Japan|Singapore|Taiwan|AI|GPT|🇺🇸|🇯🇵|🇸🇬|🇹🇼)"
                 .to_string(),
-            comment: "ChatGPT / Claude / Gemini / Copilot 海外原生线路（已过滤香港及冷门地区）".to_string(),
+            comment: "Antigravity / ChatGPT / Claude / Gemini / Google 全家桶海外原生线路（已过滤香港及冷门地区）".to_string(),
         },
         CustomProxyGroup {
             id: "grp-streaming".to_string(),
@@ -302,6 +329,15 @@ pub fn default_rules() -> Vec<CustomRule> {
             action: "AI 服务".to_string(),
             enabled: true,
             comment: "Antigravity Autopush 沙盒通道走非港 AI 线路".to_string(),
+            no_resolve: false,
+        },
+        CustomRule {
+            id: "builtin-cloudcode-pa".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "cloudcode-pa.googleapis.com".to_string(),
+            action: "AI 服务".to_string(),
+            enabled: true,
+            comment: "Google Cloud Code / Antigravity 核心接口走非港 AI 线路".to_string(),
             no_resolve: false,
         },
         CustomRule {
@@ -470,9 +506,9 @@ pub fn default_rules() -> Vec<CustomRule> {
             id: "builtin-google".to_string(),
             rule_type: "RULE-SET".to_string(),
             payload: "google".to_string(),
-            action: "Proxy 节点选择".to_string(),
+            action: "AI 服务".to_string(),
             enabled: true,
-            comment: "Google 搜索与云端全家桶".to_string(),
+            comment: "Google 搜索、账号认证与云端全家桶（与 AI 共享非港原生线路防地区不一致）".to_string(),
             no_resolve: false,
         },
         CustomRule {
@@ -526,7 +562,7 @@ pub fn is_builtin_group_id(id: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct CustomRule {
     pub id: String,
-    pub rule_type: String, // "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN" | "GEOSITE" | "GEOIP" | "IP-CIDR" | "PROCESS-NAME"
+    pub rule_type: String,
     pub payload: String,
     pub action: String, // group name | "DIRECT" | "REJECT"
     pub enabled: bool,
@@ -538,6 +574,8 @@ pub struct CustomRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
+    pub config_schema_version: u32,
     pub settings: AppSettings,
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
@@ -548,6 +586,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
             settings: AppSettings::default(),
             subscriptions: Vec::new(),
             proxy_groups: Vec::new(),
@@ -620,15 +659,6 @@ pub struct ProxyGroupItem {
     #[serde(default)]
     pub resolved_now: Option<String>,
     pub nodes: Vec<ProxyNodeItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionTrafficInfo {
-    pub upload: u64,
-    pub download: u64,
-    pub total: u64,
-    pub expire: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

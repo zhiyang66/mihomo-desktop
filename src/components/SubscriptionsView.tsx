@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   Code2,
+  Copy,
   Download,
   FolderOpen,
   Link2,
@@ -27,6 +28,8 @@ interface SubscriptionsViewProps {
   onActivateSingleSub: (id: string) => void;
   onEditYaml: (sub: Subscription) => void;
   onRequestDelete: (sub: Subscription) => void;
+  onToggleClientRules?: (enable: boolean) => void;
+  onCopyUrl?: (url: string, name: string) => void;
   onGoSettings: () => void;
 }
 
@@ -39,17 +42,47 @@ function maskUrl(raw: string): string {
 }
 
 function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes < 1024 * 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
 }
 
-function formatExpire(expireSec: number): string {
-  if (!expireSec || expireSec <= 0) return "长期有效";
-  const days = Math.ceil((expireSec * 1000 - Date.now()) / 86_400_000);
-  if (days < 0) return "已过期";
-  return `有效期剩余 ${days} 天`;
+function formatExpireDetail(expireSec: number): {
+  text: string;
+  tone: "normal" | "warn" | "danger";
+} {
+  if (!Number.isFinite(expireSec) || expireSec <= 0) {
+    return { text: "长期有效", tone: "normal" };
+  }
+  // Normalize accidental 13-digit millisecond timestamps cleanly
+  const ms = expireSec > 1e12 ? expireSec : expireSec * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) {
+    return { text: "长期有效", tone: "normal" };
+  }
+  const now = new Date();
+  const diffMs = ms - now.getTime();
+  const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  if (diffMs <= 0) {
+    return { text: `已过期 (${dateStr})`, tone: "danger" };
+  }
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay || diffMs < 86_400_000) {
+    return { text: `今日到期 (${dateStr})`, tone: "danger" };
+  }
+  const days = Math.ceil(diffMs / 86_400_000);
+  if (days <= 7) {
+    return { text: `${dateStr} 到期 · 剩 ${days} 天`, tone: "warn" };
+  }
+  return { text: `${dateStr} 到期 · 剩 ${days} 天`, tone: "normal" };
 }
 
 export function SubscriptionsView({
@@ -69,6 +102,8 @@ export function SubscriptionsView({
   onActivateSingleSub,
   onEditYaml,
   onRequestDelete,
+  onToggleClientRules,
+  onCopyUrl,
   onGoSettings,
 }: SubscriptionsViewProps) {
   const [urlInput, setUrlInput] = useState("");
@@ -197,9 +232,27 @@ export function SubscriptionsView({
           </span>
         </div>
 
-        <button type="button" className="text-link" onClick={onGoSettings}>
-          前往设置调整
-        </button>
+        {onToggleClientRules ? (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text)" }}>
+              多合一模式
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-label="切换多合一模式"
+              aria-checked={useClientRules}
+              className="switch sm"
+              onClick={() => onToggleClientRules(!useClientRules)}
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+        ) : (
+          <button type="button" className="text-link" onClick={onGoSettings}>
+            前往设置调整
+          </button>
+        )}
       </section>
 
       {/* Section 3: 2-Column Subscription Cards Grid (Stitch 03_subscriptions exact) */}
@@ -231,13 +284,37 @@ export function SubscriptionsView({
               ? sub.enabled
               : sub.id === effectiveSingleId;
             const nodeCount = providerCounts[sub.id] ?? 0;
-            const info = subscriptionInfos[sub.id];
+            const info = subscriptionInfos[sub.id] ?? sub.trafficInfo ?? undefined;
             const usedBytes = info ? info.upload + info.download : 0;
             const totalBytes = info?.total ?? 0;
             const hasQuota = totalBytes > 0;
+            const remainingBytes = hasQuota
+              ? Math.max(0, totalBytes - usedBytes)
+              : typeof info?.remainingBytes === "number"
+                ? Math.max(0, info.remainingBytes)
+                : 0;
+            const hasRemainingOnly =
+              !hasQuota && typeof info?.remainingBytes === "number";
+            const hasUsedUnlimited = !hasQuota && !hasRemainingOnly && usedBytes > 0;
+            const hasExpire = Boolean(info && info.expire > 0);
+            const hasAnyTraffic = hasQuota || hasRemainingOnly || hasUsedUnlimited || hasExpire;
             const usedPct = hasQuota
               ? Math.min(100, Number(((usedBytes / totalBytes) * 100).toFixed(1)))
               : 0;
+            const expireMeta = info ? formatExpireDetail(info.expire) : null;
+            const trafficTooltip = info
+              ? [
+                  info.upload > 0 ? `已上传：${formatBytes(info.upload)}` : null,
+                  info.download > 0 ? `已下载：${formatBytes(info.download)}` : null,
+                  hasQuota ? `套餐总量：${formatBytes(totalBytes)}` : null,
+                  hasQuota || hasRemainingOnly
+                    ? `剩余可用：${formatBytes(remainingBytes)}`
+                    : null,
+                  expireMeta ? `有效期：${expireMeta.text}` : null,
+                ]
+                  .filter(Boolean)
+                  .join("\n")
+              : undefined;
             const intervalHours = Math.max(1, Math.round(sub.interval / 3600));
             const barPct = hasQuota
               ? Math.max(2, usedPct)
@@ -246,6 +323,8 @@ export function SubscriptionsView({
                 : isActive
                   ? 25
                   : 8;
+            const pctTone =
+              usedPct >= 95 ? "danger" : usedPct >= 80 ? "warn" : "normal";
 
             return (
               <article
@@ -327,8 +406,8 @@ export function SubscriptionsView({
                     </span>
                   </header>
 
-                  {/* Stitch Inner Inset Box */}
-                  {sub.kind === "file" ? (
+                  {/* Subscription Traffic & Metadata Inset Box */}
+                  {sub.kind === "file" && !hasAnyTraffic ? (
                     <div className="sub-inset-box">
                       <div className="summary-row">
                         <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
@@ -343,7 +422,7 @@ export function SubscriptionsView({
                       </div>
                       <div className="summary-row" style={{ paddingTop: 2 }}>
                         <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
-                          无流量配额限制
+                          未检测到流量配额信息
                         </span>
                         <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
                           更新于 {sub.updatedAt || "刚刚"}
@@ -351,10 +430,31 @@ export function SubscriptionsView({
                       </div>
                     </div>
                   ) : (
-                    <div className="sub-inset-box">
+                    <div className="sub-inset-box" title={trafficTooltip}>
                       <div className="summary-row">
                         <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
                           {hasQuota ? (
+                            <>
+                              已用{" "}
+                              <strong
+                                className="mono"
+                                style={{ color: "var(--text)", fontWeight: 600 }}
+                              >
+                                {formatBytes(usedBytes)}
+                              </strong>{" "}
+                              <span className="mono">/ {formatBytes(totalBytes)}</span>
+                            </>
+                          ) : hasRemainingOnly ? (
+                            <>
+                              剩余流量{" "}
+                              <strong
+                                className="mono"
+                                style={{ color: "var(--text)", fontWeight: 600 }}
+                              >
+                                {formatBytes(remainingBytes)}
+                              </strong>
+                            </>
+                          ) : hasUsedUnlimited ? (
                             <>
                               已用流量{" "}
                               <strong
@@ -363,7 +463,7 @@ export function SubscriptionsView({
                               >
                                 {formatBytes(usedBytes)}
                               </strong>{" "}
-                              / {formatBytes(totalBytes)}
+                              <span style={{ fontSize: 11.5 }}>(不限总量)</span>
                             </>
                           ) : (
                             <>
@@ -381,36 +481,66 @@ export function SubscriptionsView({
                             </>
                           )}
                         </span>
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: 11,
-                            color:
-                              hasQuota && usedPct >= 85
-                                ? "var(--warning-fg)"
-                                : "var(--primary)",
-                          }}
-                        >
-                          {hasQuota ? `${usedPct}%` : sub.role === "backup" ? "备用" : "主力"}
-                        </span>
+                        <div className="sub-traffic-right">
+                          {hasQuota && (
+                            <span
+                              className={`sub-remaining-pill mono ${pctTone !== "normal" ? pctTone : ""}`}
+                            >
+                              剩 {formatBytes(remainingBytes)}
+                            </span>
+                          )}
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              color:
+                                hasQuota && pctTone === "danger"
+                                  ? "var(--error)"
+                                  : hasQuota && pctTone === "warn"
+                                    ? "var(--warning-fg)"
+                                    : "var(--primary)",
+                            }}
+                          >
+                            {hasQuota
+                              ? `${usedPct}%`
+                              : sub.kind === "file"
+                                ? "本地"
+                                : sub.role === "backup"
+                                  ? "备用"
+                                  : "主力"}
+                          </span>
+                        </div>
                       </div>
-                      <div className="progress-track lg">
-                        <div
-                          className={`progress-fill ${hasQuota && usedPct >= 85 ? "warn" : ""}`}
-                          style={{ width: `${barPct}%` }}
-                        />
-                      </div>
+                      {(hasQuota || (!hasRemainingOnly && !hasUsedUnlimited && sub.kind === "http")) && (
+                        <div className="progress-track lg">
+                          <div
+                            className={`progress-fill ${
+                              hasQuota && pctTone === "danger"
+                                ? "danger"
+                                : hasQuota && pctTone === "warn"
+                                  ? "warn"
+                                  : ""
+                            }`}
+                            style={{ width: `${barPct}%` }}
+                          />
+                        </div>
+                      )}
                       <div className="summary-row" style={{ paddingTop: 2 }}>
-                        <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
-                          {hasQuota
-                            ? formatExpire(info.expire)
+                        <span
+                          className={`sub-expire-text ${expireMeta && expireMeta.tone !== "normal" ? expireMeta.tone : ""}`}
+                        >
+                          {hasAnyTraffic && expireMeta
+                            ? expireMeta.text
                             : isActive
                               ? "参与节点池调度"
                               : "已暂停节点池调度"}
                         </span>
                         <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
-                          更新于 {sub.updatedAt || "刚刚"} ·{" "}
-                          {sub.interval > 0 ? `自动 ${intervalHours}h` : "手动"}
+                          更新于 {sub.updatedAt || "刚刚"}
+                          {sub.kind === "http"
+                            ? ` · ${sub.interval > 0 ? `自动 ${intervalHours}h` : "手动"}`
+                            : " · 本地 YAML"}
                         </span>
                       </div>
                     </div>
@@ -435,6 +565,18 @@ export function SubscriptionsView({
                           style={{ color: "var(--primary)" }}
                         />
                         <span>更新</span>
+                      </button>
+                    )}
+
+                    {sub.kind === "http" && onCopyUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm btn-icon"
+                        title="复制原始订阅链接"
+                        aria-label={`复制 ${sub.name} 链接`}
+                        onClick={() => onCopyUrl(sub.url, sub.name)}
+                      >
+                        <Copy size={13} style={{ color: "var(--text-sub)" }} />
                       </button>
                     )}
 

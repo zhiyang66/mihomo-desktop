@@ -9,18 +9,27 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { Modal } from "./Modal";
-import type { AppUpdateInfo, DownloadedUpdateResult } from "../types";
+import { MarkdownView } from "./MarkdownView";
+import type {
+  AppUpdateInfo,
+  DownloadedUpdateResult,
+  RuntimeMode,
+} from "../types";
 
 interface UpdateModalProps {
   open: boolean;
+  runtimeMode?: RuntimeMode;
   info: AppUpdateInfo | null;
   checkError?: string | null;
+  installError?: string | null;
   checking: boolean;
   downloading: boolean;
+  installing: boolean;
   downloaded: DownloadedUpdateResult | null;
   onClose: () => void;
   onRecheck: () => void;
-  onDownload: (downloadUrl: string, assetName: string) => void;
+  onDownloadAndInstall: (downloadUrl: string, assetName: string) => void;
+  onInstallDownloaded: (filePath: string) => void;
   onOpenExternal: (target: string) => void;
   onOpenFolder: (filePath: string) => void;
 }
@@ -46,26 +55,31 @@ function formatPublished(iso?: string | null): string | null {
 
 export function UpdateModal({
   open,
+  runtimeMode = "desktop",
   info,
   checkError,
+  installError,
   checking,
   downloading,
+  installing,
   downloaded,
   onClose,
   onRecheck,
-  onDownload,
+  onDownloadAndInstall,
+  onInstallDownloaded,
   onOpenExternal,
   onOpenFolder,
 }: UpdateModalProps) {
   const pubText = formatPublished(info?.publishedAt);
+  const busy = downloading || installing;
 
   return (
     <Modal
       open={open}
-      title="客户端版本与更新"
+      title={runtimeMode === "openwrt" ? "Mio OpenWrt 版本与更新" : "Mio 客户端版本与更新"}
       icon={<Download size={16} />}
       size="default"
-      onClose={onClose}
+      onClose={installing ? () => {} : onClose}
       leftFooter={
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {info && (
@@ -81,7 +95,7 @@ export function UpdateModal({
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            disabled={checking || downloading}
+            disabled={checking || busy}
             onClick={onRecheck}
           >
             <RefreshCw size={13} className={checking ? "is-spinning" : ""} />
@@ -91,18 +105,45 @@ export function UpdateModal({
       }
       footer={
         <>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={installing}
+            onClick={onClose}
+          >
             关闭
           </button>
 
-          {downloaded ? (
+          {runtimeMode === "openwrt" ? (
+            info?.hasUpdate &&
+            info.downloadUrl && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => onOpenExternal(info.downloadUrl!)}
+              >
+                <Download size={14} />
+                <span>下载 .ipk 安装包</span>
+              </button>
+            )
+          ) : downloaded ? (
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              onClick={() => onOpenExternal(downloaded.filePath)}
+              disabled={busy}
+              onClick={() => onInstallDownloaded(downloaded.filePath)}
             >
-              <Package size={14} />
-              <span>打开安装包</span>
+              {installing ? (
+                <>
+                  <Loader2 size={14} className="is-spinning" />
+                  <span>正在安装更新...</span>
+                </>
+              ) : (
+                <>
+                  <Package size={14} />
+                  <span>立即安装并重启</span>
+                </>
+              )}
             </button>
           ) : (
             info?.hasUpdate &&
@@ -111,18 +152,23 @@ export function UpdateModal({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={downloading}
-                onClick={() => onDownload(info.downloadUrl!, info.assetName!)}
+                disabled={busy}
+                onClick={() => onDownloadAndInstall(info.downloadUrl!, info.assetName!)}
               >
                 {downloading ? (
                   <>
                     <Loader2 size={14} className="is-spinning" />
                     <span>下载中...</span>
                   </>
+                ) : installing ? (
+                  <>
+                    <Loader2 size={14} className="is-spinning" />
+                    <span>正在安装...</span>
+                  </>
                 ) : (
                   <>
                     <Download size={14} />
-                    <span>下载安装包</span>
+                    <span>下载并自动安装</span>
                   </>
                 )}
               </button>
@@ -162,6 +208,11 @@ export function UpdateModal({
               重新检查失败：{checkError}
             </div>
           )}
+          {installError && (
+            <div className="form-error-banner" role="alert">
+              自动安装未完成：{installError}
+            </div>
+          )}
           <div className="update-banner">
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span className="badge badge-neutral mono">当前 v{info.currentVersion}</span>
@@ -180,14 +231,25 @@ export function UpdateModal({
             <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>
               {info.releaseName}
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-sub)" }}>{info.message}</div>
+            <div style={{ fontSize: 12.5, color: "var(--text-sub)" }}>
+              {info.hasUpdate
+                ? runtimeMode === "openwrt"
+                  ? "发现新版本，下载对应架构的 .ipk 后在路由器执行 opkg install 覆盖升级即可"
+                  : "发现新版本，点击「下载并自动安装」后将自动完成覆盖安装与重启"
+                : info.message}
+            </div>
           </div>
 
           <div>
             <div className="field-label" style={{ marginBottom: 6 }}>
               更新日志
             </div>
-            <pre className="update-notes-box">{info.releaseNotes}</pre>
+            <div className="update-notes-box">
+              <MarkdownView
+                content={info.releaseNotes || "暂无更新说明"}
+                onOpenExternal={onOpenExternal}
+              />
+            </div>
           </div>
 
           {info.assetName && info.downloadUrl ? (
@@ -210,7 +272,9 @@ export function UpdateModal({
                     {info.assetName}
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--text-sub)" }}>
-                    已自动匹配当前系统安装包
+                    {runtimeMode === "openwrt"
+                      ? "已自动匹配当前路由器架构安装包（opkg install 即可覆盖升级）"
+                      : "已自动匹配当前系统安装包（下载后自动执行安装）"}
                     {info.assetSize ? ` · ${formatSize(info.assetSize)}` : ""}
                   </div>
                 </div>
@@ -219,6 +283,7 @@ export function UpdateModal({
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
+                  disabled={installing}
                   onClick={() => onOpenFolder(downloaded.filePath)}
                 >
                   <FolderOpen size={14} />
@@ -251,7 +316,9 @@ export function UpdateModal({
                 style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                 title={downloaded.filePath}
               >
-                已下载至：{downloaded.filePath}
+                {installing
+                  ? "正在执行系统覆盖安装（请按提示完成授权）..."
+                  : `已下载至：${downloaded.filePath}`}
               </span>
             </div>
           )}

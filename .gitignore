@@ -1,8 +1,12 @@
 node_modules/
 dist/
+dist-openwrt/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/binaries/mihomo*
+crates/*/target/
+openwrt/server/target/
+*.ipk
 *.log
 .DS_Store
 .env

@@ -1,19 +1,16 @@
 mod autostart;
-mod config_gen;
-mod mihomo;
-mod models;
-mod store;
+mod desktop_updater;
 mod sysproxy;
-mod updater;
 
 use chrono::Local;
-use mihomo::MihomoManager;
-use models::{
+use kaze_core::mihomo::MihomoManager;
+use kaze_core::models::{
     AppConfig, AppSettings, AppStateSnapshot, AppUpdateInfo, ConnectionsSnapshot, CoreUpdateInfo,
     CoreUpgradeResult, CustomProxyGroup, CustomRule, DownloadedUpdateResult, LogEntry,
     ProxiesOverview, Subscription, SubscriptionInspection, SubscriptionYamlPayload,
     TrafficSnapshot,
 };
+use kaze_core::{config_gen, models, store, sub_fetch, updater};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -64,9 +61,9 @@ async fn sync_tray_menu(state: &AppState, cfg: &AppConfig) {
             flags.push("TUN");
         }
         let tip = if flags.is_empty() {
-            format!("Mihomo Meta Desktop · {}", mode_cn)
+            format!("Mio · {}", mode_cn)
         } else {
-            format!("Mihomo Meta Desktop · {} · {}", mode_cn, flags.join(" + "))
+            format!("Mio · {} · {}", mode_cn, flags.join(" + "))
         };
         let _ = t.tray.set_tooltip(Some(&tip));
     }
@@ -75,7 +72,9 @@ async fn sync_tray_menu(state: &AppState, cfg: &AppConfig) {
 async fn snapshot(state: &AppState) -> AppStateSnapshot {
     let cfg = state.config.lock().await.clone();
     sync_tray_menu(state, &cfg).await;
-    let core = state.core.status(&cfg).await;
+    let bin = MihomoManager::find_binary();
+    let tun_perm = sysproxy::check_tun_permission(bin.as_deref());
+    let core = state.core.status(&cfg, tun_perm).await;
     AppStateSnapshot { config: cfg, core }
 }
 
@@ -130,7 +129,7 @@ async fn clear_cache(state: State<'_, AppState>) -> Result<AppStateSnapshot, Str
 async fn open_config_dir() -> Result<(), String> {
     store::ensure_dirs().map_err(|e| e.to_string())?;
     let dir = store::app_data_dir().display().to_string();
-    updater::open_external_target(&dir).map_err(|e| format!("打开目录失败: {}", e))
+    desktop_updater::open_external_target(&dir).map_err(|e| format!("打开目录失败: {}", e))
 }
 
 #[tauri::command]
@@ -371,7 +370,7 @@ async fn update_settings(
             && !guard.subscriptions.is_empty()
             && guard.proxy_groups.is_empty()
         {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         guard.settings = settings;
         store::save_config(&guard).map_err(|e| e.to_string())?;
@@ -436,158 +435,6 @@ async fn update_settings(
     Ok(snapshot(&state).await)
 }
 
-fn decode_base64_str(input: &str) -> Option<String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.is_empty() {
-        return None;
-    }
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' | b'-' => Some(62),
-            b'/' | b'_' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for &b in &cleaned {
-        if b == b'=' {
-            break;
-        }
-        let v = val(b)?;
-        buf = (buf << 6) | (v as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn parse_filename_from_content_disposition(cd: &str) -> Option<String> {
-    // Prefer RFC 5987 filename*=UTF-8''...
-    for part in cd.split(';') {
-        let p = part.trim();
-        let lower = p.to_ascii_lowercase();
-        if lower.starts_with("filename*=") {
-            let raw = p[10..].trim().trim_matches('"');
-            let encoded = raw
-                .split("''")
-                .nth(1)
-                .unwrap_or(raw);
-            if let Ok(decoded) = urlencoding::decode(encoded) {
-                let clean = decoded
-                    .trim()
-                    .trim_end_matches(".yaml")
-                    .trim_end_matches(".yml")
-                    .trim_end_matches(".txt")
-                    .trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_string());
-                }
-            }
-        }
-    }
-    for part in cd.split(';') {
-        let p = part.trim();
-        let lower = p.to_ascii_lowercase();
-        if lower.starts_with("filename=") {
-            let raw = p[9..].trim().trim_matches('"');
-            let decoded = urlencoding::decode(raw)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| raw.to_string());
-            let clean = decoded
-                .trim()
-                .trim_end_matches(".yaml")
-                .trim_end_matches(".yml")
-                .trim_end_matches(".txt")
-                .trim();
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
-        }
-    }
-    None
-}
-
-async fn fetch_remote_subscription_meta(
-    url: &str,
-    local_proxy_port: Option<u16>,
-) -> (Option<String>, Option<String>) {
-    let try_fetch = |proxy_port: Option<u16>| async move {
-        let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .user_agent("clash.meta");
-        if let Some(p) = proxy_port {
-            if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", p)) {
-                builder = builder.proxy(px);
-            }
-        } else {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build().ok()?;
-        let resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let mut detected_name: Option<String> = None;
-
-        // 1. Clash/Mihomo standard profile-title header (plain or base64:...)
-        if let Some(pt) = resp
-            .headers()
-            .get("profile-title")
-            .and_then(|v| v.to_str().ok())
-        {
-            let trimmed = pt.trim();
-            let parsed = if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("base64:") {
-                decode_base64_str(&trimmed[7..])
-            } else {
-                Some(trimmed.to_string())
-            };
-            if let Some(n) = parsed.filter(|s| !s.trim().is_empty()) {
-                detected_name = Some(n.trim().to_string());
-            }
-        }
-
-        // 2. Content-Disposition filename*=UTF-8''... / filename="..."
-        if detected_name.is_none() {
-            if let Some(cd) = resp
-                .headers()
-                .get(reqwest::header::CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok())
-            {
-                detected_name = parse_filename_from_content_disposition(cd);
-            }
-        }
-
-        let body = resp.text().await.ok().filter(|t| {
-            !t.trim().is_empty() && serde_yaml::from_str::<serde_yaml::Value>(t).is_ok()
-        });
-        Some((detected_name, body))
-    };
-
-    // Try direct first (most subscription endpoints work directly); fallback via local proxy if running
-    if let Some(res) = try_fetch(None).await {
-        if res.1.is_some() {
-            return res;
-        }
-    }
-    if let Some(port) = local_proxy_port {
-        if let Some(res) = try_fetch(Some(port)).await {
-            return res;
-        }
-    }
-    (None, None)
-}
-
 #[tauri::command]
 async fn import_url_subscription(
     state: State<'_, AppState>,
@@ -605,11 +452,11 @@ async fn import_url_subscription(
     } else {
         None
     };
-    let (header_name, fetched_yaml) = fetch_remote_subscription_meta(&trimmed, proxy_port).await;
+    let meta = sub_fetch::fetch_remote_subscription_meta(&trimmed, proxy_port).await;
 
     let derived_name = name
         .filter(|n| !n.trim().is_empty())
-        .or(header_name)
+        .or(meta.name)
         .unwrap_or_else(|| {
             trimmed
                 .split("//")
@@ -620,7 +467,7 @@ async fn import_url_subscription(
         });
 
     let sub_id = format!("sub-{}", &Uuid::new_v4().to_string()[..8]);
-    if let Some(ref yaml_body) = fetched_yaml {
+    if let Some(ref yaml_body) = meta.body {
         let _ = store::write_uploaded_provider_content(&sub_id, yaml_body);
     }
 
@@ -634,6 +481,7 @@ async fn import_url_subscription(
         interval: 86400,
         prefix: String::new(),
         updated_at: Some(Local::now().format("%Y-%m-%d %H:%M").to_string()),
+        traffic_info: meta.traffic_info,
     };
 
     let cfg = {
@@ -641,7 +489,7 @@ async fn import_url_subscription(
         if !guard.settings.use_client_rules {
             guard.settings.active_single_sub_id = Some(sub_id.clone());
         } else if guard.proxy_groups.is_empty() {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         guard.subscriptions.push(sub);
         store::save_config(&guard).map_err(|e| e.to_string())?;
@@ -702,7 +550,7 @@ async fn save_subscription(
             && guard.subscriptions.iter().any(|s| s.enabled)
             && guard.proxy_groups.is_empty()
         {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         store::save_config(&guard).map_err(|e| e.to_string())?;
         (prev, guard.clone())
@@ -753,7 +601,7 @@ async fn save_uploaded_subscription(
         url: if filename.trim().is_empty() {
             format!("{}.yaml", sub_id)
         } else {
-            filename.trim().to_string()
+            updater::sanitize_filename(filename.trim())
         },
         role: if role == "backup" {
             "backup".to_string()
@@ -764,6 +612,7 @@ async fn save_uploaded_subscription(
         interval: 86400,
         prefix,
         updated_at: Some(Local::now().format("%Y-%m-%d %H:%M").to_string()),
+        traffic_info: sub_fetch::extract_traffic_info_from_yaml(&content),
     };
 
     let (prev_cfg, cfg) = {
@@ -772,7 +621,7 @@ async fn save_uploaded_subscription(
         if enable_now && !guard.settings.use_client_rules {
             guard.settings.active_single_sub_id = Some(sub_id.clone());
         } else if enable_now && guard.settings.use_client_rules && guard.proxy_groups.is_empty() {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         if let Some(existing) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
             *existing = sub;
@@ -783,7 +632,7 @@ async fn save_uploaded_subscription(
             && guard.subscriptions.iter().any(|s| s.enabled)
             && guard.proxy_groups.is_empty()
         {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         store::save_config(&guard).map_err(|e| e.to_string())?;
         (prev, guard.clone())
@@ -854,6 +703,9 @@ async fn save_subscription_yaml(
         if !yaml_content.trim().is_empty() {
             store::write_uploaded_provider_content(&id, &yaml_content)
                 .map_err(|e| e.to_string())?;
+            if let Some(parsed_info) = sub_fetch::extract_traffic_info_from_yaml(&yaml_content) {
+                sub.traffic_info = Some(parsed_info);
+            }
         }
         sub.name = name.trim().to_string();
         if sub.kind == "http" && !url.trim().is_empty() {
@@ -933,7 +785,7 @@ async fn delete_subscription(
             && guard
                 .proxy_groups
                 .iter()
-                .all(|g| crate::models::is_builtin_group_id(&g.id))
+                .all(|g| models::is_builtin_group_id(&g.id))
         {
             guard.proxy_groups.clear();
         }
@@ -974,7 +826,7 @@ async fn toggle_subscription(
             && guard.settings.use_client_rules
             && guard.proxy_groups.is_empty()
         {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         store::save_config(&guard).map_err(|e| e.to_string())?;
         guard.clone()
@@ -1014,8 +866,8 @@ async fn refresh_single_http_sub_inner(state: &AppState, sub_id: &str) -> Result
         return Ok(false);
     }
 
-    let (_, body) = fetch_remote_subscription_meta(&sub.url, proxy_port).await;
-    let Some(yaml_text) = body else {
+    let meta = sub_fetch::fetch_remote_subscription_meta(&sub.url, proxy_port).await;
+    let Some(yaml_text) = meta.body else {
         return Err(format!("拉取订阅「{}」失败，请检查链接或网络", sub.name));
     };
     store::write_uploaded_provider_content(&sub.id, &yaml_text).map_err(|e| e.to_string())?;
@@ -1025,6 +877,9 @@ async fn refresh_single_http_sub_inner(state: &AppState, sub_id: &str) -> Result
         let mut guard = state.config.lock().await;
         if let Some(item) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
             item.updated_at = Some(now);
+            if meta.traffic_info.is_some() {
+                item.traffic_info = meta.traffic_info;
+            }
         }
         let _ = store::save_config(&guard);
         guard.clone()
@@ -1078,10 +933,19 @@ async fn refresh_providers(state: State<'_, AppState>) -> Result<usize, String> 
 
     if count > 0 {
         let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let live_infos = state
+            .core
+            .get_proxies(&cfg)
+            .await
+            .map(|o| o.subscription_infos)
+            .unwrap_or_default();
         let next_cfg = {
             let mut guard = state.config.lock().await;
             for sub in guard.subscriptions.iter_mut().filter(|s| s.enabled) {
                 sub.updated_at = Some(now.clone());
+                if let Some(info) = live_infos.get(&sub.id) {
+                    sub.traffic_info = Some(info.clone());
+                }
             }
             let _ = store::save_config(&guard);
             guard.clone()
@@ -1207,7 +1071,7 @@ async fn apply_builtin_ruleset(state: State<'_, AppState>) -> Result<AppStateSna
     let cfg = {
         let mut guard = state.config.lock().await;
         if !guard.subscriptions.is_empty() {
-            guard.proxy_groups = crate::models::default_proxy_groups();
+            guard.proxy_groups = models::default_proxy_groups();
         }
         // Keep user's custom non-builtin rules on top, followed by curated builtin rules
         let custom_rules: Vec<CustomRule> = guard
@@ -1216,7 +1080,7 @@ async fn apply_builtin_ruleset(state: State<'_, AppState>) -> Result<AppStateSna
             .filter(|r| !r.id.starts_with("builtin-") && r.id != "default-cloudonward")
             .cloned()
             .collect();
-        let mut next_rules = crate::models::default_rules();
+        let mut next_rules = models::default_rules();
         if !custom_rules.is_empty() {
             // Insert custom rules right after cloudonward.net direct rule
             for (offset, cr) in custom_rules.into_iter().enumerate() {
@@ -1242,7 +1106,7 @@ async fn apply_builtin_ruleset(state: State<'_, AppState>) -> Result<AppStateSna
 #[tauri::command]
 async fn get_rule_providers(
     state: State<'_, AppState>,
-) -> Result<Vec<crate::models::RuleProviderItem>, String> {
+) -> Result<Vec<models::RuleProviderItem>, String> {
     let cfg = state.config.lock().await.clone();
     state
         .core
@@ -1255,7 +1119,7 @@ async fn get_rule_providers(
 async fn update_rule_provider(
     state: State<'_, AppState>,
     name: String,
-) -> Result<Vec<crate::models::RuleProviderItem>, String> {
+) -> Result<Vec<models::RuleProviderItem>, String> {
     let cfg = state.config.lock().await.clone();
     state
         .core
@@ -1531,9 +1395,60 @@ async fn download_app_update(
 }
 
 #[tauri::command]
+async fn install_app_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<String, String> {
+    let plan = tokio::task::spawn_blocking(move || desktop_updater::install_downloaded_update(&file_path))
+        .await
+        .map_err(|e| format!("安装任务异常: {}", e))?
+        .map_err(|e| e.to_string())?;
+
+    match plan {
+        desktop_updater::InstallPlan::Relaunch { program, args } => {
+            let _ = state.core.stop().await;
+            let mut cmd = Command::new(&program);
+            cmd.args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd.spawn()
+                .map_err(|e| format!("更新已安装，但自动重启失败（请手动打开客户端）: {}", e))?;
+            state.skip_exit_cleanup.store(true, Ordering::SeqCst);
+            let app_exit = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                app_exit.exit(0);
+            });
+            Ok("更新安装完成，正在自动重启客户端...".to_string())
+        }
+        desktop_updater::InstallPlan::ExitForInstaller => {
+            let cfg = state.config.lock().await.clone();
+            if cfg.settings.system_proxy {
+                let _ = sysproxy::apply_system_proxy(false, cfg.settings.mixed_port, &[]);
+            }
+            let _ = state.core.stop().await;
+            state.skip_exit_cleanup.store(true, Ordering::SeqCst);
+            let app_exit = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                app_exit.exit(0);
+            });
+            Ok("已启动安装向导，客户端即将自动退出以完成覆盖安装...".to_string())
+        }
+        desktop_updater::InstallPlan::OpenedFallback(msg) => Ok(msg),
+    }
+}
+
+#[tauri::command]
 async fn check_core_update(state: State<'_, AppState>) -> Result<CoreUpdateInfo, String> {
     let cfg = state.config.lock().await.clone();
-    let status = state.core.status(&cfg).await;
+    let bin = MihomoManager::find_binary();
+    let status = state
+        .core
+        .status(&cfg, sysproxy::check_tun_permission(bin.as_deref()))
+        .await;
     let cur_ver = status.version.unwrap_or_else(|| {
         MihomoManager::find_binary()
             .and_then(|bin| {
@@ -1560,9 +1475,14 @@ async fn check_core_update(state: State<'_, AppState>) -> Result<CoreUpdateInfo,
 #[tauri::command]
 async fn upgrade_mihomo_core(state: State<'_, AppState>) -> Result<CoreUpgradeResult, String> {
     let cfg = state.config.lock().await.clone();
-    let (new_version, tun_needs_regrant) = updater::upgrade_mihomo_core(&cfg, &state.core)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (new_version, tun_needs_regrant) = updater::upgrade_mihomo_core(
+        &cfg,
+        &state.core,
+        |p| sysproxy::check_tun_permission(Some(p)).ready,
+        true,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     if tun_needs_regrant {
         let mut guard = state.config.lock().await;
         guard.settings.enable_tun = false;
@@ -1577,12 +1497,12 @@ async fn upgrade_mihomo_core(state: State<'_, AppState>) -> Result<CoreUpgradeRe
 
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
-    updater::open_external_target(&url).map_err(|e| e.to_string())
+    desktop_updater::open_external_target(&url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn open_downloaded_folder(file_path: String) -> Result<(), String> {
-    updater::open_file_folder(&file_path).map_err(|e| e.to_string())
+    desktop_updater::open_file_folder(&file_path).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -1611,7 +1531,8 @@ fn ensure_linux_desktop_icon() {
     // remove any leftover dev-mode user .desktop files so they don't shadow the system entry.
     if !is_dev_build
         && std::env::var("APPIMAGE").is_err()
-        && (Path::new("/usr/share/applications/Mihomo.desktop").exists()
+        && (Path::new("/usr/share/applications/Mio.desktop").exists()
+            || Path::new("/usr/share/applications/Mihomo.desktop").exists()
             || Path::new("/usr/share/applications/kaze.desktop").exists())
     {
         if let Some(data_local) = dirs::data_local_dir() {
@@ -1640,7 +1561,7 @@ fn ensure_linux_desktop_icon() {
     let _ = fs::write(icon_dir.join("io.kaze.mihomo.png"), icon_bytes);
 
     let desktop_content = format!(
-        "[Desktop Entry]\nType=Application\nName=Mihomo Meta Desktop\nComment=Lightweight cross-platform Mihomo desktop client\nExec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Network;\nStartupWMClass={}\nNoDisplay={}\n",
+        "[Desktop Entry]\nType=Application\nName=Mio\nComment=Lightweight cross-platform proxy client powered by Mihomo\nExec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Network;\nStartupWMClass={}\nNoDisplay={}\n",
         exec_target.display(),
         icon_path.display(),
         exe_name,
@@ -1764,7 +1685,7 @@ pub fn run() {
 
             let tray = TrayIconBuilder::with_id("main-tray")
                 .icon(tray_icon)
-                .tooltip("Mihomo Meta Desktop")
+                .tooltip("Mio")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -1924,7 +1845,7 @@ pub fn run() {
                     }
                     "open_config_dir" => {
                         let dir = store::app_data_dir().display().to_string();
-                        let _ = updater::open_external_target(&dir);
+                        let _ = desktop_updater::open_external_target(&dir);
                     }
                     "quit" => {
                         let handle = app.clone();
@@ -2069,6 +1990,7 @@ pub fn run() {
             get_generated_yaml,
             check_app_update,
             download_app_update,
+            install_app_update,
             check_core_update,
             upgrade_mihomo_core,
             open_external_url,

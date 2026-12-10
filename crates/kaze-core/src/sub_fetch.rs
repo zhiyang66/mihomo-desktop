@@ -1,0 +1,527 @@
+use crate::models::SubscriptionTrafficInfo;
+use chrono::{NaiveDate, TimeZone, Utc};
+use regex::Regex;
+use serde_yaml::Value;
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoteSubscriptionMeta {
+    pub name: Option<String>,
+    pub body: Option<String>,
+    pub traffic_info: Option<SubscriptionTrafficInfo>,
+}
+
+pub fn decode_base64_str(input: &str) -> Option<String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in &cleaned {
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)?;
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn parse_filename_from_content_disposition(cd: &str) -> Option<String> {
+    // Prefer RFC 5987 filename*=UTF-8''...
+    for part in cd.split(';') {
+        let p = part.trim();
+        let lower = p.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let raw = p[10..].trim().trim_matches('"');
+            let encoded = raw.split("''").nth(1).unwrap_or(raw);
+            if let Ok(decoded) = urlencoding::decode(encoded) {
+                let clean = decoded
+                    .trim()
+                    .trim_end_matches(".yaml")
+                    .trim_end_matches(".yml")
+                    .trim_end_matches(".txt")
+                    .trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    for part in cd.split(';') {
+        let p = part.trim();
+        let lower = p.to_ascii_lowercase();
+        if lower.starts_with("filename=") {
+            let raw = p[9..].trim().trim_matches('"');
+            let decoded = urlencoding::decode(raw)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| raw.to_string());
+            let clean = decoded
+                .trim()
+                .trim_end_matches(".yaml")
+                .trim_end_matches(".yml")
+                .trim_end_matches(".txt")
+                .trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_u64_flexible(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f.round() as u64);
+        }
+    }
+    None
+}
+
+/// Parses standard Clash/Mihomo `Subscription-Userinfo` HTTP header:
+/// e.g. `upload=12345; download=67890; total=107374182400; expire=1798502400`
+pub fn parse_subscription_userinfo_header(raw: &str) -> Option<SubscriptionTrafficInfo> {
+    let mut info = SubscriptionTrafficInfo {
+        source: Some("header".to_string()),
+        ..Default::default()
+    };
+    let mut matched = false;
+    for part in raw.split([';', ',']) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let Some(num) = parse_u64_flexible(v) else {
+            continue;
+        };
+        match key.as_str() {
+            "upload" => {
+                info.upload = num;
+                matched = true;
+            }
+            "download" => {
+                info.download = num;
+                matched = true;
+            }
+            "total" => {
+                info.total = num;
+                matched = true;
+            }
+            "expire" => {
+                info.expire = num;
+                matched = true;
+            }
+            _ => {}
+        }
+    }
+    if matched && info.has_any_data() {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+fn size_to_bytes(val: f64, unit: &str) -> Option<u64> {
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "K" | "KB" | "KIB" => 1024.0,
+        "M" | "MB" | "MIB" => 1024.0 * 1024.0,
+        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((val * mult).round() as u64)
+}
+
+fn parse_date_to_unix_secs(text: &str) -> Option<u64> {
+    let re = Regex::new(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})").ok()?;
+    let cap = re.captures(text)?;
+    let year: i32 = cap.get(1)?.as_str().parse().ok()?;
+    let month: u32 = cap.get(2)?.as_str().parse().ok()?;
+    let day: u32 = cap.get(3)?.as_str().parse().ok()?;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let dt = Utc.from_utc_datetime(&date.and_hms_opt(23, 59, 59)?);
+    let ts = dt.timestamp();
+    if ts > 0 {
+        Some(ts as u64)
+    } else {
+        None
+    }
+}
+
+/// Extracts subscription traffic quota & expiration from Clash YAML info-nodes when the
+/// subscription server does not provide a `Subscription-Userinfo` HTTP header (or for local files).
+/// Examples supported:
+/// - `Traffic: 0 GB | 150 GB`
+/// - `已用流量：12.5GB / 100GB`
+/// - `剩余流量：456.78 GB`
+/// - `剩余流量：80.5 GB / 100 GB`
+/// - `Expire: 2026-12-29` / `套餐到期：2026-12-29`
+pub fn extract_traffic_info_from_yaml(yaml_content: &str) -> Option<SubscriptionTrafficInfo> {
+    if yaml_content.trim().is_empty() {
+        return None;
+    }
+    let Value::Mapping(map) = serde_yaml::from_str::<Value>(yaml_content).ok()? else {
+        return None;
+    };
+    let Value::Sequence(proxies) = map.get(&Value::String("proxies".into()))? else {
+        return None;
+    };
+
+    // Require non-ASCII-letter trailing boundary so CJK text right after unit (e.g. "88.5GB每月")
+    // matches cleanly while rejecting partial tokens like "20Mbps" or lowercase time units like "30m".
+    let pair_re = Regex::new(
+        r"(\d+(?:\.\d+)?)\s*((?i:TB|TiB|GB|GiB|MB|MiB|KB|KiB|T|G|K|B)|M)\s*[|/／]\s*(\d+(?:\.\d+)?)\s*((?i:TB|TiB|GB|GiB|MB|MiB|KB|KiB|T|G|K|B)|M)(?:$|[^A-Za-z])",
+    )
+    .ok()?;
+    let single_re = Regex::new(
+        r"(\d+(?:\.\d+)?)\s*((?i:TB|TiB|GB|GiB|MB|MiB|KB|KiB|T|G|K|B)|M)(?:$|[^A-Za-z])",
+    )
+    .ok()?;
+    let multiplier_re = Regex::new(r"(?i)\d+(?:\.\d+)?\s*[x×倍]\s*流量").ok()?;
+
+    let mut info = SubscriptionTrafficInfo {
+        source: Some("yaml".to_string()),
+        ..Default::default()
+    };
+
+    for item in proxies {
+        let Some(name) = item
+            .as_mapping()
+            .and_then(|m| m.get(&Value::String("name".into())))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        // Never misinterpret real proxy nodes with rate tags like "3x流量"
+        if multiplier_re.is_match(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_traffic_node = lower.contains("traffic")
+            || lower.contains("remaining")
+            || name.contains("剩余流量")
+            || name.contains("已用流量")
+            || name.contains("总流量")
+            || name.contains("流量剩余")
+            || name.contains("流量:")
+            || name.contains("流量：")
+            || (name.contains("剩余") && single_re.is_match(name));
+
+        if is_traffic_node {
+            if info.total == 0 {
+                if let Some(cap) = pair_re.captures(name) {
+                    let v1 = cap.get(1).and_then(|m| m.as_str().parse::<f64>().ok());
+                    let u1 = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                    let v2 = cap.get(3).and_then(|m| m.as_str().parse::<f64>().ok());
+                    let u2 = cap.get(4).map(|m| m.as_str()).unwrap_or("");
+                    if let (Some(b1), Some(b2)) = (
+                        v1.and_then(|v| size_to_bytes(v, u1)),
+                        v2.and_then(|v| size_to_bytes(v, u2)),
+                    ) {
+                        if b2 > 0 {
+                            info.total = b2;
+                            if name.contains("剩余") || lower.contains("remain") {
+                                info.download = b2.saturating_sub(b1);
+                            } else {
+                                info.download = b1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(cap) = single_re.captures(name) {
+                let v1 = cap.get(1).and_then(|m| m.as_str().parse::<f64>().ok());
+                let u1 = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                if let Some(bytes) = v1.and_then(|v| size_to_bytes(v, u1)) {
+                    if name.contains("剩余") || lower.contains("remain") {
+                        if info.remaining_bytes.is_none() {
+                            info.remaining_bytes = Some(bytes);
+                        }
+                    } else if name.contains("已用") || lower.contains("used") {
+                        if info.download == 0 {
+                            info.download = bytes;
+                        }
+                    } else if name.contains("总") || lower.contains("total") {
+                        if info.total == 0 {
+                            info.total = bytes;
+                        }
+                    } else if info.remaining_bytes.is_none() && info.total == 0 {
+                        info.remaining_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+
+        let is_expire_node = lower.contains("expire")
+            || name.contains("到期")
+            || name.contains("过期")
+            || name.contains("有效期");
+        if is_expire_node && info.expire == 0 {
+            if let Some(ts) = parse_date_to_unix_secs(name) {
+                info.expire = ts;
+            }
+        }
+    }
+
+    // Reconcile split info nodes (e.g. separate "总流量" + "已用流量" or "已用流量" + "剩余流量")
+    if info.total == 0 {
+        if let Some(rem) = info.remaining_bytes {
+            if info.download > 0 {
+                info.total = info.download.saturating_add(rem);
+                info.remaining_bytes = None;
+            }
+        }
+    } else if info.download == 0 {
+        if let Some(rem) = info.remaining_bytes {
+            info.download = info.total.saturating_sub(rem);
+            info.remaining_bytes = None;
+        }
+    }
+
+    if info.has_any_data() {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Counts non-info proxy nodes in a cached subscription YAML file.
+pub fn count_yaml_proxies(yaml_content: &str) -> usize {
+    if yaml_content.trim().is_empty() {
+        return 0;
+    }
+    let Ok(Value::Mapping(map)) = serde_yaml::from_str::<Value>(yaml_content) else {
+        return 0;
+    };
+    let Some(Value::Sequence(proxies)) = map.get(&Value::String("proxies".into())) else {
+        return 0;
+    };
+    let info_re = Regex::new(
+        "(?i)traffic|expire|到期|剩余|剩余流量|已用流量|总流量|流量剩余|流量重置|流量[:：]|官网|重置|过期|套餐|更新订阅|订阅地址|电报群|交流群|通知群|官方群|群组|通知|维护|失联|网址|邀请",
+    )
+    .ok();
+    proxies
+        .iter()
+        .filter(|p| {
+            let name = p
+                .as_mapping()
+                .and_then(|m| m.get(&Value::String("name".into())))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if name.is_empty() {
+                return false;
+            }
+            !info_re.as_ref().map(|re| re.is_match(name)).unwrap_or(false)
+        })
+        .count()
+}
+
+pub async fn fetch_remote_subscription_meta(
+    url: &str,
+    local_proxy_port: Option<u16>,
+) -> RemoteSubscriptionMeta {
+    let try_fetch = |proxy_port: Option<u16>| async move {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent("clash.meta");
+        if let Some(p) = proxy_port {
+            if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", p)) {
+                builder = builder.proxy(px);
+            }
+        } else {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().ok()?;
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut detected_name: Option<String> = None;
+
+        // 1. Clash/Mihomo standard profile-title header (plain or base64:...)
+        if let Some(pt) = resp
+            .headers()
+            .get("profile-title")
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = pt.trim();
+            let parsed = if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("base64:") {
+                decode_base64_str(&trimmed[7..])
+            } else {
+                Some(trimmed.to_string())
+            };
+            if let Some(n) = parsed.filter(|s| !s.trim().is_empty()) {
+                detected_name = Some(n.trim().to_string());
+            }
+        }
+
+        // 2. Content-Disposition filename*=UTF-8''... / filename="..."
+        if detected_name.is_none() {
+            if let Some(cd) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+            {
+                detected_name = parse_filename_from_content_disposition(cd);
+            }
+        }
+
+        // 3. Standard Subscription-Userinfo traffic quota & expiry header
+        let header_traffic = resp
+            .headers()
+            .get("subscription-userinfo")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_subscription_userinfo_header);
+
+        // Require a YAML mapping containing Clash/Mihomo keys so plain-text HTTP 200 error pages
+        // (e.g. "Invalid token" or HTML pages) never overwrite a valid cached provider YAML.
+        let body = resp.text().await.ok().filter(|t| {
+            if t.trim().is_empty() {
+                return false;
+            }
+            match serde_yaml::from_str::<serde_yaml::Value>(t) {
+                Ok(serde_yaml::Value::Mapping(map)) => {
+                    map.contains_key(&serde_yaml::Value::String("proxies".into()))
+                        || map.contains_key(&serde_yaml::Value::String("proxy-providers".into()))
+                        || map.contains_key(&serde_yaml::Value::String("proxy-groups".into()))
+                }
+                _ => false,
+            }
+        });
+
+        let traffic_info = header_traffic
+            .or_else(|| body.as_deref().and_then(extract_traffic_info_from_yaml));
+
+        Some(RemoteSubscriptionMeta {
+            name: detected_name,
+            body,
+            traffic_info,
+        })
+    };
+
+    // Try direct first (most subscription endpoints work directly); fallback via local proxy if running
+    let direct_res = try_fetch(None).await;
+    if let Some(ref res) = direct_res {
+        if res.body.is_some() {
+            return res.clone();
+        }
+    }
+    if let Some(port) = local_proxy_port {
+        if let Some(res) = try_fetch(Some(port)).await {
+            if res.body.is_some() {
+                return res;
+            }
+            return direct_res.unwrap_or(res);
+        }
+    }
+    direct_res.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_subscription_userinfo_header_variants() {
+        let h = "upload=1073741824; download=2147483648; total=107374182400; expire=1798502400";
+        let info = parse_subscription_userinfo_header(h).unwrap();
+        assert_eq!(info.upload, 1073741824);
+        assert_eq!(info.download, 2147483648);
+        assert_eq!(info.total, 107374182400);
+        assert_eq!(info.expire, 1798502400);
+        assert_eq!(info.source.as_deref(), Some("header"));
+
+        let no_expire = "Upload=0; Download=536870912; Total=53687091200";
+        let info2 = parse_subscription_userinfo_header(no_expire).unwrap();
+        assert_eq!(info2.total, 53687091200);
+        assert_eq!(info2.expire, 0);
+    }
+
+    #[test]
+    fn extracts_traffic_and_expiry_from_yaml_info_nodes_and_ignores_rate_tags() {
+        let yaml = r#"proxies:
+  - name: "Traffic: 12.5 GB | 150 GB"
+    type: ss
+  - name: "Expire: 2026-12-29"
+    type: ss
+  - name: "🇭🇰 香港高倍01 3x流量 IEPL"
+    type: ss
+"#;
+        let info = extract_traffic_info_from_yaml(yaml).unwrap();
+        let gb = 1024u64 * 1024 * 1024;
+        assert_eq!(info.total, 150 * gb);
+        assert_eq!(info.download, (12.5 * gb as f64) as u64);
+        assert!(info.expire > 1_790_000_000);
+        assert_eq!(count_yaml_proxies(yaml), 1);
+
+        let only_rate = r#"proxies:
+  - name: "🇭🇰 香港高倍01 3x流量 IEPL"
+    type: ss
+"#;
+        assert!(extract_traffic_info_from_yaml(only_rate).is_none());
+        assert_eq!(count_yaml_proxies(only_rate), 1);
+
+        let rem_only = r#"proxies:
+  - name: "剩余流量：88.5GB每月重置"
+    type: ss
+  - name: "Remaining: 12d 5h 30m"
+    type: ss
+  - name: "套餐到期：2027-01-15"
+    type: ss
+"#;
+        let info_rem = extract_traffic_info_from_yaml(rem_only).unwrap();
+        assert_eq!(info_rem.total, 0);
+        assert_eq!(info_rem.remaining_bytes, Some((88.5 * gb as f64) as u64));
+        assert!(info_rem.expire > 1_798_000_000);
+
+        // Split info nodes: total + used combined cleanly
+        let split_nodes = r#"proxies:
+  - name: "总流量：100 GB"
+    type: ss
+  - name: "已用流量：25.5 GB"
+    type: ss
+"#;
+        let info_split = extract_traffic_info_from_yaml(split_nodes).unwrap();
+        assert_eq!(info_split.total, 100 * gb);
+        assert_eq!(info_split.download, (25.5 * gb as f64) as u64);
+
+        // Reject time strings like "30m" as traffic
+        let time_only = r#"proxies:
+  - name: "Remaining: 12d 5h 30m"
+    type: ss
+"#;
+        assert!(extract_traffic_info_from_yaml(time_only).is_none());
+    }
+}

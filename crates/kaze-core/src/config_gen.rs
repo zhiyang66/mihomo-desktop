@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 const EXCLUDE_INFO_REGEX: &str =
-    "(?i)traffic|expire|到期|剩余|流量|官网|重置|过期|订阅|套餐|群|通知|维护|失联|网址|邀请";
+    "(?i)traffic|expire|到期|剩余|剩余流量|已用流量|总流量|流量剩余|流量重置|流量[:：]|官网|重置|过期|套餐|更新订阅|订阅地址|电报群|交流群|通知群|官方群|群组|通知|维护|失联|网址|邀请";
 
 struct BuiltinRuleSetSpec {
     name: &'static str,
@@ -315,6 +315,12 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
 
     let mut dns = Mapping::new();
     insert(&mut dns, "enable", y_bool(true));
+    if let Ok(dns_listen) = std::env::var("KAZE_DNS_LISTEN") {
+        let trimmed = dns_listen.trim();
+        if !trimmed.is_empty() {
+            insert(&mut dns, "listen", y_str(trimmed));
+        }
+    }
     insert(&mut dns, "ipv6", y_bool(s.ipv6));
     insert(&mut dns, "use-hosts", y_bool(true));
     insert(&mut dns, "use-system-hosts", y_bool(true));
@@ -576,16 +582,8 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
         let rel_path = format!("./providers/{}.yaml", sub.id);
 
         if sub.kind == "file" {
-            let src = Path::new(sub.url.trim());
             let cached = runtime_dir.join("providers").join(format!("{}.yaml", sub.id));
-            if src.is_file() {
-                let same_file = cached.exists()
-                    && fs::canonicalize(src).ok() == fs::canonicalize(&cached).ok();
-                if !same_file {
-                    let _ = fs::copy(src, &cached);
-                }
-            }
-            if !cached.exists() {
+            if !cached.is_file() {
                 continue;
             }
             insert(&mut p, "type", y_str("file"));
@@ -1052,8 +1050,8 @@ mod tests {
     cipher: aes-128-gcm
     password: pass
 "#;
-        let primary_src = tmp.join("primary_src.yaml");
-        let backup_src = tmp.join("backup_src.yaml");
+        let primary_src = prov.join("sub-p1.yaml");
+        let backup_src = prov.join("sub-b1.yaml");
         fs::write(&primary_src, sample_provider).unwrap();
         fs::write(&backup_src, sample_provider).unwrap();
 
@@ -1070,6 +1068,7 @@ mod tests {
             interval: 3600,
             prefix: String::new(),
             updated_at: None,
+            traffic_info: None,
         });
         cfg.subscriptions.push(Subscription {
             id: "sub-b1".into(),
@@ -1081,6 +1080,7 @@ mod tests {
             interval: 3600,
             prefix: "[备用] ".into(),
             updated_at: None,
+            traffic_info: None,
         });
 
         let yaml = generate_mihomo_yaml(&cfg, &tmp).unwrap();
@@ -1094,7 +1094,7 @@ mod tests {
         fs::write(&cfg_path, &yaml).unwrap();
 
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
+            .join("../../src-tauri/binaries")
             .join(crate::mihomo::MihomoManager::target_sidecar_name());
         assert!(bin.exists(), "mihomo sidecar missing at {}", bin.display());
 
@@ -1138,7 +1138,7 @@ mod tests {
         fs::write(&cfg_path, &yaml).unwrap();
 
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
+            .join("../../src-tauri/binaries")
             .join(crate::mihomo::MihomoManager::target_sidecar_name());
         let out = Command::new(&bin)
             .arg("-t")
@@ -1206,6 +1206,7 @@ rules:
             interval: 3600,
             prefix: String::new(),
             updated_at: None,
+            traffic_info: None,
         });
 
         let single_out = generate_mihomo_yaml(&cfg, &tmp).unwrap();
@@ -1224,7 +1225,7 @@ rules:
         let cfg_path = tmp.join("single.yaml");
         fs::write(&cfg_path, &single_out).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
+            .join("../../src-tauri/binaries")
             .join(crate::mihomo::MihomoManager::target_sidecar_name());
         let check_single = Command::new(&bin)
             .args(["-t", "-d"])

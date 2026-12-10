@@ -515,8 +515,36 @@ export function ProxiesView({
     );
   }
 
+  const allExpanded =
+    proxies.groups.length > 0 &&
+    proxies.groups.every((g, idx) => isExpanded(g.name, idx));
+
+  const toggleAllGroups = (expand: boolean) => {
+    const next: Record<string, boolean> = {};
+    for (const g of proxies.groups) next[g.name] = expand;
+    setExpanded(next);
+  };
+
   return (
     <div className="workspace-inner" ref={listRef}>
+      {proxies.groups.length > 1 && (
+        <section aria-label="代理分组快捷操作" className="card proxies-util-bar">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-sub)" }}>
+            <span className="badge badge-neutral mono">共 {proxies.groups.length} 个策略组</span>
+            <span className="badge badge-neutral mono">{proxies.totalNodes} 个可用节点</span>
+            <span>按住左侧手柄拖拽可自定义分组顺序</span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => toggleAllGroups(!allExpanded)}
+            >
+              {allExpanded ? "全部收起" : "全部展开"}
+            </button>
+          </div>
+        </section>
+      )}
       {proxies.groups.map((group, idx) => {
         const open = isExpanded(group.name, idx);
         const region = regionByGroup[group.name] || "全部";
@@ -866,6 +894,15 @@ export function ProxiesView({
                           .filter(Boolean)
                           .join("\n");
 
+                        const isStrategyItem =
+                          node.nodeType === "Selector" ||
+                          node.nodeType === "URLTest" ||
+                          node.nodeType === "Fallback" ||
+                          node.nodeType === "LoadBalance" ||
+                          node.nodeType === "Direct" ||
+                          node.nodeType === "Reject" ||
+                          node.nodeType === "RejectDrop";
+
                         return (
                           <button
                             key={node.name}
@@ -878,7 +915,20 @@ export function ProxiesView({
                             title={nodeTooltip}
                           >
                             <header className="node-card-head">
-                              <span className="node-card-name">{parsed.label}</span>
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  minWidth: 0,
+                                  flex: 1,
+                                }}
+                              >
+                                {isStrategyItem && (
+                                  <span className="node-strategy-pill">策略</span>
+                                )}
+                                <span className="node-card-name">{parsed.label}</span>
+                              </span>
                               {isTesting ? (
                                 <span
                                   className="badge badge-testing mono"

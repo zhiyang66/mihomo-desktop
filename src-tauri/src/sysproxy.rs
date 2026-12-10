@@ -1,4 +1,4 @@
-use crate::models::TunPermissionInfo;
+use kaze_core::models::TunPermissionInfo;
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::process::Command;
@@ -510,7 +510,7 @@ pub fn grant_tun_permission(mihomo_bin: &Path) -> Result<()> {
         let is_ro_mount =
             std::env::var("APPIMAGE").is_ok() || src_str.starts_with("/tmp/.mount_");
         let target_bin = if is_ro_mount {
-            let managed = crate::mihomo::MihomoManager::managed_binary_path();
+            let managed = kaze_core::mihomo::MihomoManager::managed_binary_path();
             if mihomo_bin != managed.as_path() {
                 if let Some(parent) = managed.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -594,7 +594,7 @@ polkit.addRule(function(action, subject) {{\n\
     {
         // Copy bundled binary to writable managed path so we never mutate/invalidate the signed .app bundle.
         // Use single-quoted shell escaping inside AppleScript to prevent any $ / backtick expansion.
-        let target_bin = crate::mihomo::MihomoManager::managed_binary_path();
+        let target_bin = kaze_core::mihomo::MihomoManager::managed_binary_path();
         if let Some(parent) = target_bin.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

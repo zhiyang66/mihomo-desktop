@@ -18,7 +18,7 @@ interface ModalProps {
 const WIDTH_MAP: Record<NonNullable<ModalProps["size"]>, number> = {
   compact: 460,
   medium: 520,
-  default: 560,
+  default: 600,
   wide: 720,
 };
 
@@ -38,6 +38,7 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);

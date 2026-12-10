@@ -13,6 +13,8 @@ import type {
   ProxiesOverview,
   ProxyMode,
   RuleProviderItem,
+  RuntimeInfo,
+  RuntimeMode,
   SubscriptionInspection,
   SubscriptionYamlPayload,
   TrafficSnapshot,
@@ -20,6 +22,188 @@ import type {
 
 export const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+const TOKEN_STORAGE_KEY = "mio_openwrt_token";
+
+export class UnauthorizedError extends Error {
+  constructor(message = "需要登录管理密码") {
+    super(message);
+    this.name = "UnauthorizedError";
+  }
+}
+
+let currentRuntimeMode: RuntimeMode = isTauri() ? "desktop" : "preview";
+let currentRuntimeInfo: RuntimeInfo | null = null;
+let unauthorizedListener: (() => void) | null = null;
+
+export function setUnauthorizedListener(fn: (() => void) | null): void {
+  unauthorizedListener = fn;
+}
+
+export function getRuntimeMode(): RuntimeMode {
+  return currentRuntimeMode;
+}
+
+export function getRuntimeInfo(): RuntimeInfo | null {
+  return currentRuntimeInfo;
+}
+
+export function isOpenWrt(): boolean {
+  return currentRuntimeMode === "openwrt";
+}
+
+export function getSavedToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveToken(token: string): void {
+  try {
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearSavedToken(): void {
+  try {
+    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+async function owrtFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  allowUnauth = false
+): Promise<T> {
+  const headers = new Headers(init.headers || {});
+  headers.set("X-Mio-Client", "1");
+  if (init.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const sentToken = getSavedToken();
+  if (sentToken) {
+    headers.set("Authorization", `Bearer ${sentToken}`);
+  }
+  const resp = await fetch(path, { ...init, headers });
+  const rawText = await resp.text().catch(() => "");
+  const tryParseJson = (): unknown => {
+    if (!rawText.trim()) return null;
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      return null;
+    }
+  };
+  if (resp.status === 401) {
+    // Only invalidate session if the token wasn't rotated by a newer successful login in flight
+    const currentToken = getSavedToken();
+    if (!allowUnauth && (currentToken === sentToken || !currentToken)) {
+      clearSavedToken();
+      unauthorizedListener?.();
+    }
+    const errBody = tryParseJson() as { error?: string } | null;
+    throw new UnauthorizedError(errBody?.error || "登录会话已失效，请重新输入管理密码");
+  }
+  if (!resp.ok) {
+    let msg = `请求失败 (HTTP ${resp.status})`;
+    const data = tryParseJson() as { error?: string } | null;
+    if (typeof data?.error === "string" && data.error.trim()) {
+      msg = data.error;
+    } else if (rawText.trim()) {
+      msg = rawText.trim().slice(0, 200);
+    }
+    throw new Error(msg);
+  }
+  const ct = resp.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    return (tryParseJson() ?? {}) as T;
+  }
+  return rawText as unknown as T;
+}
+
+export async function initRuntime(): Promise<RuntimeInfo> {
+  if (isTauri()) {
+    currentRuntimeMode = "desktop";
+    currentRuntimeInfo = {
+      runtime: "desktop",
+      version: "1.0.2",
+      arch: "desktop",
+      authRequired: false,
+      authenticated: true,
+      hasCore: true,
+      tunReady: false,
+    };
+    return currentRuntimeInfo;
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 1800);
+  try {
+    const headers: Record<string, string> = {};
+    const token = getSavedToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch("/api/runtime", {
+      headers,
+      signal: controller.signal,
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as RuntimeInfo;
+      if (data && data.runtime === "openwrt") {
+        currentRuntimeMode = "openwrt";
+        currentRuntimeInfo = data;
+        return data;
+      }
+    }
+  } catch {
+    // Not running behind kaze-openwrt; fall back to local browser preview mode
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  currentRuntimeMode = "preview";
+  currentRuntimeInfo = {
+    runtime: "preview",
+    version: "1.0.2",
+    arch: "preview",
+    authRequired: false,
+    authenticated: true,
+    hasCore: true,
+    tunReady: false,
+  };
+  return currentRuntimeInfo;
+}
+
+export async function openwrtLogin(password: string): Promise<string> {
+  const res = await owrtFetch<{ token: string }>(
+    "/api/auth/login",
+    {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    },
+    true
+  );
+  saveToken(res.token);
+  if (currentRuntimeInfo) {
+    currentRuntimeInfo = { ...currentRuntimeInfo, authenticated: true };
+  }
+  return res.token;
+}
+
+export async function openwrtLogout(): Promise<void> {
+  if (isOpenWrt()) {
+    await owrtFetch("/api/auth/logout", { method: "POST" }, true).catch(() => {});
+  }
+  clearSavedToken();
+  if (currentRuntimeInfo) {
+    currentRuntimeInfo = { ...currentRuntimeInfo, authenticated: false };
+  }
+}
 
 const SAMPLE_YAML = `mixed-port: 7897
 allow-lan: false
@@ -38,6 +222,10 @@ proxies:
     port: 443
     password: "********"
 `;
+
+const GB = 1024 * 1024 * 1024;
+const PREVIEW_EXPIRE_24D = Math.floor(Date.now() / 1000) + 24 * 86400;
+const PREVIEW_EXPIRE_5D = Math.floor(Date.now() / 1000) + 5 * 86400;
 
 let previewState: AppStateSnapshot = {
   config: {
@@ -73,6 +261,13 @@ let previewState: AppStateSnapshot = {
         interval: 86400,
         prefix: "",
         updatedAt: "10 分钟前",
+        trafficInfo: {
+          upload: Math.round(6.4 * GB),
+          download: Math.round(36.4 * GB),
+          total: 200 * GB,
+          expire: PREVIEW_EXPIRE_24D,
+          source: "header",
+        },
       },
       {
         id: "sub-02",
@@ -84,6 +279,13 @@ let previewState: AppStateSnapshot = {
         interval: 86400,
         prefix: "[备用] ",
         updatedAt: "昨天 21:30",
+        trafficInfo: {
+          upload: Math.round(14.2 * GB),
+          download: Math.round(72.3 * GB),
+          total: 100 * GB,
+          expire: PREVIEW_EXPIRE_5D,
+          source: "provider",
+        },
       },
       {
         id: "sub-03",
@@ -95,6 +297,14 @@ let previewState: AppStateSnapshot = {
         interval: 86400,
         prefix: "[自建] ",
         updatedAt: "3 天前",
+        trafficInfo: {
+          upload: 0,
+          download: 0,
+          total: 0,
+          expire: PREVIEW_EXPIRE_24D,
+          remainingBytes: Math.round(148.5 * GB),
+          source: "yaml",
+        },
       },
     ],
     proxyGroups: [
@@ -130,13 +340,13 @@ let previewState: AppStateSnapshot = {
       },
       {
         id: "grp-ai",
-        name: "OpenAI / AI 服务",
+        name: "AI 服务",
         groupType: "select",
         testUrl: "https://www.gstatic.com/generate_204",
         interval: 300,
         subscriptionIds: [],
-        filter: "(?i)日本|新加坡|美国|JP|SG|US",
-        comment: "美国 / 日本 / 新加坡原生节点",
+        filter: "(?i)日本|新加坡|美国|台湾|JP|SG|US|TW",
+        comment: "Antigravity / ChatGPT / Claude / Gemini / Google 全家桶海外原生线路",
       },
     ],
     rules: [
@@ -153,7 +363,7 @@ let previewState: AppStateSnapshot = {
         id: "rule-openai",
         ruleType: "DOMAIN-SUFFIX",
         payload: "openai.com",
-        action: "OpenAI / AI 服务",
+        action: "AI 服务",
         enabled: true,
         comment: "AI 接口走美日原生节点，避免风控",
         noResolve: false,
@@ -181,7 +391,7 @@ let previewState: AppStateSnapshot = {
   core: {
     running: true,
     version: "v1.19.34",
-    appVersion: "1.0.0",
+    appVersion: "1.0.2",
     binaryPath: "src-tauri/binaries/mihomo-x86_64-unknown-linux-gnu",
     configPath: "~/.config/kaze/runtime/config.yaml",
     dataDir: "~/.config/kaze",
@@ -204,6 +414,30 @@ let previewProxies: ProxiesOverview = {
     "sub-02": 4,
     "sub-03": 2,
   },
+  subscriptionInfos: {
+    "sub-01": {
+      upload: Math.round(6.4 * GB),
+      download: Math.round(36.4 * GB),
+      total: 200 * GB,
+      expire: PREVIEW_EXPIRE_24D,
+      source: "header",
+    },
+    "sub-02": {
+      upload: Math.round(14.2 * GB),
+      download: Math.round(72.3 * GB),
+      total: 100 * GB,
+      expire: PREVIEW_EXPIRE_5D,
+      source: "provider",
+    },
+    "sub-03": {
+      upload: 0,
+      download: 0,
+      total: 0,
+      expire: PREVIEW_EXPIRE_24D,
+      remainingBytes: Math.round(148.5 * GB),
+      source: "yaml",
+    },
+  },
   groups: [
     {
       name: "Proxy 节点选择",
@@ -212,15 +446,19 @@ let previewProxies: ProxiesOverview = {
       nodes: [
         { name: "Auto 自动测速", nodeType: "URLTest", delay: 24, alive: true },
         { name: "自动容灾", nodeType: "Fallback", delay: 24, alive: true },
-        { name: "[主订阅 Sub_01] HK-01 香港专线", nodeType: "Shadowsocks", delay: 24, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
-        { name: "[主订阅 Sub_01] HK-02 香港 CN2", nodeType: "Trojan", delay: 32, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
-        { name: "[主订阅 Sub_01] SG-01 新加坡专线", nodeType: "Shadowsocks", delay: 45, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
-        { name: "[主订阅 Sub_01] SG-02 新加坡 CN2", nodeType: "Trojan", delay: 51, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
-        { name: "[主订阅 Sub_01] JP-01 东京高速", nodeType: "VMess", delay: 62, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
-        { name: "[主订阅 Sub_01] JP-02 大阪原生", nodeType: "Trojan", delay: 68, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
-        { name: "[备用机场 Backup_HK] TW-01 台北 Hinet", nodeType: "Trojan", delay: 41, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
-        { name: "[备用机场 Backup_HK] US-01 洛杉矶", nodeType: "VLESS", delay: 118, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
-        { name: "[备用机场 Backup_HK] HK-BGP 01", nodeType: "Hysteria2", delay: 49, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[主订阅 Sub_01] 🇭🇰 HK-01 香港专线", nodeType: "Shadowsocks", delay: 24, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
+        { name: "[主订阅 Sub_01] 🇭🇰 HK-02 香港 CN2", nodeType: "Trojan", delay: 32, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
+        { name: "[主订阅 Sub_01] 🇸🇬 SG-01 新加坡专线", nodeType: "Shadowsocks", delay: 45, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
+        { name: "[主订阅 Sub_01] 🇸🇬 SG-02 新加坡 CN2", nodeType: "Trojan", delay: 51, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
+        { name: "[主订阅 Sub_01] 🇯🇵 JP-01 东京高速", nodeType: "VMess", delay: 62, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
+        { name: "[主订阅 Sub_01] 🇯🇵 JP-02 大阪原生", nodeType: "Trojan", delay: 68, alive: true, subscriptionId: "sub-01", subscriptionName: "主订阅 Sub_01" },
+        { name: "[备用机场 Backup_HK] 🇹🇼 TW-01 台北 Hinet", nodeType: "Trojan", delay: 41, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[备用机场 Backup_HK] 🇺🇸 US-01 洛杉矶 CN2", nodeType: "VLESS", delay: 148, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[备用机场 Backup_HK] 🇬🇧 UK-01 伦敦直连", nodeType: "Trojan", delay: 215, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[备用机场 Backup_HK] 🇩🇪 DE-01 法兰克福", nodeType: "VLESS", delay: 238, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[备用机场 Backup_HK] 🇰🇷 KR-01 首尔节点", nodeType: "Hysteria2", delay: 76, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[备用机场 Backup_HK] 🇦🇺 AU-01 悉尼节点", nodeType: "Shadowsocks", delay: 342, alive: true, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
+        { name: "[备用机场 Backup_HK] 🇳🇱 NL-01 阿姆斯特丹", nodeType: "Trojan", delay: null, alive: false, subscriptionId: "sub-02", subscriptionName: "备用机场 Backup_HK" },
         { name: "DIRECT", nodeType: "Direct", delay: 1, alive: true },
       ],
     },
@@ -246,7 +484,7 @@ let previewProxies: ProxiesOverview = {
       ],
     },
     {
-      name: "OpenAI / AI 服务",
+      name: "AI 服务",
       groupType: "Selector",
       now: "JP-01 东京高速",
       nodes: [
@@ -293,14 +531,14 @@ let previewConnections: ConnectionsSnapshot = {
     },
     {
       id: "c-3",
-      host: "api.openai.com",
+      host: "daily-cloudcode-pa.googleapis.com",
       dstPort: "443",
       network: "TCP",
       connType: "HTTPS",
-      process: "Code Helper",
-      rule: "DomainSuffix",
-      rulePayload: "openai.com",
-      chains: ["OpenAI / AI 服务", "JP-01 东京高速"],
+      process: "language_server",
+      rule: "RuleSet",
+      rulePayload: "google",
+      chains: ["AI 服务", "JP-01 东京高速"],
       upload: 96_200,
       download: 12_600_000,
       start: new Date(Date.now() - 45_000).toISOString(),
@@ -312,9 +550,9 @@ let previewConnections: ConnectionsSnapshot = {
       network: "TCP",
       connType: "HTTPS",
       process: "Google Chrome",
-      rule: "Match",
-      rulePayload: "",
-      chains: ["Proxy 节点选择", "HK-01 香港专线"],
+      rule: "RuleSet",
+      rulePayload: "youtube",
+      chains: ["Streaming 流媒体", "HK-01 香港专线"],
       upload: 420_000,
       download: 142_000_000,
       start: new Date(Date.now() - 848_000).toISOString(),
@@ -369,95 +607,107 @@ let previewLogs: LogEntry[] = [
 
 export const api = {
   async getAppState(): Promise<AppStateSnapshot> {
-    if (!isTauri()) return structuredClone(previewState);
-    return invoke("get_app_state");
+    if (isTauri()) return invoke("get_app_state");
+    if (isOpenWrt()) return owrtFetch<AppStateSnapshot>("/api/state");
+    return structuredClone(previewState);
   },
   async startCore(): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.core.running = true;
-      return structuredClone(previewState);
-    }
-    return invoke("start_core");
+    if (isTauri()) return invoke("start_core");
+    if (isOpenWrt()) return owrtFetch<AppStateSnapshot>("/api/core/start", { method: "POST" });
+    previewState.core.running = true;
+    return structuredClone(previewState);
   },
   async restartCore(): Promise<AppStateSnapshot> {
-    if (!isTauri()) return structuredClone(previewState);
-    return invoke("restart_core");
+    if (isTauri()) return invoke("restart_core");
+    if (isOpenWrt()) return owrtFetch<AppStateSnapshot>("/api/core/restart", { method: "POST" });
+    return structuredClone(previewState);
   },
   async clearCache(): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewConnections.connections = [];
-      return structuredClone(previewState);
-    }
-    return invoke("clear_cache");
+    if (isTauri()) return invoke("clear_cache");
+    if (isOpenWrt()) return owrtFetch<AppStateSnapshot>("/api/core/clear-cache", { method: "POST" });
+    previewConnections.connections = [];
+    return structuredClone(previewState);
   },
   async openConfigDir(): Promise<void> {
-    if (!isTauri()) return;
-    return invoke("open_config_dir");
+    if (isTauri()) return invoke("open_config_dir");
   },
   async setMode(mode: ProxyMode): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings.mode = mode;
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("set_mode", { mode });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/mode", {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
     }
-    return invoke("set_mode", { mode });
+    previewState.config.settings.mode = mode;
+    return structuredClone(previewState);
   },
   async toggleSystemProxy(enable: boolean): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings.systemProxy = enable;
-      return structuredClone(previewState);
-    }
-    return invoke("toggle_system_proxy", { enable });
+    if (isTauri()) return invoke("toggle_system_proxy", { enable });
+    if (isOpenWrt()) return this.getAppState();
+    previewState.config.settings.systemProxy = enable;
+    return structuredClone(previewState);
   },
   async toggleAutostart(enable: boolean): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings.launchAtLogin = enable;
-      return structuredClone(previewState);
-    }
-    return invoke("toggle_autostart", { enable });
+    if (isTauri()) return invoke("toggle_autostart", { enable });
+    if (isOpenWrt()) return this.getAppState();
+    previewState.config.settings.launchAtLogin = enable;
+    return structuredClone(previewState);
   },
   async toggleTun(enable: boolean): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings.enableTun = enable;
-      if (enable) {
-        previewState.core.tunPermission.ready = true;
-        previewState.core.tunPermission.message = "已授权，可直接开启 TUN";
-      }
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("toggle_tun", { enable });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/tun", {
+        method: "POST",
+        body: JSON.stringify({ enable }),
+      });
     }
-    return invoke("toggle_tun", { enable });
-  },
-  async grantTunPermission(): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
+    previewState.config.settings.enableTun = enable;
+    if (enable) {
       previewState.core.tunPermission.ready = true;
       previewState.core.tunPermission.message = "已授权，可直接开启 TUN";
-      return structuredClone(previewState);
     }
-    return invoke("grant_tun_permission");
+    return structuredClone(previewState);
+  },
+  async grantTunPermission(): Promise<AppStateSnapshot> {
+    if (isTauri()) return invoke("grant_tun_permission");
+    if (isOpenWrt()) return this.getAppState();
+    previewState.core.tunPermission.ready = true;
+    previewState.core.tunPermission.message = "已授权，可直接开启 TUN";
+    return structuredClone(previewState);
   },
   async updateSettings(settings: AppSettings): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings = settings;
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("update_settings", { settings });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/settings", {
+        method: "POST",
+        body: JSON.stringify(settings),
+      });
     }
-    return invoke("update_settings", { settings });
+    previewState.config.settings = settings;
+    return structuredClone(previewState);
   },
   async importUrlSubscription(url: string, name?: string): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const id = `sub-${Date.now().toString(36)}`;
-      previewState.config.subscriptions.push({
-        id,
-        name: name || new URL(url).hostname,
-        kind: "http",
-        url,
-        role: "primary",
-        enabled: true,
-        interval: 86400,
-        prefix: "",
-        updatedAt: "刚刚",
+    if (isTauri()) return invoke("import_url_subscription", { url, name: name ?? null });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/subscriptions/import-url", {
+        method: "POST",
+        body: JSON.stringify({ url, name: name ?? null }),
       });
-      return structuredClone(previewState);
     }
-    return invoke("import_url_subscription", { url, name: name ?? null });
+    const id = `sub-${Date.now().toString(36)}`;
+    previewState.config.subscriptions.push({
+      id,
+      name: name || new URL(url).hostname,
+      kind: "http",
+      url,
+      role: "primary",
+      enabled: true,
+      interval: 86400,
+      prefix: "",
+      updatedAt: "刚刚",
+    });
+    return structuredClone(previewState);
   },
   async saveUploadedSubscription(params: {
     id: string;
@@ -468,36 +718,43 @@ export const api = {
     prefix: string;
     enableNow: boolean;
   }): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const id = params.id || `sub-${Date.now().toString(36)}`;
-      previewState.config.subscriptions.push({
-        id,
-        name: params.name,
-        kind: "file",
-        url: params.filename,
-        role: params.role,
-        enabled: params.enableNow,
-        interval: 86400,
-        prefix: params.prefix,
-        updatedAt: "刚刚",
+    if (isTauri()) return invoke("save_uploaded_subscription", params);
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/subscriptions/upload", {
+        method: "POST",
+        body: JSON.stringify(params),
       });
-      return structuredClone(previewState);
     }
-    return invoke("save_uploaded_subscription", params);
+    const id = params.id || `sub-${Date.now().toString(36)}`;
+    previewState.config.subscriptions.push({
+      id,
+      name: params.name,
+      kind: "file",
+      url: params.filename,
+      role: params.role,
+      enabled: params.enableNow,
+      interval: 86400,
+      prefix: params.prefix,
+      updatedAt: "刚刚",
+    });
+    return structuredClone(previewState);
   },
   async getSubscriptionYaml(id: string): Promise<SubscriptionYamlPayload> {
-    if (!isTauri()) {
-      const sub =
-        previewState.config.subscriptions.find((s) => s.id === id) ||
-        previewState.config.subscriptions[0];
-      return {
-        subscription: structuredClone(sub),
-        filePath: `~/.config/kaze/runtime/providers/${id}.yaml`,
-        content: SAMPLE_YAML,
-        sizeBytes: SAMPLE_YAML.length,
-      };
+    if (isTauri()) return invoke("get_subscription_yaml", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<SubscriptionYamlPayload>(
+        `/api/subscriptions/${encodeURIComponent(id)}/yaml`
+      );
     }
-    return invoke("get_subscription_yaml", { id });
+    const sub =
+      previewState.config.subscriptions.find((s) => s.id === id) ||
+      previewState.config.subscriptions[0];
+    return {
+      subscription: structuredClone(sub),
+      filePath: `~/.config/kaze/runtime/providers/${id}.yaml`,
+      content: SAMPLE_YAML,
+      sizeBytes: SAMPLE_YAML.length,
+    };
   },
   async saveSubscriptionYaml(params: {
     id: string;
@@ -506,328 +763,450 @@ export const api = {
     interval: number;
     yamlContent: string;
   }): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const target = previewState.config.subscriptions.find((s) => s.id === params.id);
-      if (target) {
-        target.name = params.name;
-        if (target.kind === "http") target.url = params.url;
-        target.interval = params.interval;
-        target.updatedAt = "刚刚";
-      }
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("save_subscription_yaml", params);
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/subscriptions/${encodeURIComponent(params.id)}/yaml`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            name: params.name,
+            url: params.url,
+            interval: params.interval,
+            yamlContent: params.yamlContent,
+          }),
+        }
+      );
     }
-    return invoke("save_subscription_yaml", params);
+    const target = previewState.config.subscriptions.find((s) => s.id === params.id);
+    if (target) {
+      target.name = params.name;
+      if (target.kind === "http") target.url = params.url;
+      target.interval = params.interval;
+      target.updatedAt = "刚刚";
+    }
+    return structuredClone(previewState);
   },
   async activateSingleSubscription(id: string): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings.activeSingleSubId = id;
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("activate_single_subscription", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/subscriptions/${encodeURIComponent(id)}/activate`,
+        { method: "POST" }
+      );
     }
-    return invoke("activate_single_subscription", { id });
+    previewState.config.settings.activeSingleSubId = id;
+    return structuredClone(previewState);
   },
   async inspectSubscriptionConfig(id: string): Promise<SubscriptionInspection> {
-    if (!isTauri()) {
-      const name = previewState.config.subscriptions.find((s) => s.id === id)?.name || "订阅";
-      return {
-        groups: [
-          { name: `${name} · 主选择`, groupType: "select", count: 16 },
-          { name: `${name} · 自动测速`, groupType: "url-test", count: 16 },
-        ],
-        rules: [
-          { ruleType: "DOMAIN-SUFFIX", payload: "google.com", target: `${name} · 主选择` },
-          { ruleType: "GEOIP", payload: "CN", target: "DIRECT" },
-          { ruleType: "MATCH", payload: "*", target: `${name} · 主选择` },
-        ],
-        totalRules: 3,
-      };
+    if (isTauri()) return invoke("inspect_subscription_config", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<SubscriptionInspection>(
+        `/api/subscriptions/${encodeURIComponent(id)}/inspect`
+      );
     }
-    return invoke("inspect_subscription_config", { id });
+    const name = previewState.config.subscriptions.find((s) => s.id === id)?.name || "订阅";
+    return {
+      groups: [
+        { name: `${name} · 主选择`, groupType: "select", count: 16 },
+        { name: `${name} · 自动测速`, groupType: "url-test", count: 16 },
+      ],
+      rules: [
+        { ruleType: "DOMAIN-SUFFIX", payload: "google.com", target: `${name} · 主选择` },
+        { ruleType: "GEOIP", payload: "CN", target: "DIRECT" },
+        { ruleType: "MATCH", payload: "*", target: `${name} · 主选择` },
+      ],
+      totalRules: 3,
+    };
   },
   async deleteSubscription(id: string): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.subscriptions = previewState.config.subscriptions.filter((s) => s.id !== id);
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("delete_subscription", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/subscriptions/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
     }
-    return invoke("delete_subscription", { id });
+    previewState.config.subscriptions = previewState.config.subscriptions.filter(
+      (s) => s.id !== id
+    );
+    return structuredClone(previewState);
   },
   async toggleSubscription(id: string, enabled: boolean): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const target = previewState.config.subscriptions.find((s) => s.id === id);
-      if (target) target.enabled = enabled;
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("toggle_subscription", { id, enabled });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/subscriptions/${encodeURIComponent(id)}/toggle`,
+        {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        }
+      );
     }
-    return invoke("toggle_subscription", { id, enabled });
+    const target = previewState.config.subscriptions.find((s) => s.id === id);
+    if (target) target.enabled = enabled;
+    return structuredClone(previewState);
   },
   async refreshSubscription(id: string): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const target = previewState.config.subscriptions.find((s) => s.id === id);
-      if (target) target.updatedAt = "刚刚";
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("refresh_subscription", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/subscriptions/${encodeURIComponent(id)}/refresh`,
+        { method: "POST" }
+      );
     }
-    return invoke("refresh_subscription", { id });
+    const target = previewState.config.subscriptions.find((s) => s.id === id);
+    if (target) target.updatedAt = "刚刚";
+    return structuredClone(previewState);
   },
   async refreshProviders(): Promise<number> {
-    if (!isTauri()) return previewState.config.subscriptions.filter((s) => s.enabled).length;
-    return invoke("refresh_providers");
+    if (isTauri()) return invoke("refresh_providers");
+    if (isOpenWrt()) {
+      return owrtFetch<number>("/api/providers/refresh", { method: "POST" });
+    }
+    return previewState.config.subscriptions.filter((s) => s.enabled).length;
   },
   async saveProxyGroup(group: CustomProxyGroup): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const id = group.id || `grp-${Date.now().toString(36)}`;
-      const next = { ...group, id };
-      const idx = previewState.config.proxyGroups.findIndex((g) => g.id === id);
-      if (idx >= 0) previewState.config.proxyGroups[idx] = next;
-      else previewState.config.proxyGroups.push(next);
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("save_proxy_group", { group });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/proxy-groups/save", {
+        method: "POST",
+        body: JSON.stringify(group),
+      });
     }
-    return invoke("save_proxy_group", { group });
+    const id = group.id || `grp-${Date.now().toString(36)}`;
+    const next = { ...group, id };
+    const idx = previewState.config.proxyGroups.findIndex((g) => g.id === id);
+    if (idx >= 0) previewState.config.proxyGroups[idx] = next;
+    else previewState.config.proxyGroups.push(next);
+    return structuredClone(previewState);
   },
   async deleteProxyGroup(id: string): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.proxyGroups = previewState.config.proxyGroups.filter((g) => g.id !== id);
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("delete_proxy_group", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/proxy-groups/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
     }
-    return invoke("delete_proxy_group", { id });
+    previewState.config.proxyGroups = previewState.config.proxyGroups.filter(
+      (g) => g.id !== id
+    );
+    return structuredClone(previewState);
   },
   async reorderProxyGroups(ids: string[]): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const map = new Map(previewState.config.proxyGroups.map((g) => [g.id, g]));
-      const next: CustomProxyGroup[] = [];
-      for (const id of ids) {
-        const found = map.get(id);
-        if (found) {
-          next.push(found);
-          map.delete(id);
-        }
-      }
-      for (const rest of map.values()) next.push(rest);
-      previewState.config.proxyGroups = next;
-      const orderNames = next.map((g) => g.name);
-      previewProxies.groups.sort((a, b) => {
-        const ia = orderNames.indexOf(a.name);
-        const ib = orderNames.indexOf(b.name);
-        return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    if (isTauri()) return invoke("reorder_proxy_groups", { ids });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/proxy-groups/reorder", {
+        method: "POST",
+        body: JSON.stringify({ ids }),
       });
-      return structuredClone(previewState);
     }
-    return invoke("reorder_proxy_groups", { ids });
+    const map = new Map(previewState.config.proxyGroups.map((g) => [g.id, g]));
+    const next: CustomProxyGroup[] = [];
+    for (const id of ids) {
+      const found = map.get(id);
+      if (found) {
+        next.push(found);
+        map.delete(id);
+      }
+    }
+    for (const rest of map.values()) next.push(rest);
+    previewState.config.proxyGroups = next;
+    const orderNames = next.map((g) => g.name);
+    previewProxies.groups.sort((a, b) => {
+      const ia = orderNames.indexOf(a.name);
+      const ib = orderNames.indexOf(b.name);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+    return structuredClone(previewState);
   },
   async reorderSingleSubGroups(
     subId: string,
     names: string[]
   ): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.settings.singleSubGroupOrders = {
-        ...(previewState.config.settings.singleSubGroupOrders || {}),
-        [subId]: names,
-      };
-      previewProxies.groups.sort((a, b) => {
-        const ia = names.indexOf(a.name);
-        const ib = names.indexOf(b.name);
-        return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    if (isTauri()) return invoke("reorder_single_sub_groups", { subId, names });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/proxy-groups/reorder-single", {
+        method: "POST",
+        body: JSON.stringify({ subId, names }),
       });
-      return structuredClone(previewState);
     }
-    return invoke("reorder_single_sub_groups", { subId, names });
+    previewState.config.settings.singleSubGroupOrders = {
+      ...(previewState.config.settings.singleSubGroupOrders || {}),
+      [subId]: names,
+    };
+    previewProxies.groups.sort((a, b) => {
+      const ia = names.indexOf(a.name);
+      const ib = names.indexOf(b.name);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+    return structuredClone(previewState);
   },
   async applyBuiltinRuleset(): Promise<AppStateSnapshot> {
-    if (!isTauri()) return structuredClone(previewState);
-    return invoke("apply_builtin_ruleset");
+    if (isTauri()) return invoke("apply_builtin_ruleset");
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/rules/apply-builtin", {
+        method: "POST",
+      });
+    }
+    return structuredClone(previewState);
   },
   async getRuleProviders(): Promise<RuleProviderItem[]> {
-    if (!isTauri()) return structuredClone(previewRuleProviders);
-    return invoke("get_rule_providers");
+    if (isTauri()) return invoke("get_rule_providers");
+    if (isOpenWrt()) return owrtFetch<RuleProviderItem[]>("/api/rule-providers");
+    return structuredClone(previewRuleProviders);
   },
   async updateRuleProvider(name: string): Promise<RuleProviderItem[]> {
-    if (!isTauri()) {
-      const target = previewRuleProviders.find((p) => p.name === name);
-      if (target) target.updatedAt = "刚刚";
-      return structuredClone(previewRuleProviders);
+    if (isTauri()) return invoke("update_rule_provider", { name });
+    if (isOpenWrt()) {
+      return owrtFetch<RuleProviderItem[]>(
+        `/api/rule-providers/${encodeURIComponent(name)}/update`,
+        { method: "POST" }
+      );
     }
-    return invoke("update_rule_provider", { name });
+    const target = previewRuleProviders.find((p) => p.name === name);
+    if (target) target.updatedAt = "刚刚";
+    return structuredClone(previewRuleProviders);
   },
   async saveRule(rule: CustomRule): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const id = rule.id || `rule-${Date.now().toString(36)}`;
-      const next = { ...rule, id };
-      const idx = previewState.config.rules.findIndex((r) => r.id === id);
-      if (idx >= 0) previewState.config.rules[idx] = next;
-      else previewState.config.rules.unshift(next);
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("save_rule", { rule });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/rules/save", {
+        method: "POST",
+        body: JSON.stringify(rule),
+      });
     }
-    return invoke("save_rule", { rule });
+    const id = rule.id || `rule-${Date.now().toString(36)}`;
+    const next = { ...rule, id };
+    const idx = previewState.config.rules.findIndex((r) => r.id === id);
+    if (idx >= 0) previewState.config.rules[idx] = next;
+    else previewState.config.rules.unshift(next);
+    return structuredClone(previewState);
   },
   async toggleRule(id: string, enabled: boolean): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      const r = previewState.config.rules.find((x) => x.id === id);
-      if (r) r.enabled = enabled;
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("toggle_rule", { id, enabled });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/rules/${encodeURIComponent(id)}/toggle`,
+        {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        }
+      );
     }
-    return invoke("toggle_rule", { id, enabled });
+    const r = previewState.config.rules.find((x) => x.id === id);
+    if (r) r.enabled = enabled;
+    return structuredClone(previewState);
   },
   async deleteRule(id: string): Promise<AppStateSnapshot> {
-    if (!isTauri()) {
-      previewState.config.rules = previewState.config.rules.filter((x) => x.id !== id);
-      return structuredClone(previewState);
+    if (isTauri()) return invoke("delete_rule", { id });
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/rules/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
     }
-    return invoke("delete_rule", { id });
+    previewState.config.rules = previewState.config.rules.filter((x) => x.id !== id);
+    return structuredClone(previewState);
   },
   async getProxies(): Promise<ProxiesOverview> {
-    if (!isTauri()) return structuredClone(previewProxies);
-    return invoke("get_proxies");
+    if (isTauri()) return invoke("get_proxies");
+    if (isOpenWrt()) return owrtFetch<ProxiesOverview>("/api/proxies");
+    return structuredClone(previewProxies);
   },
   async selectProxy(group: string, name: string): Promise<void> {
-    if (!isTauri()) {
-      const g = previewProxies.groups.find((x) => x.name === group);
-      if (g) g.now = name;
+    if (isTauri()) return invoke("select_proxy", { group, name });
+    if (isOpenWrt()) {
+      await owrtFetch("/api/proxies/select", {
+        method: "POST",
+        body: JSON.stringify({ group, name }),
+      });
       return;
     }
-    return invoke("select_proxy", { group, name });
+    const g = previewProxies.groups.find((x) => x.name === group);
+    if (g) g.now = name;
   },
   async testGroupDelay(group: string): Promise<Record<string, number>> {
-    if (!isTauri()) {
-      const out: Record<string, number> = {};
-      const g = previewProxies.groups.find((x) => x.name === group);
-      g?.nodes.forEach((n) => {
-        if (n.nodeType !== "Direct") {
-          const d = Math.floor(20 + Math.random() * 115);
-          n.delay = d;
-          out[n.name] = d;
-        }
+    if (isTauri()) return invoke("test_group_delay", { group });
+    if (isOpenWrt()) {
+      return owrtFetch<Record<string, number>>("/api/proxies/test-group", {
+        method: "POST",
+        body: JSON.stringify({ group }),
       });
-      return out;
     }
-    return invoke("test_group_delay", { group });
+    const out: Record<string, number> = {};
+    const g = previewProxies.groups.find((x) => x.name === group);
+    g?.nodes.forEach((n) => {
+      if (n.nodeType !== "Direct") {
+        const d = Math.floor(20 + Math.random() * 115);
+        n.delay = d;
+        out[n.name] = d;
+      }
+    });
+    return out;
   },
   async testProxyDelay(name: string): Promise<number | null> {
-    if (!isTauri()) {
-      const waitMs = 120 + Math.floor(Math.random() * 580);
-      await new Promise((resolve) => window.setTimeout(resolve, waitMs));
-      const d = Math.random() < 0.08 ? null : Math.floor(22 + Math.random() * 145);
-      for (const g of previewProxies.groups) {
-        for (const n of g.nodes) {
-          if (n.name === name) {
-            n.delay = d;
-            n.alive = d !== null;
-          }
+    if (isTauri()) return invoke("test_proxy_delay", { name });
+    if (isOpenWrt()) {
+      return owrtFetch<number | null>("/api/proxies/test-node", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+    }
+    const waitMs = 120 + Math.floor(Math.random() * 580);
+    await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+    const d = Math.random() < 0.08 ? null : Math.floor(22 + Math.random() * 145);
+    for (const g of previewProxies.groups) {
+      for (const n of g.nodes) {
+        if (n.name === name) {
+          n.delay = d;
+          n.alive = d !== null;
         }
       }
-      return d;
     }
-    return invoke("test_proxy_delay", { name });
+    return d;
   },
   async getTraffic(): Promise<TrafficSnapshot> {
-    if (!isTauri()) {
-      return {
-        up: Math.floor(220_000 + Math.random() * 1_400_000),
-        down: Math.floor(3_400_000 + Math.random() * 12_000_000),
-      };
-    }
-    return invoke("get_traffic");
+    if (isTauri()) return invoke("get_traffic");
+    if (isOpenWrt()) return owrtFetch<TrafficSnapshot>("/api/traffic");
+    return {
+      up: Math.floor(220_000 + Math.random() * 1_400_000),
+      down: Math.floor(3_400_000 + Math.random() * 12_000_000),
+    };
   },
   async getConnections(): Promise<ConnectionsSnapshot> {
-    if (!isTauri()) {
-      previewConnections.downloadTotal += Math.floor(140_000 + Math.random() * 480_000);
-      previewConnections.uploadTotal += Math.floor(18_000 + Math.random() * 64_000);
-      return structuredClone(previewConnections);
-    }
-    return invoke("get_connections");
+    if (isTauri()) return invoke("get_connections");
+    if (isOpenWrt()) return owrtFetch<ConnectionsSnapshot>("/api/connections");
+    previewConnections.downloadTotal += Math.floor(140_000 + Math.random() * 480_000);
+    previewConnections.uploadTotal += Math.floor(18_000 + Math.random() * 64_000);
+    return structuredClone(previewConnections);
   },
   async closeConnection(id: string): Promise<void> {
-    if (!isTauri()) {
-      previewConnections.connections = previewConnections.connections.filter((c) => c.id !== id);
+    if (isTauri()) return invoke("close_connection", { id });
+    if (isOpenWrt()) {
+      await owrtFetch(`/api/connections/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
       return;
     }
-    return invoke("close_connection", { id });
+    previewConnections.connections = previewConnections.connections.filter(
+      (c) => c.id !== id
+    );
   },
   async closeAllConnections(): Promise<void> {
-    if (!isTauri()) {
-      previewConnections.connections = [];
+    if (isTauri()) return invoke("close_all_connections");
+    if (isOpenWrt()) {
+      await owrtFetch("/api/connections", { method: "DELETE" });
       return;
     }
-    return invoke("close_all_connections");
+    previewConnections.connections = [];
   },
   async getLogs(): Promise<LogEntry[]> {
-    if (!isTauri()) return structuredClone(previewLogs);
-    return invoke("get_logs");
+    if (isTauri()) return invoke("get_logs");
+    if (isOpenWrt()) return owrtFetch<LogEntry[]>("/api/logs");
+    return structuredClone(previewLogs);
   },
   async clearLogs(): Promise<void> {
-    if (!isTauri()) {
-      previewLogs = [];
+    if (isTauri()) return invoke("clear_logs");
+    if (isOpenWrt()) {
+      await owrtFetch("/api/logs", { method: "DELETE" });
       return;
     }
-    return invoke("clear_logs");
+    previewLogs = [];
   },
   async getGeneratedYaml(): Promise<string> {
-    if (!isTauri()) return SAMPLE_YAML;
-    return invoke("get_generated_yaml");
+    if (isTauri()) return invoke("get_generated_yaml");
+    if (isOpenWrt()) {
+      const res = await owrtFetch<{ yaml: string }>("/api/generated-yaml");
+      return res.yaml;
+    }
+    return SAMPLE_YAML;
   },
   async checkAppUpdate(): Promise<AppUpdateInfo> {
-    if (!isTauri()) {
-      return {
-        currentVersion: "1.0.0",
-        latestVersion: "1.0.0",
-        hasUpdate: false,
-        releaseName: "Mihomo Meta Desktop v1.0.0",
-        releaseNotes:
-          "### v1.0.0 正式发布\n- 支持 Linux / macOS / Windows 跨平台桌面端与托盘双向同步\n- 内置 25 份 MetaCubeX 离线规则集与场景化地区过滤\n- 支持 10 并发流式逐节点测速、客户端更新检测与 Mihomo 内核在线升级",
-        publishedAt: new Date().toISOString(),
-        htmlUrl: "https://github.com/zhiyang66/mihomo-desktop/releases",
-        assetName: "Mihomo_1.0.0_amd64.deb",
-        assetSize: 26_800_000,
-        downloadUrl: "https://github.com/zhiyang66/mihomo-desktop/releases/download/v1.0.0/Mihomo_1.0.0_amd64.deb",
-        repoUrl: "https://github.com/zhiyang66/mihomo-desktop",
-        message: "当前已是最新版本 v1.0.0",
-      };
-    }
-    return invoke("check_app_update");
+    if (isTauri()) return invoke("check_app_update");
+    if (isOpenWrt()) return owrtFetch<AppUpdateInfo>("/api/updates/app");
+    return {
+      currentVersion: "1.0.1",
+      latestVersion: "1.0.2",
+      hasUpdate: true,
+      releaseName: "Mio v1.0.2",
+      releaseNotes: [
+        "### 新增功能",
+        "- **品牌升级为 Mio + 全新视觉图标**：启用全新 Logo 与桌面/托盘图标。",
+        "- **订阅流量与到期可视化**：自动识别 `Subscription-Userinfo` 响应头及 YAML 流量节点，在订阅卡片中展示已用/剩余流量进度条与到期倒计时。",
+        "- **OpenWrt 路由器支持**：新增轻量级 Rust Web 服务端与 `.ipk` 安装包。",
+        "- **更新日志 Markdown 渲染与跨端自动安装**：",
+        "  - 原生渲染标题、列表、行内代码与链接；",
+        "  - Linux / macOS / Windows 一键下载后自动提权覆盖安装并重启；",
+        "  - GitHub API 403 限流时自动切换网页通道免限流检测。",
+        "",
+        "---",
+        "",
+        "> Google 与 Antigravity / Cloud Code / Vertex AI 流量已统一归入 **AI 服务** 分组，老版本配置启动时将自动迁移。",
+      ].join("\n"),
+      publishedAt: new Date().toISOString(),
+      htmlUrl: "https://github.com/zhiyang66/mihomo-desktop/releases",
+      assetName: "Mio_1.0.2_amd64.deb",
+      assetSize: 26_800_000,
+      downloadUrl:
+        "https://github.com/zhiyang66/mihomo-desktop/releases/download/v1.0.2/Mio_1.0.2_amd64.deb",
+      repoUrl: "https://github.com/zhiyang66/mihomo-desktop",
+      message: "发现新版本 v1.0.2，支持一键下载并自动安装",
+    };
   },
   async downloadAppUpdate(
     downloadUrl: string,
     assetName: string
   ): Promise<DownloadedUpdateResult> {
-    if (!isTauri()) {
-      await new Promise((r) => window.setTimeout(r, 800));
-      return { filePath: `~/Downloads/${assetName}`, sizeBytes: 14_200_000 };
+    if (isTauri()) return invoke("download_app_update", { downloadUrl, assetName });
+    if (isOpenWrt()) {
+      window.open(downloadUrl, "_blank", "noopener,noreferrer");
+      return { filePath: assetName, sizeBytes: 0 };
     }
-    return invoke("download_app_update", { downloadUrl, assetName });
+    await new Promise((r) => window.setTimeout(r, 600));
+    return { filePath: `~/Downloads/${assetName}`, sizeBytes: 26_800_000 };
+  },
+  async installAppUpdate(filePath: string): Promise<string> {
+    if (isTauri()) return invoke("install_app_update", { filePath });
+    await new Promise((r) => window.setTimeout(r, 600));
+    return `预览模式模拟自动安装：${filePath}`;
   },
   async checkCoreUpdate(): Promise<CoreUpdateInfo> {
-    if (!isTauri()) {
-      return {
-        currentVersion: "v1.19.34",
-        latestVersion: "v1.19.34",
-        hasUpdate: false,
-        publishedAt: new Date().toISOString(),
-        htmlUrl: "https://github.com/MetaCubeX/mihomo/releases/latest",
-        assetName: "mihomo-linux-amd64-v2-v1.19.34.gz",
-        assetSize: 16_800_000,
-        downloadUrl: "https://github.com/MetaCubeX/mihomo/releases/latest",
-        target: "linux-amd64",
-        message: "当前 Mihomo 内核 v1.19.34 已是最新版本",
-      };
-    }
-    return invoke("check_core_update");
+    if (isTauri()) return invoke("check_core_update");
+    if (isOpenWrt()) return owrtFetch<CoreUpdateInfo>("/api/updates/core");
+    return {
+      currentVersion: "v1.19.34",
+      latestVersion: "v1.19.34",
+      hasUpdate: false,
+      publishedAt: new Date().toISOString(),
+      htmlUrl: "https://github.com/MetaCubeX/mihomo/releases/latest",
+      assetName: "mihomo-linux-amd64-v2-v1.19.34.gz",
+      assetSize: 16_800_000,
+      downloadUrl: "https://github.com/MetaCubeX/mihomo/releases/latest",
+      target: "linux-amd64",
+      message: "当前 Mihomo 内核 v1.19.34 已是最新版本",
+    };
   },
   async upgradeMihomoCore(): Promise<CoreUpgradeResult> {
-    if (!isTauri()) {
-      await new Promise((r) => window.setTimeout(r, 900));
-      return {
-        snapshot: structuredClone(previewState),
-        newVersion: previewState.core.version || "v1.19.34",
-        tunNeedsRegrant: false,
-      };
+    if (isTauri()) return invoke("upgrade_mihomo_core");
+    if (isOpenWrt()) {
+      return owrtFetch<CoreUpgradeResult>("/api/updates/core/upgrade", {
+        method: "POST",
+      });
     }
-    return invoke("upgrade_mihomo_core");
+    await new Promise((r) => window.setTimeout(r, 900));
+    return {
+      snapshot: structuredClone(previewState),
+      newVersion: previewState.core.version || "v1.19.34",
+      tunNeedsRegrant: false,
+    };
   },
   async openExternalUrl(url: string): Promise<void> {
-    if (!isTauri()) {
-      window.open(url, "_blank", "noopener,noreferrer");
-      return;
-    }
-    return invoke("open_external_url", { url });
+    if (isTauri()) return invoke("open_external_url", { url });
+    window.open(url, "_blank", "noopener,noreferrer");
   },
   async openDownloadedFolder(filePath: string): Promise<void> {
-    if (!isTauri()) return;
-    return invoke("open_downloaded_folder", { filePath });
+    if (isTauri()) return invoke("open_downloaded_folder", { filePath });
   },
 };

@@ -1,12 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { Code2, RefreshCw, RotateCcw, Terminal, Trash2, X } from "lucide-react";
-import { api, isTauri } from "./lib/api";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Code2,
+  Loader2,
+  Lock,
+  RefreshCw,
+  RotateCcw,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  api,
+  initRuntime,
+  isTauri,
+  openwrtLogin,
+  openwrtLogout,
+  setUnauthorizedListener,
+  UnauthorizedError,
+} from "./lib/api";
+import mioLogo from "./assets/mio-logo.png";
 import { Sidebar, type DesktopPlatform } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { HomeView } from "./components/HomeView";
 import { ProxiesView } from "./components/ProxiesView";
+import { NodeHealthView } from "./components/NodeHealthView";
 import { SubscriptionsView } from "./components/SubscriptionsView";
 import {
   ConnectionsView,
@@ -39,6 +60,7 @@ import type {
   ProxiesOverview,
   ProxyMode,
   RuleProviderItem,
+  RuntimeMode,
   Subscription,
   SubscriptionYamlPayload,
   TrafficSnapshot,
@@ -76,17 +98,24 @@ function detectPlatform(hint?: string): DesktopPlatform {
 }
 
 export function App() {
+  const [runtimeReady, setRuntimeReady] = useState(isTauri());
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
+    isTauri() ? "desktop" : "preview"
+  );
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(true);
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
+
   const [tab, setTab] = useState<NavTab>("home");
   const [searchQuery, setSearchQuery] = useState("");
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [proxies, setProxies] = useState<ProxiesOverview>(EMPTY_PROXIES);
   const [traffic, setTraffic] = useState<TrafficSnapshot>({ up: 0, down: 0 });
-  const [downHistory, setDownHistory] = useState<number[]>(
-    isTauri() ? ZERO_SERIES : PREVIEW_SEED_DOWN
-  );
-  const [upHistory, setUpHistory] = useState<number[]>(
-    isTauri() ? ZERO_SERIES : PREVIEW_SEED_UP
-  );
+  const [downHistory, setDownHistory] = useState<number[]>(ZERO_SERIES);
+  const [upHistory, setUpHistory] = useState<number[]>(ZERO_SERIES);
   const [connections, setConnections] =
     useState<ConnectionsSnapshot>(EMPTY_CONNECTIONS);
   const [closedHistory, setClosedHistory] = useState<ClosedConnectionItem[]>([]);
@@ -102,6 +131,11 @@ export function App() {
   const [groupTestProgress, setGroupTestProgress] = useState<
     Record<string, { done: number; total: number }>
   >({});
+  const [healthTestProgress, setHealthTestProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const healthTestRunIdRef = useRef(0);
   const [testingAll, setTestingAll] = useState(false);
   const [refreshingSubs, setRefreshingSubs] = useState(false);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
@@ -130,6 +164,8 @@ export function App() {
   const [coreUpdate, setCoreUpdate] = useState<CoreUpdateInfo | null>(null);
   const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
   const [downloadingAppUpdate, setDownloadingAppUpdate] = useState(false);
+  const [installingAppUpdate, setInstallingAppUpdate] = useState(false);
+  const [installAppError, setInstallAppError] = useState<string | null>(null);
   const [downloadedAppFile, setDownloadedAppFile] =
     useState<DownloadedUpdateResult | null>(null);
   const [checkingCoreUpdate, setCheckingCoreUpdate] = useState(false);
@@ -201,6 +237,7 @@ export function App() {
   const loadAll = useCallback(async () => {
     try {
       const snap = await api.getAppState();
+      setBootError(null);
       setState(snap);
       if (snap.core.running) {
         const seq = ++connSeqRef.current;
@@ -213,16 +250,71 @@ export function App() {
         mergeConnections(c, seq);
         setRuleProviders(rp);
       } else {
-        setProxies(EMPTY_PROXIES);
+        const cachedProxies = await api.getProxies().catch(() => EMPTY_PROXIES);
+        setProxies(cachedProxies);
         setConnections(EMPTY_CONNECTIONS);
         prevConnsRef.current = new Map();
       }
     } catch (err) {
-      notify(String(err), true);
+      if (err instanceof UnauthorizedError) {
+        setAuthRequired(true);
+        setAuthenticated(false);
+        setState(null);
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setBootError(msg);
+      notify(msg, true);
     }
   }, [notify, mergeConnections]);
 
+  const resetSessionUiState = useCallback(() => {
+    setLogsModalOpen(false);
+    setGroupModalOpen(false);
+    setRuleModalOpen(false);
+    setYamlModalOpen(false);
+    setImportLocalOpen(false);
+    setUpdateModalOpen(false);
+    setGenYamlPreview(null);
+    setDeleteDialog(null);
+    setDangerDialog(null);
+    healthTestRunIdRef.current += 1;
+    for (const key of Object.keys(groupTestRunIdRef.current)) {
+      groupTestRunIdRef.current[key] += 1;
+    }
+    setHealthTestProgress(null);
+    setGroupTestProgress({});
+  }, []);
+
   useEffect(() => {
+    setUnauthorizedListener(() => {
+      setAuthRequired(true);
+      setAuthenticated(false);
+      setState(null);
+      resetSessionUiState();
+    });
+    let cancelled = false;
+    void initRuntime().then((rt) => {
+      if (cancelled) return;
+      setRuntimeMode(rt.runtime);
+      setAuthRequired(rt.authRequired);
+      setAuthenticated(rt.authenticated);
+      if (rt.runtime === "preview") {
+        setDownHistory(PREVIEW_SEED_DOWN);
+        setUpHistory(PREVIEW_SEED_UP);
+      }
+      setRuntimeReady(true);
+    });
+    return () => {
+      cancelled = true;
+      setUnauthorizedListener(null);
+    };
+  }, [resetSessionUiState]);
+
+  useEffect(() => {
+    if (!runtimeReady || (runtimeMode === "openwrt" && authRequired && !authenticated)) {
+      return;
+    }
     void loadAll();
     const timer = window.setTimeout(() => void loadAll(), 1400);
     const silentUpdateTimer = window.setTimeout(() => {
@@ -254,7 +346,7 @@ export function App() {
       window.clearTimeout(silentUpdateTimer);
       if (unlistenTray) unlistenTray();
     };
-  }, [loadAll]);
+  }, [runtimeReady, runtimeMode, authRequired, authenticated, loadAll]);
 
   useEffect(() => {
     const theme = state?.config.settings.theme || "light";
@@ -328,9 +420,9 @@ export function App() {
       .catch(() => {});
   }, [tab, state?.core.running]);
 
-  // Refresh logs when logs modal is open
+  // Refresh logs when logs modal is open and session is authenticated
   useEffect(() => {
-    if (!logsModalOpen) return;
+    if (!logsModalOpen || !authenticated || !state) return;
     let cancelled = false;
     const fetchLogs = async () => {
       try {
@@ -346,7 +438,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [logsModalOpen]);
+  }, [logsModalOpen, authenticated, state]);
 
   // 3-OS frameless window actions (never hijack clicks on buttons/inputs; handle double-click maximize cleanly)
   const handleStartDrag = (e: React.MouseEvent) => {
@@ -369,14 +461,46 @@ export function App() {
     if (isTauri()) void getCurrentWindow().hide();
   };
 
-  // Core & proxy actions
+  // Core & proxy actions (optimistic UI updates with isolated proxy refresh & safe rollback)
   const handleSetMode = async (mode: ProxyMode) => {
+    const prevMode = state?.config.settings.mode;
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            config: {
+              ...prev.config,
+              settings: { ...prev.config.settings, mode },
+            },
+          }
+        : prev
+    );
+    let next: AppStateSnapshot;
     try {
-      const next = await api.setMode(mode);
+      next = await api.setMode(mode);
       setState(next);
-      if (next.core.running) setProxies(await api.getProxies());
     } catch (err) {
+      if (!(err instanceof UnauthorizedError) && prevMode) {
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                config: {
+                  ...prev.config,
+                  settings: { ...prev.config.settings, mode: prevMode },
+                },
+              }
+            : prev
+        );
+      }
       notify(String(err), true);
+      return;
+    }
+    if (next.core.running) {
+      api
+        .getProxies()
+        .then(setProxies)
+        .catch(() => {});
     }
   };
 
@@ -615,14 +739,183 @@ export function App() {
     }
   };
 
+  const handleTestAllHealth = useCallback(
+    async (targetNames?: string[]) => {
+      const metaTypes = new Set([
+        "selector",
+        "urltest",
+        "fallback",
+        "loadbalance",
+        "relay",
+        "direct",
+        "reject",
+        "rejectdrop",
+        "pass",
+        "passrule",
+        "compatible",
+      ]);
+      const allowSet = targetNames && targetNames.length > 0 ? new Set(targetNames) : null;
+      const seen = new Set<string>();
+      const queue: string[] = [];
+      for (const g of proxiesRef.current.groups) {
+        for (const n of g.nodes) {
+          if (allowSet && !allowSet.has(n.name)) continue;
+          if (!isTestableNode(n.name, n.nodeType)) continue;
+          if (metaTypes.has(n.nodeType.toLowerCase())) continue;
+          if (seen.has(n.name)) continue;
+          seen.add(n.name);
+          queue.push(n.name);
+        }
+      }
+      if (queue.length === 0) {
+        notify("当前条件下没有可检测的物理节点");
+        return;
+      }
+
+      const runId = ++healthTestRunIdRef.current;
+      markNodesTesting(queue, 1);
+      setHealthTestProgress({ done: 0, total: queue.length });
+
+      let cursor = 0;
+      let done = 0;
+      let okCount = 0;
+      const pendingSet = new Set(queue);
+      const concurrency = Math.min(12, queue.length);
+
+      const worker = async () => {
+        while (cursor < queue.length) {
+          if (healthTestRunIdRef.current !== runId) break;
+          const nodeName = queue[cursor++];
+          let delay: number | null = null;
+          try {
+            delay = await api.testProxyDelay(nodeName);
+          } catch {
+            delay = null;
+          }
+          pendingSet.delete(nodeName);
+          markNodesTesting([nodeName], -1);
+          patchNodeDelay(nodeName, delay);
+          if (delay && delay > 0) okCount += 1;
+          done += 1;
+          if (healthTestRunIdRef.current === runId) {
+            setHealthTestProgress({ done, total: queue.length });
+          }
+        }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      } finally {
+        if (pendingSet.size > 0) {
+          markNodesTesting(Array.from(pendingSet), -1);
+        }
+        if (healthTestRunIdRef.current === runId) {
+          setHealthTestProgress(null);
+        }
+      }
+
+      if (healthTestRunIdRef.current === runId) {
+        if (testingNodeCountsRef.current.size === 0) {
+          api
+            .getProxies()
+            .then((fresh) => {
+              if (testingNodeCountsRef.current.size === 0) setProxies(fresh);
+            })
+            .catch(() => {});
+        }
+        notify(`节点健康检测完成（${okCount}/${queue.length} 可用）`);
+      }
+    },
+    [markNodesTesting, patchNodeDelay, notify]
+  );
+
   const handleSelectProxy = async (group: string, name: string) => {
+    const prevGroup = proxiesRef.current.groups.find((g) => g.name === group);
+    const prevNow = prevGroup?.now ?? null;
+    const prevResolved = prevGroup?.resolvedNow ?? null;
+    setProxies((prev) => ({
+      ...prev,
+      groups: prev.groups.map((g) => {
+        if (g.name !== group) return g;
+        const clicked = g.nodes.find((n) => n.name === name);
+        return {
+          ...g,
+          now: name,
+          resolvedNow: clicked?.resolvedNode || name,
+        };
+      }),
+    }));
     try {
       await api.selectProxy(group, name);
-      setProxies(await api.getProxies());
       notify(`已切换到 ${name}`);
     } catch (err) {
+      if (!(err instanceof UnauthorizedError)) {
+        setProxies((prev) => ({
+          ...prev,
+          groups: prev.groups.map((g) =>
+            g.name === group ? { ...g, now: prevNow, resolvedNow: prevResolved } : g
+          ),
+        }));
+      }
       notify(String(err), true);
+      return;
     }
+    api
+      .getProxies()
+      .then(setProxies)
+      .catch(() => {});
+  };
+
+  const handleCopyText = async (text: string, label: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        notify(label);
+        return true;
+      }
+    } catch {
+      // Fall through to execCommand fallback (e.g. plain HTTP OpenWrt LAN)
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) {
+        notify(label);
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    notify("复制失败，请手动复制或检查浏览器剪贴板权限", true);
+    return false;
+  };
+
+  const handleQuickCreateRule = (rawHost: string) => {
+    const host = rawHost.trim().replace(/^\[|\]$/g, "");
+    if (!host) return;
+    const isIpv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+    const defaultTarget = state?.config.settings.useClientRules
+      ? state.config.proxyGroups[0]?.name || "DIRECT"
+      : proxies.groups[0]?.name || "DIRECT";
+    setEditingRule({
+      id: "",
+      ruleType: isIpv4 ? "IP-CIDR" : "DOMAIN",
+      payload: isIpv4 ? `${host}/32` : host,
+      action: defaultTarget,
+      enabled: true,
+      comment: "来自连接监控快速创建",
+      noResolve: isIpv4,
+    });
+    setRuleModalOpen(true);
   };
 
   const handleTestSingle = async (name: string) => {
@@ -759,6 +1052,7 @@ export function App() {
   const handleCheckAppUpdate = async (openModal = true) => {
     setCheckingAppUpdate(true);
     setAppUpdateError(null);
+    setInstallAppError(null);
     if (openModal) setUpdateModalOpen(true);
     try {
       const info = await api.checkAppUpdate();
@@ -774,17 +1068,37 @@ export function App() {
     }
   };
 
-  const handleDownloadAppUpdate = async (downloadUrl: string, assetName: string) => {
-    setDownloadingAppUpdate(true);
+  const handleInstallDownloadedUpdate = async (filePath: string) => {
+    setInstallingAppUpdate(true);
+    setInstallAppError(null);
     try {
-      const res = await api.downloadAppUpdate(downloadUrl, assetName);
-      setDownloadedAppFile(res);
-      notify(`安装包已下载至 ${res.filePath}`);
+      const msg = await api.installAppUpdate(filePath);
+      notify(msg);
     } catch (err) {
-      notify(String(err), true);
+      const msg = String(err);
+      setInstallAppError(msg);
+      notify(msg, true);
     } finally {
-      setDownloadingAppUpdate(false);
+      setInstallingAppUpdate(false);
     }
+  };
+
+  const handleDownloadAndInstallUpdate = async (downloadUrl: string, assetName: string) => {
+    setDownloadingAppUpdate(true);
+    setInstallAppError(null);
+    let res: DownloadedUpdateResult;
+    try {
+      res = await api.downloadAppUpdate(downloadUrl, assetName);
+      setDownloadedAppFile(res);
+    } catch (err) {
+      const msg = String(err);
+      setInstallAppError(msg);
+      notify(msg, true);
+      setDownloadingAppUpdate(false);
+      return;
+    }
+    setDownloadingAppUpdate(false);
+    await handleInstallDownloadedUpdate(res.filePath);
   };
 
   const handleCheckCoreUpdate = async () => {
@@ -833,18 +1147,132 @@ export function App() {
     }
   };
 
-  if (!state) {
+  const handleOpenWrtLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginPassword.trim()) {
+      setLoginError("请输入管理密码");
+      return;
+    }
+    setLoggingIn(true);
+    setLoginError(null);
+    try {
+      await openwrtLogin(loginPassword);
+      setLoginPassword("");
+      setAuthenticated(true);
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleOpenWrtLogout = async () => {
+    await openwrtLogout();
+    resetSessionUiState();
+    setState(null);
+    setAuthenticated(false);
+  };
+
+  if (runtimeReady && runtimeMode === "openwrt" && authRequired && !authenticated) {
+    return (
+      <div className="openwrt-login-shell">
+        <form className="card openwrt-login-card" onSubmit={(e) => void handleOpenWrtLogin(e)}>
+          <div className="openwrt-login-head">
+            <div className="openwrt-login-logo">
+              <img src={mioLogo} alt="Mio" />
+            </div>
+            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "var(--text)" }}>
+              Mio · OpenWrt
+            </h1>
+            <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-sub)" }}>
+              请输入路由器管理密码以访问代理控制面板
+            </p>
+          </div>
+          {loginError && (
+            <div className="form-error-banner" role="alert">
+              {loginError}
+            </div>
+          )}
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <label className="field-label" htmlFor="owrt-pass-input">
+              访问密码
+            </label>
+            <input
+              id="owrt-pass-input"
+              type="password"
+              autoFocus
+              className="input"
+              placeholder="输入管理密码..."
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={loggingIn}
+            style={{ width: "100%", justifyContent: "center" }}
+          >
+            {loggingIn ? (
+              <>
+                <Loader2 size={15} className="is-spinning" />
+                <span>验证中...</span>
+              </>
+            ) : (
+              <>
+                <Lock size={15} />
+                <span>登录管理面板</span>
+              </>
+            )}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  if (!runtimeReady || !state) {
     return (
       <div
         style={{
           height: "100vh",
           display: "grid",
           placeItems: "center",
+          padding: 24,
           color: "var(--text-sub)",
           fontSize: 13,
         }}
       >
-        正在启动 Mihomo Meta Desktop...
+        {bootError ? (
+          <div
+            className="card"
+            style={{
+              padding: "20px 24px",
+              maxWidth: 400,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 12,
+              textAlign: "center",
+            }}
+          >
+            <div style={{ fontWeight: 600, color: "var(--error)" }}>连接服务失败</div>
+            <div style={{ fontSize: 12.5, color: "var(--text-sub)", wordBreak: "break-word" }}>
+              {bootError}
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                setBootError(null);
+                void loadAll();
+              }}
+            >
+              重新连接
+            </button>
+          </div>
+        ) : (
+          "正在启动 Mio..."
+        )}
       </div>
     );
   }
@@ -905,12 +1333,14 @@ export function App() {
         onSelectTab={navigateTab}
         activeConnCount={connections.connections.length}
         hasAppUpdate={Boolean(appUpdate?.hasUpdate)}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
         subLabel={subLabel}
         subRightMeta={subRightMeta}
         progressPercent={progressPct}
         startedAt={state.core.startedAt}
         footerRightText={footerRightText}
         platform={platform}
+        runtimeMode={runtimeMode}
         onMinimize={handleMinimize}
         onToggleMaximize={handleToggleMaximize}
         onClose={handleCloseWindow}
@@ -921,6 +1351,7 @@ export function App() {
         <Titlebar
           activeTab={tab}
           running={state.core.running}
+          hasBinary={Boolean(state.core.binaryPath)}
           lastError={state.core.lastError}
           version={state.core.version}
           memoryBytes={connections.memory}
@@ -932,6 +1363,9 @@ export function App() {
           theme={settings.theme}
           onToggleTheme={handleToggleTheme}
           platform={platform}
+          runtimeMode={runtimeMode}
+          authRequired={authRequired}
+          onLogout={() => void handleOpenWrtLogout()}
           onMinimize={handleMinimize}
           onToggleMaximize={handleToggleMaximize}
           onClose={handleCloseWindow}
@@ -952,6 +1386,8 @@ export function App() {
               upHistory={upHistory}
               searchQuery={searchQuery}
               busyTun={busyTun}
+              runtimeMode={runtimeMode}
+              upgradingCore={upgradingCore}
               testingNodes={testingNodes}
               groupTestProgress={groupTestProgress}
               onSetMode={(m) => void handleSetMode(m)}
@@ -961,6 +1397,19 @@ export function App() {
               onTestSingle={(n) => void handleTestSingle(n)}
               onOpenLogs={() => setLogsModalOpen(true)}
               onRequestRestartCore={requestRestartCoreDialog}
+              onBootstrapCore={() => void handleUpgradeCore()}
+              onCopyProxyCmd={() => {
+                const port = settings.mixedPort;
+                const host =
+                  runtimeMode === "openwrt" && typeof window !== "undefined"
+                    ? window.location.hostname || "127.0.0.1"
+                    : "127.0.0.1";
+                const cmd =
+                  platform === "windows"
+                    ? `$env:HTTP_PROXY="http://${host}:${port}"; $env:HTTPS_PROXY="http://${host}:${port}"`
+                    : `export http_proxy=http://${host}:${port} https_proxy=http://${host}:${port} all_proxy=socks5://${host}:${port}`;
+                return handleCopyText(cmd, "已复制终端代理环境变量命令");
+              }}
               onGoTab={navigateTab}
             />
           )}
@@ -983,6 +1432,20 @@ export function App() {
               onReorderSingleGroups={(sid, names) =>
                 void handleReorderSingleGroups(sid, names)
               }
+              onGoSubscriptions={() => navigateTab("subscriptions")}
+            />
+          )}
+
+          {tab === "health" && (
+            <NodeHealthView
+              proxies={proxies}
+              subscriptions={subscriptions}
+              running={state.core.running}
+              searchQuery={searchQuery}
+              testingNodes={testingNodes}
+              healthTestProgress={healthTestProgress}
+              onTestAllHealth={(names) => void handleTestAllHealth(names)}
+              onTestSingle={(n) => void handleTestSingle(n)}
               onGoSubscriptions={() => navigateTab("subscriptions")}
             />
           )}
@@ -1033,6 +1496,12 @@ export function App() {
                   },
                 })
               }
+              onToggleClientRules={(en) =>
+                void handleUpdateSettings({ ...settings, useClientRules: en })
+              }
+              onCopyUrl={(u, name) => {
+                void handleCopyText(u, `已复制「${name}」订阅链接`);
+              }}
               onGoSettings={() => navigateTab("settings")}
             />
           )}
@@ -1051,6 +1520,7 @@ export function App() {
                   .then(() => api.getConnections().then(mergeConnections))
                   .catch((err) => notify(String(err), true))
               }
+              onQuickCreateRule={handleQuickCreateRule}
               onRequestCloseAll={() =>
                 setDangerDialog({
                   title: "确认断开全部活跃连接？",
@@ -1079,6 +1549,9 @@ export function App() {
               updatingProvider={updatingProvider}
               searchQuery={searchQuery}
               onGoSettings={() => navigateTab("settings")}
+              onToggleClientRules={(en) =>
+                void handleUpdateSettings({ ...settings, useClientRules: en })
+              }
               onCreateGroup={() => {
                 setEditingGroup(null);
                 setGroupModalOpen(true);
@@ -1126,6 +1599,7 @@ export function App() {
             <SettingsView
               settings={settings}
               core={state.core}
+              runtimeMode={runtimeMode}
               busyTun={busyTun}
               busyAutostart={busyAutostart}
               appUpdate={appUpdate}
@@ -1178,14 +1652,18 @@ export function App() {
       {/* Modal 4: Client Version & Release Update */}
       <UpdateModal
         open={updateModalOpen}
+        runtimeMode={runtimeMode}
         info={appUpdate}
         checkError={appUpdateError}
+        installError={installAppError}
         checking={checkingAppUpdate}
         downloading={downloadingAppUpdate}
+        installing={installingAppUpdate}
         downloaded={downloadedAppFile}
         onClose={() => setUpdateModalOpen(false)}
         onRecheck={() => void handleCheckAppUpdate(true)}
-        onDownload={(u, n) => void handleDownloadAppUpdate(u, n)}
+        onDownloadAndInstall={(u, n) => void handleDownloadAndInstallUpdate(u, n)}
+        onInstallDownloaded={(fp) => void handleInstallDownloadedUpdate(fp)}
         onOpenExternal={(target) =>
           void api
             .openExternalUrl(target)
@@ -1434,7 +1912,12 @@ export function App() {
           onClick={() => setToast(null)}
           title="点击关闭提示"
         >
-          {toast.msg}
+          {toast.error ? (
+            <AlertCircle size={15} className="toast-icon" />
+          ) : (
+            <CheckCircle2 size={15} className="toast-icon" />
+          )}
+          <span>{toast.msg}</span>
         </div>
       )}
     </div>

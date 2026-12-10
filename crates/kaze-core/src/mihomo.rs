@@ -1,9 +1,9 @@
 use crate::config_gen;
 use crate::models::{
     AppConfig, ConnectionItem, ConnectionsSnapshot, CoreStatus, LogEntry, ProxiesOverview,
-    ProxyGroupItem, ProxyNodeItem, TrafficSnapshot,
+    ProxyGroupItem, ProxyNodeItem, SubscriptionTrafficInfo, TrafficSnapshot, TunPermissionInfo,
 };
-use crate::{store, sysproxy};
+use crate::{store, sub_fetch};
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use reqwest::Client;
@@ -58,6 +58,10 @@ impl MihomoManager {
         {
             "mihomo-aarch64-unknown-linux-gnu"
         }
+        #[cfg(all(target_os = "linux", target_arch = "arm"))]
+        {
+            "mihomo-armv7-unknown-linux-musleabihf"
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             "mihomo-aarch64-apple-darwin"
@@ -77,6 +81,7 @@ impl MihomoManager {
         #[cfg(not(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "linux", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "arm"),
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "macos", target_arch = "x86_64"),
             all(target_os = "windows", target_arch = "x86_64"),
@@ -98,8 +103,19 @@ impl MihomoManager {
         let sidecar_name = Self::target_sidecar_name();
 
         let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(env_bin) = std::env::var("KAZE_MIHOMO_BIN") {
+            let trimmed = env_bin.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
         // Prefer user-upgraded core binary stored in writable app data directory
         candidates.push(Self::managed_binary_path());
+        #[cfg(target_os = "linux")]
+        {
+            candidates.push(PathBuf::from("/tmp/kaze/bin/mihomo"));
+            candidates.push(PathBuf::from("/usr/bin/mihomo"));
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join(plain_name));
@@ -109,7 +125,7 @@ impl MihomoManager {
         }
         candidates.push(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("binaries")
+                .join("../../src-tauri/binaries")
                 .join(sidecar_name),
         );
 
@@ -172,10 +188,13 @@ impl MihomoManager {
         (false, None)
     }
 
-    pub async fn status(&self, cfg: &AppConfig) -> CoreStatus {
+    pub async fn cached_version(&self) -> Option<String> {
+        self.version.lock().await.clone()
+    }
+
+    pub async fn status(&self, cfg: &AppConfig, tun_permission: TunPermissionInfo) -> CoreStatus {
         let (running, pid) = self.is_running().await;
         let bin = Self::find_binary();
-        let tun_permission = sysproxy::check_tun_permission(bin.as_deref());
 
         let version = if running {
             let cached = self.version.lock().await.clone();
@@ -500,12 +519,54 @@ impl MihomoManager {
         } else {
             !cfg.subscriptions.is_empty()
         };
+
+        let fill_cached_sub_metadata =
+            |counts: &mut HashMap<String, usize>,
+             infos: &mut HashMap<String, SubscriptionTrafficInfo>| {
+                for sub in &cfg.subscriptions {
+                    let need_count = !counts.contains_key(&sub.id);
+                    let need_info = !infos.contains_key(&sub.id);
+                    if !need_count && !need_info {
+                        continue;
+                    }
+                    if need_info {
+                        if let Some(ref saved) = sub.traffic_info {
+                            if saved.has_any_data() {
+                                infos.insert(sub.id.clone(), saved.clone());
+                            }
+                        }
+                    }
+                    let still_need_info = !infos.contains_key(&sub.id);
+                    if need_count || still_need_info {
+                        let raw = store::read_provider_content(&sub.id);
+                        if !raw.trim().is_empty() {
+                            if need_count {
+                                let cnt = sub_fetch::count_yaml_proxies(&raw);
+                                if cnt > 0 {
+                                    counts.insert(sub.id.clone(), cnt);
+                                }
+                            }
+                            if still_need_info {
+                                if let Some(parsed) =
+                                    sub_fetch::extract_traffic_info_from_yaml(&raw)
+                                {
+                                    infos.insert(sub.id.clone(), parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
         if !running || !has_active_sub {
+            let mut provider_counts = HashMap::new();
+            let mut subscription_infos = HashMap::new();
+            fill_cached_sub_metadata(&mut provider_counts, &mut subscription_infos);
             return Ok(ProxiesOverview {
                 groups: Vec::new(),
                 total_nodes: 0,
-                providers: HashMap::new(),
-                subscription_infos: HashMap::new(),
+                providers: provider_counts,
+                subscription_infos,
             });
         }
 
@@ -587,11 +648,13 @@ impl MihomoManager {
                             if total > 0 || upload > 0 || download > 0 || expire > 0 {
                                 subscription_infos.insert(
                                     k.clone(),
-                                    crate::models::SubscriptionTrafficInfo {
+                                    SubscriptionTrafficInfo {
                                         upload,
                                         download,
                                         total,
                                         expire,
+                                        remaining_bytes: None,
+                                        source: Some("provider".to_string()),
                                     },
                                 );
                             }
@@ -600,6 +663,10 @@ impl MihomoManager {
                 }
             }
         }
+
+        // Fill in persisted header traffic info, YAML info-node fallback, and cached node counts
+        // for single-sub mode, local uploaded YAML files, and disabled subscriptions.
+        fill_cached_sub_metadata(&mut provider_counts, &mut subscription_infos);
 
         let mut group_names: Vec<String> = Vec::new();
 
@@ -1687,7 +1754,7 @@ mod tests {
     cipher: aes-128-gcm
     password: pass
 "#;
-        let p_src = tmp.join("p.yaml");
+        let p_src = tmp.join("providers").join("sub-live.yaml");
         std::fs::write(&p_src, sample_provider).unwrap();
 
         let mut cfg = AppConfig::default();
@@ -1703,6 +1770,7 @@ mod tests {
             interval: 3600,
             prefix: String::new(),
             updated_at: None,
+            traffic_info: None,
         });
 
         let yaml = config_gen::generate_mihomo_yaml(&cfg, &tmp).unwrap();

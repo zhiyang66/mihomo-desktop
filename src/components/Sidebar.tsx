@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Activity,
   Globe,
   Home,
   Link2,
@@ -10,7 +11,8 @@ import {
   Square,
   X,
 } from "lucide-react";
-import type { NavTab } from "../types";
+import type { NavTab, RuntimeMode } from "../types";
+import mioLogo from "../assets/mio-logo.png";
 
 export type DesktopPlatform = "macos" | "windows" | "linux";
 
@@ -19,12 +21,14 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   activeConnCount: number;
   hasAppUpdate?: boolean;
+  onOpenUpdateModal?: () => void;
   subLabel: string;
   subRightMeta: string;
   progressPercent: number;
   startedAt?: number | null;
   footerRightText: string;
   platform: DesktopPlatform;
+  runtimeMode?: RuntimeMode;
   onMinimize: () => void;
   onToggleMaximize: () => void;
   onClose: () => void;
@@ -34,6 +38,7 @@ interface SidebarProps {
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Home }[] = [
   { id: "home", label: "首页", icon: Home },
   { id: "proxies", label: "代理", icon: Globe },
+  { id: "health", label: "节点健康", icon: Activity },
   { id: "subscriptions", label: "订阅", icon: Rss },
   { id: "connections", label: "连接", icon: Link2 },
   { id: "rules", label: "规则", icon: Route },
@@ -54,12 +59,14 @@ export function Sidebar({
   onSelectTab,
   activeConnCount,
   hasAppUpdate = false,
+  onOpenUpdateModal,
   subLabel,
   subRightMeta,
   progressPercent,
   startedAt,
   footerRightText,
   platform,
+  runtimeMode = "desktop",
   onMinimize,
   onToggleMaximize,
   onClose,
@@ -79,7 +86,7 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="sidebar-top">
-        {platform === "macos" && (
+        {platform === "macos" && runtimeMode !== "openwrt" && (
           <div className="mac-sidebar-controls" onMouseDown={onStartDrag}>
             <button
               type="button"
@@ -114,27 +121,16 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Stitch Brand Mark */}
+        {/* Mio Brand Mark */}
         <div className="brand-row" onMouseDown={onStartDrag}>
           <div className="brand-mark">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M12 3L4 9.5L8.5 20H15.5L20 9.5L12 3Z"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M12 3V20M4 9.5L20 9.5"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
+            <img src={mioLogo} alt="Mio" className="brand-logo-img" />
           </div>
           <div style={{ display: "flex", flexDirection: "column" }}>
-            <span className="brand-title">Mihomo</span>
-            <span className="brand-sub">Meta Desktop</span>
+            <span className="brand-title">Mio</span>
+            <span className="brand-sub">
+              {runtimeMode === "openwrt" ? "OpenWrt Router" : "Mihomo Core"}
+            </span>
           </div>
         </div>
 
@@ -158,7 +154,17 @@ export function Sidebar({
                   <span className="nav-pill-count">{activeConnCount}</span>
                 )}
                 {id === "settings" && hasAppUpdate && (
-                  <span className="badge badge-primary" style={{ padding: "1px 6px", fontSize: 10 }}>
+                  <span
+                    className="badge badge-primary"
+                    style={{ padding: "1px 6px", fontSize: 10 }}
+                    title="点击查看新版本更新"
+                    onClick={(e) => {
+                      if (onOpenUpdateModal) {
+                        e.stopPropagation();
+                        onOpenUpdateModal();
+                      }
+                    }}
+                  >
                     新版本
                   </span>
                 )}
@@ -169,7 +175,19 @@ export function Sidebar({
       </div>
 
       {/* Stitch Sidebar Footer Status */}
-      <div className="sidebar-foot">
+      <div
+        className="sidebar-foot clickable"
+        role="button"
+        tabIndex={0}
+        title="点击前往「订阅」管理配置"
+        onClick={() => onSelectTab("subscriptions")}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelectTab("subscriptions");
+          }
+        }}
+      >
         <div className="summary-row">
           <span className="summary-title" title={subLabel}>
             {subLabel}

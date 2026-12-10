@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import {
+  Check,
+  Copy,
   Loader2,
   Network,
   Rss,
@@ -17,6 +19,7 @@ import type {
   ProxiesOverview,
   ProxyMode,
   ProxyNodeItem,
+  RuntimeMode,
   Subscription,
   TrafficSnapshot,
 } from "../types";
@@ -33,6 +36,8 @@ interface HomeViewProps {
   upHistory: number[];
   searchQuery: string;
   busyTun: boolean;
+  runtimeMode?: RuntimeMode;
+  upgradingCore?: boolean;
   testingNodes: Set<string>;
   groupTestProgress: Record<string, { done: number; total: number }>;
   onSetMode: (mode: ProxyMode) => void;
@@ -42,6 +47,8 @@ interface HomeViewProps {
   onTestSingle: (name: string) => void;
   onOpenLogs: () => void;
   onRequestRestartCore: () => void;
+  onBootstrapCore?: () => void;
+  onCopyProxyCmd?: () => Promise<boolean>;
   onGoTab: (tab: "subscriptions" | "proxies" | "connections") => void;
 }
 
@@ -174,6 +181,8 @@ export function HomeView({
   upHistory,
   searchQuery,
   busyTun,
+  runtimeMode = "desktop",
+  upgradingCore = false,
   testingNodes,
   groupTestProgress,
   onSetMode,
@@ -183,10 +192,13 @@ export function HomeView({
   onTestSingle,
   onOpenLogs,
   onRequestRestartCore,
+  onBootstrapCore,
+  onCopyProxyCmd,
   onGoTab,
 }: HomeViewProps) {
   const [region, setRegion] = useState<string>("全部");
   const [subFilter, setSubFilter] = useState<string>("__all__");
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const enabledSubs = subscriptions.filter((s) => s.enabled);
   const hasSubscriptions = subscriptions.length > 0 && proxies.groups.length > 0;
@@ -362,21 +374,29 @@ export function HomeView({
           </div>
 
           <div className="toggle-inline-group">
-            <label className="toggle-label">
-              <span>系统代理</span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.systemProxy}
-                className="switch"
-                onClick={() => onToggleSystemProxy(!settings.systemProxy)}
-              >
-                <span className="switch-thumb" />
-              </button>
-            </label>
+            {runtimeMode !== "openwrt" && (
+              <label className="toggle-label">
+                <span>系统代理</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.systemProxy}
+                  className="switch"
+                  onClick={() => onToggleSystemProxy(!settings.systemProxy)}
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </label>
+            )}
 
             <label className="toggle-label">
-              <span>{busyTun ? "等待授权..." : "TUN 模式"}</span>
+              <span>
+                {busyTun
+                  ? "等待授权..."
+                  : runtimeMode === "openwrt"
+                    ? "TUN 透明代理"
+                    : "TUN 模式"}
+              </span>
               <button
                 type="button"
                 role="switch"
@@ -391,6 +411,47 @@ export function HomeView({
           </div>
         </div>
       </section>
+
+      {!core.running && !core.binaryPath && onBootstrapCore && (
+        <section
+          aria-label="尚未安装 Mihomo 内核"
+          className="card"
+          style={{
+            padding: "12px 16px",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            borderColor: "rgba(37, 99, 235, 0.3)",
+            background: "var(--primary-tint)",
+          }}
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--on-primary-tint)" }}>
+              首次运行尚未检测到 Mihomo 内核二进制文件
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-sub)", marginTop: 2 }}>
+              点击右侧按钮即可自动从 MetaCubeX/mihomo 下载适配当前架构的内核并拉起运行
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={upgradingCore}
+            onClick={onBootstrapCore}
+          >
+            {upgradingCore ? (
+              <>
+                <Loader2 size={13} className="is-spinning" />
+                <span>下载安装中...</span>
+              </>
+            ) : (
+              <span>一键在线下载内核</span>
+            )}
+          </button>
+        </section>
+      )}
 
       {!core.running && core.lastError && (
         <section
@@ -521,8 +582,27 @@ export function HomeView({
 
         <article className="card kpi-card">
           <header className="kpi-head">
-            <span>本地入口与运行模式</span>
-            <ShieldCheck size={18} style={{ color: "var(--success)" }} />
+            <span style={{ whiteSpace: "nowrap" }}>本地入口</span>
+            {onCopyProxyCmd ? (
+              <button
+                type="button"
+                className="kpi-copy-btn"
+                title="复制终端代理环境变量命令"
+                onClick={() => {
+                  void onCopyProxyCmd().then((ok) => {
+                    if (ok) {
+                      setCopiedCmd(true);
+                      window.setTimeout(() => setCopiedCmd(false), 1600);
+                    }
+                  });
+                }}
+              >
+                {copiedCmd ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copiedCmd ? "已复制" : "复制命令"}</span>
+              </button>
+            ) : (
+              <ShieldCheck size={18} style={{ color: "var(--success)" }} />
+            )}
           </header>
           <div>
             <div className="kpi-value-md mono">

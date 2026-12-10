@@ -1,0 +1,14 @@
+{
+	"luci-app-mio": {
+		"description": "Grant access to Mio OpenWrt proxy controller configuration",
+		"read": {
+			"uci": [ "kaze" ],
+			"ubus": {
+				"service": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "kaze" ]
+		}
+	}
+}
