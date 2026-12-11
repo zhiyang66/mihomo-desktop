@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { MonitorSmartphone, Trash2 } from "lucide-react";
 import { Modal } from "./Modal";
 import { SelectMenu } from "./SelectMenu";
@@ -58,6 +58,8 @@ export function DevicePolicyModal({
   const [draft, setDraft] = useState<DevicePolicy>(EMPTY_POLICY);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const groupNamesRef = useRef(groupNames);
+  groupNamesRef.current = groupNames;
 
   const actionOptions = useMemo(
     () => buildDeviceActionOptions(groupNames),
@@ -74,12 +76,12 @@ export function DevicePolicyModal({
             }
           : {
               ...EMPTY_POLICY,
-              action: groupNames[0] || "DIRECT",
+              action: groupNamesRef.current[0] || "DIRECT",
             }
       );
       setError(null);
     }
-  }, [open, initial, groupNames]);
+  }, [open, initial]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -951,6 +951,7 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        let _ = app.emit("window-visibility-changed", true);
     }
 }
 
@@ -1286,10 +1287,43 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .on_window_event({
+            let was_minimized = Arc::new(AtomicBool::new(false));
+            move |window, event| {
+                if window.label() != "main" {
+                    return;
+                }
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let _ = window.emit("window-visibility-changed", false);
+                    }
+                    WindowEvent::Resized(_) => {
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        if was_minimized.swap(minimized, Ordering::SeqCst) != minimized {
+                            let visible = !minimized && window.is_visible().unwrap_or(true);
+                            let _ = window.emit("window-visibility-changed", visible);
+                        }
+                    }
+                    WindowEvent::Focused(true) => {
+                        let visible = window.is_visible().unwrap_or(true)
+                            && !window.is_minimized().unwrap_or(false);
+                        if visible {
+                            was_minimized.store(false, Ordering::SeqCst);
+                            let _ = window.emit("window-visibility-changed", true);
+                        }
+                    }
+                    WindowEvent::Focused(false) => {
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        let visible = window.is_visible().unwrap_or(true);
+                        if minimized || !visible {
+                            was_minimized.store(minimized, Ordering::SeqCst);
+                            let _ = window.emit("window-visibility-changed", false);
+                        }
+                    }
+                    _ => {}
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

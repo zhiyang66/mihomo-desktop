@@ -168,6 +168,12 @@ impl AppService {
             {
                 guard.proxy_groups = models::default_proxy_groups();
             }
+            if settings.update_check_interval_mins == 0 {
+                settings.update_check_interval_mins = 60;
+            } else {
+                settings.update_check_interval_mins =
+                    settings.update_check_interval_mins.clamp(15, 1440);
+            }
             guard.settings = settings;
             store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
             (prev, old, guard.clone())
@@ -1368,7 +1374,7 @@ impl AppService {
     ) -> ServiceResult<AppUpdateInfo> {
         let cfg = self.config.lock().await.clone();
         let (running, _) = self.core.is_running().await;
-        updater::check_app_update_for_target(&cfg, running, platform_override)
+        updater::check_app_update_for_target(&cfg, running, Some(&self.core), platform_override)
             .await
             .map_err(|e| ServiceError::bad_gateway(e.to_string()))
     }
@@ -1409,7 +1415,7 @@ impl AppService {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "v0.0.0".to_string())
         });
-        updater::check_core_update(&cfg, status.running, &cur_ver)
+        updater::check_core_update(&cfg, status.running, Some(&self.core), &cur_ver)
             .await
             .map_err(|e| ServiceError::bad_gateway(e.to_string()))
     }

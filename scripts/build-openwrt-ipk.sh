@@ -46,6 +46,7 @@ chmod 0644 "$DATA_DIR/etc/config/kaze"
 chmod 0644 "$DATA_DIR/usr/share/luci/menu.d/luci-app-mio.json"
 chmod 0644 "$DATA_DIR/usr/share/rpcd/acl.d/luci-app-mio.json"
 chmod 0644 "$DATA_DIR/www/luci-static/resources/view/mio/index.js"
+chmod 0644 "$DATA_DIR/www/luci-static/resources/view/mio/service.js"
 
 # Strip binary if compatible strip is available (ignore cross-arch strip errors)
 strip "$DATA_DIR/usr/bin/kaze-openwrt" 2>/dev/null || true
@@ -96,12 +97,20 @@ exit 0
 EOF
 
 chmod 0755 "$CTRL_DIR/postinst" "$CTRL_DIR/prerm"
+cat > "$CTRL_DIR/postrm" <<'EOF'
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
+/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+exit 0
+EOF
+chmod 0755 "$CTRL_DIR/postrm"
 chmod 0644 "$CTRL_DIR/control" "$CTRL_DIR/conffiles"
 
 printf '2.0\n' > "$PKG_DIR/debian-binary"
 
 # Use GNU tar format (matches OpenWrt scripts/ipkg-build) so opkg never hits PAX header errors
-tar --format=gnu --numeric-owner --owner=0 --group=0 -C "$CTRL_DIR" -czf "$PKG_DIR/control.tar.gz" ./control ./conffiles ./postinst ./prerm
+tar --format=gnu --numeric-owner --owner=0 --group=0 -C "$CTRL_DIR" -czf "$PKG_DIR/control.tar.gz" ./control ./conffiles ./postinst ./prerm ./postrm
 tar --format=gnu --numeric-owner --owner=0 --group=0 -C "$DATA_DIR" -czf "$PKG_DIR/data.tar.gz" .
 
 IPK_FILE="$OUT_DIR/mio-openwrt_${VERSION}_${ARCH}.ipk"
@@ -115,23 +124,44 @@ if [ "$NO_TARBALL" != "--no-tarball" ]; then
 #!/bin/sh
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-install -Dm755 "$SCRIPT_DIR/usr/bin/kaze-openwrt" /usr/bin/kaze-openwrt
-install -Dm755 "$SCRIPT_DIR/etc/init.d/kaze" /etc/init.d/kaze
-if [ ! -f /etc/config/kaze ]; then
-  install -Dm644 "$SCRIPT_DIR/etc/config/kaze" /etc/config/kaze
+
+# Stop running service & remove old binary first to avoid ETXTBSY (BusyBox POSIX compatible — no GNU install needed)
+if [ -x /etc/init.d/kaze ]; then
+  /etc/init.d/kaze stop >/dev/null 2>&1 || true
 fi
+
+mkdir -p /usr/bin /etc/init.d /etc/config
+rm -f /usr/bin/kaze-openwrt
+cp -f "$SCRIPT_DIR/usr/bin/kaze-openwrt" /usr/bin/kaze-openwrt
+chmod 0755 /usr/bin/kaze-openwrt
+
+cp -f "$SCRIPT_DIR/etc/init.d/kaze" /etc/init.d/kaze
+chmod 0755 /etc/init.d/kaze
+
+if [ ! -f /etc/config/kaze ]; then
+  cp -f "$SCRIPT_DIR/etc/config/kaze" /etc/config/kaze
+  chmod 0644 /etc/config/kaze
+fi
+
 if [ -d /usr/share/luci/menu.d ]; then
-  install -Dm644 "$SCRIPT_DIR/usr/share/luci/menu.d/luci-app-mio.json" /usr/share/luci/menu.d/luci-app-mio.json
-  install -Dm644 "$SCRIPT_DIR/usr/share/rpcd/acl.d/luci-app-mio.json" /usr/share/rpcd/acl.d/luci-app-mio.json
-  install -Dm644 "$SCRIPT_DIR/www/luci-static/resources/view/mio/index.js" /www/luci-static/resources/view/mio/index.js
+  mkdir -p /usr/share/luci/menu.d /usr/share/rpcd/acl.d /www/luci-static/resources/view/mio
+  cp -f "$SCRIPT_DIR/usr/share/luci/menu.d/luci-app-mio.json" /usr/share/luci/menu.d/luci-app-mio.json
+  chmod 0644 /usr/share/luci/menu.d/luci-app-mio.json
+  cp -f "$SCRIPT_DIR/usr/share/rpcd/acl.d/luci-app-mio.json" /usr/share/rpcd/acl.d/luci-app-mio.json
+  chmod 0644 /usr/share/rpcd/acl.d/luci-app-mio.json
+  cp -f "$SCRIPT_DIR/www/luci-static/resources/view/mio/index.js" /www/luci-static/resources/view/mio/index.js
+  chmod 0644 /www/luci-static/resources/view/mio/index.js
+  cp -f "$SCRIPT_DIR/www/luci-static/resources/view/mio/service.js" /www/luci-static/resources/view/mio/service.js
+  chmod 0644 /www/luci-static/resources/view/mio/service.js
   rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
   /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
+
 if [ -x /etc/init.d/kaze ]; then
   /etc/init.d/kaze enable || true
   /etc/init.d/kaze restart || true
 fi
-echo "Mio OpenWrt installed successfully! Web UI: http://<router-ip>:9098"
+echo "Mio OpenWrt installed successfully! Web UI: http://<router-ip>:9098 or LuCI -> Services -> Mio"
 EOF
   chmod 0755 "$PORTABLE_DIR/install.sh"
 

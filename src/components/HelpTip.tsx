@@ -53,7 +53,7 @@ export function HelpTip({
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const width = 310;
-    const estimatedHeight = tags && tags.length > 0 ? 225 : 190;
+    const estimatedHeight = tags && tags.length > 0 ? 245 : 235;
     const left = Math.max(
       12,
       Math.min(window.innerWidth - width - 12, rect.left + rect.width / 2 - width / 2)

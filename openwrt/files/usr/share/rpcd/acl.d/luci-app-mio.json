@@ -8,7 +8,10 @@
 			}
 		},
 		"write": {
-			"uci": [ "kaze" ]
+			"uci": [ "kaze" ],
+			"ubus": {
+				"rc": [ "init" ]
+			}
 		}
 	}
 }

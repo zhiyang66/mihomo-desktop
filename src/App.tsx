@@ -33,6 +33,7 @@ import { SubscriptionsView } from "./components/SubscriptionsView";
 import { ConnectionsView } from "./components/ConnectionsView";
 import { RulesView } from "./components/RulesView";
 import { DevicesView } from "./components/DevicesView";
+import { LogsView } from "./components/LogsView";
 import { DevicePolicyModal } from "./components/DevicePolicyModal";
 import { SettingsView } from "./components/SettingsView";
 import { GroupModal } from "./components/GroupModal";
@@ -160,6 +161,42 @@ export function App() {
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
   const themeSeqRef = useRef(0);
+  const autoUpdateInFlightRef = useRef(false);
+  const initialUpdateCheckedRef = useRef(false);
+  const lastNotifiedUpdateVerRef = useRef<string | null>(null);
+  const isLuciEmbed = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return new URLSearchParams(window.location.search).get("embed") === "luci";
+    } catch {
+      return false;
+    }
+  }, []);
+  const [windowVisible, setWindowVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : !document.hidden
+  );
+
+  useEffect(() => {
+    const onVisibility = () => {
+      setWindowVisible(!document.hidden);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    let disposed = false;
+    let unlistenVis: (() => void) | null = null;
+    if (isTauri()) {
+      void listen<boolean>("window-visibility-changed", (ev) => {
+        setWindowVisible(Boolean(ev.payload));
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlistenVis = fn;
+      });
+    }
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (unlistenVis) unlistenVis();
+    };
+  }, []);
 
   const navigateTab = useCallback((nextTab: NavTab) => {
     setTab(nextTab);
@@ -204,6 +241,7 @@ export function App() {
     authRequired,
     authenticated,
     logsModalOpen,
+    windowVisible,
     onBootPoll: () => void loadAllRef.current(),
   });
 
@@ -302,14 +340,6 @@ export function App() {
     }
     void loadAll();
     const timer = window.setTimeout(() => void loadAll(), 1400);
-    const silentUpdateTimer = window.setTimeout(() => {
-      void api
-        .checkAppUpdate()
-        .then((info) => {
-          if (info.hasUpdate) setAppUpdate(info);
-        })
-        .catch(() => {});
-    }, 3800);
     let disposed = false;
     let unlistenTray: (() => void) | null = null;
     if (isTauri()) {
@@ -323,10 +353,82 @@ export function App() {
     return () => {
       disposed = true;
       window.clearTimeout(timer);
-      window.clearTimeout(silentUpdateTimer);
       if (unlistenTray) unlistenTray();
     };
   }, [runtimeReady, runtimeMode, authRequired, authenticated, loadAll]);
+
+  // Guard OpenWrt-only tabs if runtimeMode is not openwrt
+  useEffect(() => {
+    if (runtimeReady && runtimeMode !== "openwrt" && (tab === "devices" || tab === "logs")) {
+      setTab("home");
+    }
+  }, [runtimeReady, runtimeMode, tab]);
+
+  // Periodic background auto-update check (default: every 60 mins; auto-switches node or falls back direct on GitHub rate-limit)
+  const hasState = Boolean(state);
+  const autoCheckEnabled = state?.config.settings.autoCheckUpdate ?? true;
+  const autoCheckIntervalMins = Math.max(
+    15,
+    Math.min(1440, state?.config.settings.updateCheckIntervalMins ?? 60)
+  );
+  useEffect(() => {
+    if (
+      !runtimeReady ||
+      !hasState ||
+      !autoCheckEnabled ||
+      (runtimeMode === "openwrt" && authRequired && !authenticated)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const runSilentCheck = async () => {
+      if (cancelled || autoUpdateInFlightRef.current) return;
+      autoUpdateInFlightRef.current = true;
+      try {
+        const info = await api.checkAppUpdate();
+        if (cancelled) return;
+        if (info.switchedNode && info.switchedNode !== "DIRECT") {
+          void api.getProxies().then(setProxies).catch(() => {});
+        }
+        if (info.hasUpdate) {
+          setAppUpdate(info);
+          const cleanVer = info.latestVersion.replace(/^v/i, "");
+          if (lastNotifiedUpdateVerRef.current !== cleanVer) {
+            lastNotifiedUpdateVerRef.current = cleanVer;
+            notify(`发现 Mio 新版本 v${cleanVer}，点击顶栏「新版本」可查看并更新`);
+          }
+        }
+      } catch {
+        // Silent background check never alarms user on transient offline/network errors
+      } finally {
+        autoUpdateInFlightRef.current = false;
+      }
+    };
+
+    let initialTimer: number | null = null;
+    if (!initialUpdateCheckedRef.current) {
+      initialUpdateCheckedRef.current = true;
+      initialTimer = window.setTimeout(() => void runSilentCheck(), 4000);
+    }
+    const intervalId = window.setInterval(
+      () => void runSilentCheck(),
+      autoCheckIntervalMins * 60_000
+    );
+    return () => {
+      cancelled = true;
+      if (initialTimer !== null) window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [
+    runtimeReady,
+    hasState,
+    autoCheckEnabled,
+    autoCheckIntervalMins,
+    runtimeMode,
+    authRequired,
+    authenticated,
+    notify,
+  ]);
 
   useEffect(() => {
     const rawTheme =
@@ -361,13 +463,18 @@ export function App() {
     void getCurrentWindow().startDragging();
   };
   const handleMinimize = () => {
-    if (isTauri()) void getCurrentWindow().minimize();
+    if (isTauri()) {
+      void getCurrentWindow().minimize();
+    }
   };
   const handleToggleMaximize = () => {
     if (isTauri()) void getCurrentWindow().toggleMaximize();
   };
   const handleCloseWindow = () => {
-    if (isTauri()) void getCurrentWindow().hide();
+    if (isTauri()) {
+      setWindowVisible(false);
+      void getCurrentWindow().hide();
+    }
   };
 
   // Core & proxy actions
@@ -776,6 +883,11 @@ export function App() {
 
   // Updater actions
   const handleCheckAppUpdate = async (openModal = true) => {
+    if (autoUpdateInFlightRef.current) {
+      if (openModal) setUpdateModalOpen(true);
+      return;
+    }
+    autoUpdateInFlightRef.current = true;
     setCheckingAppUpdate(true);
     setAppUpdateError(null);
     setInstallAppError(null);
@@ -784,6 +896,12 @@ export function App() {
       const info = await api.checkAppUpdate();
       setAppUpdate(info);
       setDownloadedAppFile(null);
+      if (info.hasUpdate) {
+        lastNotifiedUpdateVerRef.current = info.latestVersion.replace(/^v/i, "");
+      }
+      if (info.switchedNode && info.switchedNode !== "DIRECT") {
+        void api.getProxies().then(setProxies).catch(() => {});
+      }
       notify(info.message);
     } catch (err) {
       const msg = String(err);
@@ -791,6 +909,7 @@ export function App() {
       notify(msg, true);
     } finally {
       setCheckingAppUpdate(false);
+      autoUpdateInFlightRef.current = false;
     }
   };
 
@@ -835,6 +954,9 @@ export function App() {
     try {
       const info = await api.checkCoreUpdate();
       setCoreUpdate(info);
+      if (info.switchedNode && info.switchedNode !== "DIRECT") {
+        void api.getProxies().then(setProxies).catch(() => {});
+      }
       notify(info.message);
     } catch (err) {
       notify(String(err), true);
@@ -909,6 +1031,18 @@ export function App() {
       ),
     [lanDevices]
   );
+
+  const deviceGroupNames = useMemo(() => {
+    if (!state) return [] as string[];
+    return state.config.settings.useClientRules
+      ? state.config.proxyGroups.map((g) => g.name)
+      : proxies.groups.map((g) => g.name);
+  }, [state, proxies.groups]);
+
+  const extraRuleTargetNames = useMemo(() => {
+    if (!state || state.config.settings.useClientRules) return undefined;
+    return proxies.groups.map((g) => g.name);
+  }, [state, proxies.groups]);
 
   // Complete deduplicated physical node pool for GroupModal explicit node picker
   const allAvailableNodes = useMemo(() => {
@@ -1118,29 +1252,35 @@ export function App() {
     });
 
   return (
-    <div className="app-shell">
-      <Sidebar
-        activeTab={tab}
-        onSelectTab={navigateTab}
-        activeConnCount={connections.connections.length}
-        hasAppUpdate={Boolean(appUpdate?.hasUpdate)}
-        onOpenUpdateModal={() => setUpdateModalOpen(true)}
-        subLabel={subLabel}
-        running={state.core.running}
-        trafficRemainingText={sidebarTraffic.remainingText}
-        trafficRemainingPercent={sidebarTraffic.remainingPercent}
-        startedAt={state.core.startedAt}
-        platform={platform}
-        runtimeMode={runtimeMode}
-        onMinimize={handleMinimize}
-        onToggleMaximize={handleToggleMaximize}
-        onClose={handleCloseWindow}
-        onStartDrag={handleStartDrag}
-      />
+    <div className={`app-shell ${isLuciEmbed ? "luci-embed" : ""}`}>
+      {!isLuciEmbed && (
+        <Sidebar
+          activeTab={tab}
+          onSelectTab={navigateTab}
+          activeConnCount={connections.connections.length}
+          hasAppUpdate={Boolean(appUpdate?.hasUpdate)}
+          latestAppVersion={appUpdate?.hasUpdate ? appUpdate.latestVersion : null}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
+          subLabel={subLabel}
+          running={state.core.running}
+          trafficRemainingText={sidebarTraffic.remainingText}
+          trafficRemainingPercent={sidebarTraffic.remainingPercent}
+          startedAt={state.core.startedAt}
+          windowVisible={windowVisible}
+          platform={platform}
+          runtimeMode={runtimeMode}
+          onMinimize={handleMinimize}
+          onToggleMaximize={handleToggleMaximize}
+          onClose={handleCloseWindow}
+          onStartDrag={handleStartDrag}
+        />
+      )}
 
       <div className="main-col">
         <Titlebar
           activeTab={tab}
+          onSelectTab={navigateTab}
+          activeConnCount={connections.connections.length}
           running={state.core.running}
           hasBinary={Boolean(state.core.binaryPath)}
           lastError={state.core.lastError}
@@ -1148,10 +1288,13 @@ export function App() {
           memoryBytes={connections.memory}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
+          appUpdate={appUpdate}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
           theme={normalizeTheme(settings.theme)}
           onSelectTheme={handleSelectTheme}
           platform={platform}
           runtimeMode={runtimeMode}
+          isLuciEmbed={isLuciEmbed}
           authRequired={authRequired}
           onLogout={() => void handleOpenWrtLogout()}
           onMinimize={handleMinimize}
@@ -1183,7 +1326,11 @@ export function App() {
               onToggleTun={(e) => void handleToggleTun(e)}
               onSelectProxy={(g, n) => void handleSelectProxy(g, n)}
               onTestSingle={(n) => void handleTestSingle(n)}
-              onOpenLogs={() => setLogsModalOpen(true)}
+              onOpenLogs={() =>
+                runtimeMode === "openwrt"
+                  ? navigateTab("logs")
+                  : setLogsModalOpen(true)
+              }
               onRequestRestartCore={requestRestartCoreDialog}
               onBootstrapCore={() => void handleUpgradeCore()}
               onCopyProxyCmd={() => {
@@ -1367,11 +1514,7 @@ export function App() {
             <DevicesView
               devices={lanDevices}
               loading={loadingDevices}
-              groupNames={
-                settings.useClientRules
-                  ? proxyGroups.map((g) => g.name)
-                  : proxies.groups.map((g) => g.name)
-              }
+              groupNames={deviceGroupNames}
               searchQuery={searchQuery}
               onRefresh={() => void refreshLanDevices()}
               onSavePolicy={handleSaveDevicePolicy}
@@ -1475,6 +1618,20 @@ export function App() {
             />
           )}
 
+          {tab === "logs" && runtimeMode === "openwrt" && (
+            <LogsView
+              core={state.core}
+              settings={settings}
+              searchQuery={searchQuery}
+              windowVisible={windowVisible}
+              onChangeLogLevel={(logLevel) =>
+                handleUpdateSettings({ ...settings, logLevel })
+              }
+              onCopyText={(text, label) => handleCopyText(text, label)}
+              onToast={(type, text) => notify(text, type === "err")}
+            />
+          )}
+
           {tab === "settings" && (
             <SettingsView
               settings={settings}
@@ -1498,7 +1655,11 @@ export function App() {
               onOpenUpdateModal={() => setUpdateModalOpen(true)}
               onCheckCoreUpdate={() => void handleCheckCoreUpdate()}
               onUpgradeCore={() => void handleUpgradeCore()}
-              onOpenLogs={() => setLogsModalOpen(true)}
+              onOpenLogs={() =>
+                runtimeMode === "openwrt"
+                  ? navigateTab("logs")
+                  : setLogsModalOpen(true)
+              }
               onOpenConfigDir={() =>
                 void api
                   .openConfigDir()
@@ -1616,11 +1777,7 @@ export function App() {
         proxyGroups={proxyGroups}
         allowRuleSet={settings.useClientRules}
         allowProcessRule={runtimeMode !== "openwrt"}
-        extraTargetNames={
-          settings.useClientRules
-            ? undefined
-            : proxies.groups.map((g) => g.name)
-        }
+        extraTargetNames={extraRuleTargetNames}
         onClose={() => setRuleModalOpen(false)}
         onSave={async (rule) => {
           const next = await api.saveRule(rule);
@@ -1649,11 +1806,7 @@ export function App() {
           initial={editingDevice?.policy ?? null}
           ipReadOnly={Boolean(editingDevice?.ipReadOnly)}
           hostnameHint={editingDevice?.hostnameHint}
-          groupNames={
-            settings.useClientRules
-              ? proxyGroups.map((g) => g.name)
-              : proxies.groups.map((g) => g.name)
-          }
+          groupNames={deviceGroupNames}
           onClose={() => setDeviceModalOpen(false)}
           onSave={handleSaveDevicePolicy}
           onDelete={

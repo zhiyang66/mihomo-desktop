@@ -51,12 +51,16 @@ export function formatDuration(iso: string, endMs?: number): string {
 }
 
 export function formatUptime(startedAt?: number | null): string {
-  if (!startedAt) return "00:00:00";
+  if (!startedAt) return "未运行";
   const sec = Math.max(0, Math.floor(Date.now() / 1000) - startedAt);
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  const mins = Math.floor(sec / 60);
+  if (mins < 1) return "< 1 分钟";
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const remMins = mins % 60;
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours > 0) return remMins > 0 ? `${hours} 小时 ${remMins} 分` : `${hours} 小时`;
+  return `${remMins} 分钟`;
 }
 
 export function formatCoreVersion(raw?: string | null): string {

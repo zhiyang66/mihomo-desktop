@@ -14,6 +14,7 @@ export type NavTab =
   | "connections"
   | "devices"
   | "rules"
+  | "logs"
   | "settings";
 
 export interface RuntimeInfo {
@@ -51,6 +52,8 @@ export interface AppSettings {
   unifiedDelay?: boolean;
   fakeIpFilterExtra?: string[];
   singleSubGroupOrders?: Record<string, string[]>;
+  autoCheckUpdate?: boolean;
+  updateCheckIntervalMins?: number;
 }
 
 export interface Subscription {
@@ -158,6 +161,19 @@ export interface LogEntry {
   time: string;
   level: string;
   message: string;
+}
+
+export interface RouterDiagnosticsLog {
+  systemLogs: LogEntry[];
+  memTotalKb: number;
+  memAvailableKb: number;
+  swapTotalKb: number;
+  swapFreeKb: number;
+  tunIfaceUp: boolean;
+  fw4RulesInstalled: boolean;
+  dnsPort: number;
+  conflicts: string[];
+  conflictHint?: string | null;
 }
 
 export interface ProxyNodeItem {
@@ -270,6 +286,7 @@ export interface AppUpdateInfo {
   downloadUrl?: string | null;
   repoUrl: string;
   message: string;
+  switchedNode?: string | null;
 }
 
 export interface CoreUpdateInfo {
@@ -283,6 +300,7 @@ export interface CoreUpdateInfo {
   downloadUrl?: string | null;
   target: string;
   message: string;
+  switchedNode?: string | null;
 }
 
 export interface DownloadedUpdateResult {

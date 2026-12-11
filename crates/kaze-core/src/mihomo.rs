@@ -17,11 +17,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-const MAX_LOGS: usize = 250;
+const MAX_LOGS: usize = 500;
 
 pub struct MihomoManager {
     child: Arc<Mutex<Option<Child>>>,
     lifecycle_lock: Arc<Mutex<()>>,
+    updater_failover_lock: Arc<Mutex<()>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     last_error: Arc<Mutex<Option<String>>>,
     version: Arc<Mutex<Option<String>>>,
@@ -40,6 +41,7 @@ impl MihomoManager {
         Self {
             child: Arc::new(Mutex::new(None)),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            updater_failover_lock: Arc::new(Mutex::new(())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
             last_error: Arc::new(Mutex::new(None)),
             version: Arc::new(Mutex::new(None)),
@@ -163,6 +165,10 @@ impl MihomoManager {
         self.logs.lock().await.iter().cloned().collect()
     }
 
+    pub async fn lock_updater_failover(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.updater_failover_lock.clone().lock_owned().await
+    }
+
     pub async fn clear_logs(&self) {
         self.logs.lock().await.clear();
     }
@@ -272,6 +278,38 @@ impl MihomoManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+
+        // On OpenWrt routers (often 256MB-1GB RAM), inject conservative Go runtime memory limits
+        // unless explicitly overridden by the user, preventing Mihomo heap growth from triggering OOM.
+        if is_openwrt_runtime() {
+            if let Some(mem_kb) = read_linux_mem_total_kb() {
+                let (default_limit, default_gogc) = openwrt_go_mem_limits(mem_kb);
+                let eff_limit = match std::env::var("GOMEMLIMIT").ok().filter(|v| !v.trim().is_empty()) {
+                    Some(v) => v,
+                    None => {
+                        cmd.env("GOMEMLIMIT", &default_limit);
+                        default_limit
+                    }
+                };
+                let eff_gogc = match std::env::var("GOGC").ok().filter(|v| !v.trim().is_empty()) {
+                    Some(v) => v,
+                    None => {
+                        cmd.env("GOGC", &default_gogc);
+                        default_gogc
+                    }
+                };
+                self.push_log(
+                    "info",
+                    format!(
+                        "OpenWrt 内存保护已启用（总内存 {} MB → GOMEMLIMIT={}, GOGC={}）",
+                        mem_kb / 1024,
+                        eff_limit,
+                        eff_gogc
+                    ),
+                )
+                .await;
+            }
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -1700,6 +1738,8 @@ fn detect_log_level(line: &str) -> String {
         "error".to_string()
     } else if lower.contains("level=warning") || lower.contains("warn") {
         "warn".to_string()
+    } else if lower.contains("level=debug") || lower.contains("[debug]") {
+        "debug".to_string()
     } else {
         "info".to_string()
     }
@@ -1970,10 +2010,55 @@ fn read_process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+fn is_openwrt_runtime() -> bool {
+    std::env::var("KAZE_OPENWRT_MODE")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn read_linux_mem_total_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn openwrt_go_mem_limits(mem_total_kb: u64) -> (String, String) {
+    let mem_mb = mem_total_kb / 1024;
+    let limit_mb = (mem_mb / 4).clamp(64, 384);
+    let gogc = if mem_mb <= 384 {
+        "40"
+    } else if mem_mb <= 1536 {
+        "50"
+    } else {
+        "75"
+    };
+    (format!("{}MiB", limit_mb), gogc.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{AppConfig, Subscription};
+
+    #[test]
+    fn openwrt_go_mem_limits_scale_safely() {
+        assert_eq!(openwrt_go_mem_limits(256 * 1024), ("64MiB".into(), "40".into()));
+        assert_eq!(openwrt_go_mem_limits(512 * 1024), ("128MiB".into(), "50".into()));
+        assert_eq!(openwrt_go_mem_limits(1024 * 1024), ("256MiB".into(), "50".into()));
+        assert_eq!(openwrt_go_mem_limits(4096 * 1024), ("384MiB".into(), "75".into()));
+    }
 
     #[tokio::test]
     async fn real_mihomo_process_lifecycle_and_api_work() {

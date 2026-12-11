@@ -5,8 +5,6 @@
 /* ---------- Stitch Cards ---------- */
 .card {
   background: var(--surface-card);
-  backdrop-filter: var(--surface-blur);
-  -webkit-backdrop-filter: var(--surface-blur);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-sm);
@@ -666,7 +664,10 @@
 .dropdown-trigger:focus-visible,
 .theme-option-card:focus-visible,
 .rule-provider-pill:focus-visible,
-.rule-priority-step:focus-visible {
+.rule-priority-step:focus-visible,
+.embed-tab-btn:focus-visible,
+.topbar-update-pill:focus-visible,
+.logs-filter-pill:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }

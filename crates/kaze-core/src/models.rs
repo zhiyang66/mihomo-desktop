@@ -12,6 +12,9 @@ fn default_log_level() -> String {
 fn default_tun_stack() -> String {
     "mixed".to_string()
 }
+fn default_update_check_interval_mins() -> u64 {
+    60
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +33,10 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     #[serde(default = "default_true")]
     pub auto_close_connections: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default = "default_update_check_interval_mins")]
+    pub update_check_interval_mins: u64,
     pub test_url: String,
     pub theme: String, // "light" | "dark"
     pub bypass_domains: Vec<String>,
@@ -69,6 +76,8 @@ impl Default for AppSettings {
             auto_start_core: true,
             launch_at_login: false,
             auto_close_connections: true,
+            auto_check_update: true,
+            update_check_interval_mins: 60,
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             theme: "light".to_string(),
             bypass_domains: vec![
@@ -892,6 +901,8 @@ pub struct AppUpdateInfo {
     pub download_url: Option<String>,
     pub repo_url: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched_node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -907,6 +918,8 @@ pub struct CoreUpdateInfo {
     pub download_url: Option<String>,
     pub target: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched_node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

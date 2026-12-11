@@ -148,14 +148,14 @@
   --bg: #eef4fc;
   --app-wallpaper: linear-gradient(180deg, rgba(248, 251, 255, 0.16), rgba(242, 247, 255, 0.22)),
     url("../assets/themes/mist.webp");
-  --surface-blur: blur(12px);
+  --surface-blur: none;
   --surface-solid: #ffffff;
-  --surface-bright: rgba(255, 255, 255, 0.76);
-  --surface-card: rgba(255, 255, 255, 0.8);
-  --surface-low: rgba(246, 250, 255, 0.74);
-  --surface-sidebar: rgba(246, 250, 255, 0.2);
-  --surface-topbar: rgba(255, 255, 255, 0.16);
-  --surface-container: rgba(232, 240, 252, 0.76);
+  --surface-bright: rgba(255, 255, 255, 0.8);
+  --surface-card: rgba(255, 255, 255, 0.84);
+  --surface-low: rgba(246, 250, 255, 0.78);
+  --surface-sidebar: rgba(246, 250, 255, 0.22);
+  --surface-topbar: rgba(255, 255, 255, 0.18);
+  --surface-container: rgba(232, 240, 252, 0.78);
   --surface-high: rgba(221, 232, 248, 0.84);
   --surface-highest: rgba(205, 220, 244, 0.9);
   --border: rgba(186, 204, 232, 0.62);
@@ -174,14 +174,14 @@
   --bg: #fdf8f5;
   --app-wallpaper: linear-gradient(180deg, rgba(255, 252, 250, 0.16), rgba(252, 245, 242, 0.22)),
     url("../assets/themes/sakura.webp");
-  --surface-blur: blur(12px);
+  --surface-blur: none;
   --surface-solid: #fffdfd;
-  --surface-bright: rgba(255, 252, 251, 0.78);
-  --surface-card: rgba(255, 253, 252, 0.82);
-  --surface-low: rgba(253, 247, 244, 0.74);
-  --surface-sidebar: rgba(253, 247, 244, 0.2);
-  --surface-topbar: rgba(255, 252, 250, 0.16);
-  --surface-container: rgba(247, 236, 232, 0.76);
+  --surface-bright: rgba(255, 252, 251, 0.82);
+  --surface-card: rgba(255, 253, 252, 0.86);
+  --surface-low: rgba(253, 247, 244, 0.78);
+  --surface-sidebar: rgba(253, 247, 244, 0.22);
+  --surface-topbar: rgba(255, 252, 250, 0.18);
+  --surface-container: rgba(247, 236, 232, 0.78);
   --surface-high: rgba(242, 225, 220, 0.84);
   --surface-highest: rgba(235, 212, 208, 0.9);
   --border: rgba(228, 203, 196, 0.68);
@@ -208,14 +208,14 @@
   --bg: #0a121e;
   --app-wallpaper: linear-gradient(180deg, rgba(10, 18, 30, 0.18), rgba(10, 18, 30, 0.24)),
     url("../assets/themes/aurora.webp");
-  --surface-blur: blur(14px);
+  --surface-blur: none;
   --surface-solid: #111c2e;
-  --surface-bright: rgba(12, 21, 35, 0.74);
-  --surface-card: rgba(14, 24, 40, 0.72);
-  --surface-low: rgba(10, 18, 31, 0.7);
+  --surface-bright: rgba(12, 21, 35, 0.78);
+  --surface-card: rgba(14, 24, 40, 0.78);
+  --surface-low: rgba(10, 18, 31, 0.74);
   --surface-sidebar: rgba(10, 18, 31, 0.2);
   --surface-topbar: rgba(10, 18, 31, 0.16);
-  --surface-container: rgba(21, 34, 55, 0.76);
+  --surface-container: rgba(21, 34, 55, 0.78);
   --surface-high: rgba(30, 46, 72, 0.82);
   --surface-highest: rgba(44, 64, 96, 0.86);
   --border: rgba(125, 162, 196, 0.22);
@@ -237,14 +237,14 @@
   --bg: #0e0d19;
   --app-wallpaper: linear-gradient(180deg, rgba(14, 13, 25, 0.14), rgba(14, 13, 25, 0.2)),
     url("../assets/themes/midnight.webp");
-  --surface-blur: blur(14px);
+  --surface-blur: none;
   --surface-solid: #171529;
-  --surface-bright: rgba(17, 15, 31, 0.74);
-  --surface-card: rgba(21, 19, 38, 0.72);
-  --surface-low: rgba(15, 14, 29, 0.7);
+  --surface-bright: rgba(17, 15, 31, 0.78);
+  --surface-card: rgba(21, 19, 38, 0.78);
+  --surface-low: rgba(15, 14, 29, 0.74);
   --surface-sidebar: rgba(14, 13, 25, 0.2);
   --surface-topbar: rgba(14, 13, 25, 0.16);
-  --surface-container: rgba(31, 27, 54, 0.76);
+  --surface-container: rgba(31, 27, 54, 0.78);
   --surface-high: rgba(44, 38, 74, 0.82);
   --surface-highest: rgba(58, 51, 94, 0.86);
   --border: rgba(167, 139, 250, 0.22);
@@ -341,17 +341,7 @@ code,
   background-clip: content-box;
 }
 
-/* Keyframes (exact Stitch motion spec) */
-@keyframes status-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.45);
-  }
-  50% {
-    box-shadow: 0 0 0 5px rgba(5, 150, 105, 0);
-  }
-}
-
+/* Keyframes (exact Stitch motion spec — no infinite idle repaint loops) */
 @keyframes panel-enter {
   from {
     opacity: 0;
@@ -388,13 +378,11 @@ code,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .status-dot,
   .workspace-inner > section,
   .modal-card,
   .group-help-popover,
   .toast,
-  .is-spinning,
-  .world-pin-pulse {
+  .is-spinning {
     animation: none !important;
   }
   *,

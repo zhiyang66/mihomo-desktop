@@ -369,6 +369,7 @@ const LAN_LOCAL_DIRECT_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,local,DIRECT",
     "DOMAIN-SUFFIX,lan,DIRECT",
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
     "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
     "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
@@ -466,7 +467,8 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig, openwrt_mode: bool) 
 
     let mut profile = Mapping::new();
     insert(&mut profile, "store-selected", y_bool(true));
-    insert(&mut profile, "store-fake-ip", y_bool(true));
+    // Avoid BoltDB cache.db bloat & flash wear on OpenWrt routers (Fake-IP still works in RAM)
+    insert(&mut profile, "store-fake-ip", y_bool(!openwrt_mode));
     insert(root, "profile", Value::Mapping(profile));
 
     // DNS configuration (universal across arbitrary subscriptions, supports subscription hosts & Fake-IP)
@@ -601,22 +603,27 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig, openwrt_mode: bool) 
     insert(&mut tun, "auto-route", y_bool(true));
     insert(&mut tun, "auto-detect-interface", y_bool(true));
     if openwrt_mode {
-        // Keep strict-route disabled & exclude LAN/RFC1918/multicast CIDRs so router management,
-        // LAN-to-LAN traffic, and single-arm side-router topologies stay reachable while Fake-IP
-        // (198.18.0.0/16) and public internet traffic route cleanly into kaze-tun.
+        // Keep strict-route disabled & exclude LAN/RFC1918/loopback/Tailscale(CGNAT)/multicast CIDRs
+        // so router management, LAN-to-LAN traffic, Tailscale/WireGuard tunnels, and single-arm
+        // side-router topologies stay reachable while Fake-IP (198.18.0.0/16) and public internet
+        // traffic route cleanly into kaze-tun.
         insert(&mut tun, "strict-route", y_bool(false));
         insert(
             &mut tun,
             "route-exclude-address",
             y_seq(vec![
+                y_str("127.0.0.0/8"),
+                y_str("100.64.0.0/10"),
                 y_str("192.168.0.0/16"),
                 y_str("10.0.0.0/8"),
                 y_str("172.16.0.0/12"),
                 y_str("169.254.0.0/16"),
                 y_str("224.0.0.0/4"),
                 y_str("255.255.255.255/32"),
+                y_str("::1/128"),
                 y_str("fc00::/7"),
                 y_str("fe80::/10"),
+                y_str("ff00::/8"),
             ]),
         );
     }

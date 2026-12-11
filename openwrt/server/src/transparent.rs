@@ -12,6 +12,228 @@ const FW4_FORWARD_PATH: &str = "/usr/share/nftables.d/chain-pre/forward/99-mio.n
 const FW4_INPUT_PATH: &str = "/usr/share/nftables.d/chain-pre/input/99-mio.nft";
 const FW4_DNS_PATH: &str = "/usr/share/nftables.d/table-post/99-mio-dns.nft";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyConflict {
+    pub name: String,
+    pub pid: u32,
+    pub stop_hint: String,
+}
+
+fn classify_conflicting_process(
+    pid: u32,
+    comm: &str,
+    cmdline: &str,
+    own_runtime_dir: Option<&str>,
+) -> Option<ProxyConflict> {
+    let comm_l = comm.trim().to_ascii_lowercase();
+    let cmd_trimmed = cmdline.trim();
+    if cmd_trimmed.is_empty() {
+        // Skip kernel threads and zombie processes
+        return None;
+    }
+    let cmd_l = cmd_trimmed.to_ascii_lowercase();
+
+    // Never flag Mio itself or our own Mihomo child bound to our runtime directory
+    if comm_l == "kaze-openwrt" || comm_l == "kaze" {
+        return None;
+    }
+    if let Some(rt) = own_runtime_dir.filter(|s| !s.is_empty()) {
+        if cmd_trimmed.contains(rt) {
+            return None;
+        }
+    }
+
+    // Ignore transient `mihomo -v` / `mihomo -t` probe commands (e.g. Mio version check)
+    if comm_l.starts_with("mihomo") {
+        let mut args = cmd_trimmed.split_whitespace().skip(1);
+        let first = args.next();
+        let second = args.next();
+        if matches!(first, Some("-v") | Some("-V") | Some("--version")) && second.is_none() {
+            return None;
+        }
+        if first == Some("-t") {
+            return None;
+        }
+    }
+
+    // 1. OpenClash (watchdog — direct or shell-invoked — or core binaries)
+    let is_clash_core_comm = matches!(
+        comm_l.as_str(),
+        "clash" | "clash_meta" | "clash_tun" | "clash_game" | "mihomo"
+    );
+    if comm_l.starts_with("openclash")
+        || (matches!(comm_l.as_str(), "sh" | "ash" | "bash")
+            && cmd_l.contains("openclash_watchdog"))
+        || (is_clash_core_comm && cmd_l.contains("openclash"))
+    {
+        return Some(ProxyConflict {
+            name: "OpenClash".to_string(),
+            pid,
+            stop_hint: "/etc/init.d/openclash stop && /etc/init.d/openclash disable".to_string(),
+        });
+    }
+
+    // 2. ShellCrash / Nikki / Momo / standalone Clash core
+    if comm_l == "crashcore"
+        || ((is_clash_core_comm || comm_l.starts_with("mihomo") || comm_l == "sing-box")
+            && cmd_l.contains("shellcrash"))
+    {
+        return Some(ProxyConflict {
+            name: "ShellCrash".to_string(),
+            pid,
+            stop_hint: "/etc/init.d/shellcrash stop".to_string(),
+        });
+    }
+    if comm_l == "nikki" || (comm_l.starts_with("mihomo") && cmd_l.contains("/nikki")) {
+        return Some(ProxyConflict {
+            name: "Nikki".to_string(),
+            pid,
+            stop_hint: "/etc/init.d/nikki stop && /etc/init.d/nikki disable".to_string(),
+        });
+    }
+    if matches!(
+        comm_l.as_str(),
+        "clash" | "clash_meta" | "clash_tun" | "clash_game"
+    ) {
+        return Some(ProxyConflict {
+            name: "OpenClash / Clash".to_string(),
+            pid,
+            stop_hint: "/etc/init.d/openclash stop && /etc/init.d/openclash disable".to_string(),
+        });
+    }
+    if comm_l.starts_with("mihomo") {
+        return Some(ProxyConflict {
+            name: "其他 Mihomo 透明代理".to_string(),
+            pid,
+            stop_hint: format!("kill {}", pid),
+        });
+    }
+
+    // 3. PassWall / PassWall2 / HomeProxy / Momo / SSR+ active proxy cores
+    if matches!(
+        comm_l.as_str(),
+        "xray"
+            | "sing-box"
+            | "v2ray"
+            | "ss-redir"
+            | "ssr-redir"
+            | "sslocal"
+            | "hysteria"
+            | "tuic-client"
+            | "trojan-plus"
+    ) {
+        if cmd_l.contains("passwall2") {
+            return Some(ProxyConflict {
+                name: "PassWall2".to_string(),
+                pid,
+                stop_hint: "/etc/init.d/passwall2 stop && /etc/init.d/passwall2 disable".to_string(),
+            });
+        }
+        if cmd_l.contains("passwall") {
+            return Some(ProxyConflict {
+                name: "PassWall".to_string(),
+                pid,
+                stop_hint: "/etc/init.d/passwall stop && /etc/init.d/passwall disable".to_string(),
+            });
+        }
+        if cmd_l.contains("homeproxy") {
+            return Some(ProxyConflict {
+                name: "HomeProxy".to_string(),
+                pid,
+                stop_hint: "/etc/init.d/homeproxy stop && /etc/init.d/homeproxy disable".to_string(),
+            });
+        }
+        if cmd_l.contains("/momo") || cmd_l.contains("momo.json") {
+            return Some(ProxyConflict {
+                name: "Momo".to_string(),
+                pid,
+                stop_hint: "/etc/init.d/momo stop && /etc/init.d/momo disable".to_string(),
+            });
+        }
+        if matches!(comm_l.as_str(), "ss-redir" | "ssr-redir") || cmd_l.contains("shadowsocksr") {
+            return Some(ProxyConflict {
+                name: "SSR Plus+".to_string(),
+                pid,
+                stop_hint: "/etc/init.d/shadowsocksr stop && /etc/init.d/shadowsocksr disable"
+                    .to_string(),
+            });
+        }
+    }
+
+    // 4. dae / daed eBPF transparent proxy
+    if comm_l == "dae" || comm_l == "daed" {
+        return Some(ProxyConflict {
+            name: "dae / daed".to_string(),
+            pid,
+            stop_hint: "/etc/init.d/dae stop && /etc/init.d/dae disable".to_string(),
+        });
+    }
+
+    None
+}
+
+/// Scans `/proc` for active competing transparent proxy services (e.g. OpenClash, PassWall,
+/// HomeProxy, SSR+, dae) that would collide with Mio's TUN/Fake-IP/fw4 rules and cause
+/// packet loops, OOM kills, or router hangs.
+pub fn detect_conflicting_proxies(own_runtime_dir: &Path) -> Vec<ProxyConflict> {
+    let mut found: Vec<ProxyConflict> = Vec::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let own_pid = std::process::id();
+    let rt_str = own_runtime_dir.to_string_lossy().to_string();
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(comm) = fs::read_to_string(p.join("comm")) else {
+            continue;
+        };
+        let cmdline = fs::read(p.join("cmdline"))
+            .map(|bytes| {
+                bytes
+                    .split(|&b| b == 0)
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| String::from_utf8_lossy(seg).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+
+        if let Some(conflict) =
+            classify_conflicting_process(pid, &comm, &cmdline, Some(rt_str.as_str()))
+        {
+            if seen_names.insert(conflict.name.clone()) {
+                found.push(conflict);
+            }
+        }
+    }
+    found
+}
+
+pub fn format_conflict_error(conflicts: &[ProxyConflict]) -> (String, Option<String>) {
+    let labels = conflicts
+        .iter()
+        .map(|c| format!("{} (PID {})", c.name, c.pid))
+        .collect::<Vec<_>>()
+        .join("、");
+    let hint = conflicts.first().map(|c| c.stop_hint.clone());
+    (
+        format!(
+            "检测到冲突的透明代理正在运行：{}。同时运行多个透明代理会造成流量回环、内存耗尽并导致路由器卡死或重启，请先停用冲突插件后再开启 Mio 透明代理",
+            labels
+        ),
+        hint,
+    )
+}
+
 pub fn is_openwrt_router() -> bool {
     Path::new("/etc/openwrt_release").exists()
 }
@@ -179,14 +401,16 @@ pub fn render_dns_hijack_nft(
     }
 
     if !wan_excludes.is_empty() {
-        // Main router: excluding lo, kaze-tun, pppoe-* and WAN interfaces safely captures all
-        // LAN/VLAN IPv4 + IPv6 (including ISP GUA PD) DNS traffic without an open WAN resolver.
+        // Main router: excluding lo, kaze-tun, pppoe-*, tailscale* and WAN interfaces safely captures all
+        // LAN/VLAN IPv4 + IPv6 (including ISP GUA PD) DNS traffic without an open WAN resolver or
+        // hijacking Tailscale MagicDNS.
         format!(
             "# Managed by Mio OpenWrt transparent proxy — removed automatically on stop/disable\n\
              chain mio_dns_hijack {{\n\
              \ttype nat hook prerouting priority dstnat - 1; policy accept;\n\
              \tiifname {{ {skips} }} return\n\
              \tiifname \"pppoe-*\" return\n\
+             \tiifname \"tailscale*\" return\n\
              \tudp dport 53 counter redirect to :{port} comment \"Mio DNS hijack UDP\"\n\
              \ttcp dport 53 counter redirect to :{port} comment \"Mio DNS hijack TCP\"\n\
              }}\n",
@@ -203,6 +427,7 @@ pub fn render_dns_hijack_nft(
              \ttype nat hook prerouting priority dstnat - 1; policy accept;\n\
              \tiifname {{ {skips} }} return\n\
              \tiifname \"pppoe-*\" return\n\
+             \tiifname \"tailscale*\" return\n\
              \tiifname {lan} udp dport 53 counter redirect to :{port} comment \"Mio DNS hijack LAN UDP\"\n\
              \tiifname {lan} tcp dport 53 counter redirect to :{port} comment \"Mio DNS hijack LAN TCP\"\n\
              }}\n",
@@ -218,6 +443,7 @@ pub fn render_dns_hijack_nft(
              \ttype nat hook prerouting priority dstnat - 1; policy accept;\n\
              \tiifname {{ {skips} }} return\n\
              \tiifname \"pppoe-*\" return\n\
+             \tiifname \"tailscale*\" return\n\
              \tip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 }} udp dport 53 counter redirect to :{port} comment \"Mio DNS hijack v4 UDP\"\n\
              \tip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 }} tcp dport 53 counter redirect to :{port} comment \"Mio DNS hijack v4 TCP\"\n\
              \tip6 saddr {{ fc00::/7, fe80::/10 }} udp dport 53 counter redirect to :{port} comment \"Mio DNS hijack v6 UDP\"\n\
@@ -266,8 +492,25 @@ fn remove_dropin_files() -> bool {
     removed_any
 }
 
-fn tune_kernel_forwarding() {
+fn relax_strict_rp_filter(path: &str) {
+    if let Ok(val) = fs::read_to_string(path) {
+        if val.trim() == "1" {
+            let _ = fs::write(path, "2\n");
+        }
+    }
+}
+
+fn tune_kernel_forwarding(lan_ifaces: &[String]) {
     let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+    // Linux effective rp_filter is max(all, iface); relax strict rp_filter=1 to loose mode (2)
+    // on both `all` and active LAN interfaces so single-arm side-router & TUN policy routing
+    // packets are never dropped on reverse-path checks.
+    relax_strict_rp_filter("/proc/sys/net/ipv4/conf/all/rp_filter");
+    for iface in lan_ifaces {
+        if is_safe_iface_name(iface) {
+            relax_strict_rp_filter(&format!("/proc/sys/net/ipv4/conf/{}/rp_filter", iface));
+        }
+    }
     let rp = format!("/proc/sys/net/ipv4/conf/{}/rp_filter", TUN_DEVICE_NAME);
     if Path::new(&rp).exists() {
         let _ = fs::write(rp, "0\n");
@@ -283,6 +526,11 @@ pub fn apply(cfg: &AppConfig) -> Result<Option<String>> {
     if !cfg.settings.enable_tun {
         teardown()?;
         return Ok(None);
+    }
+    let conflicts = detect_conflicting_proxies(&kaze_core::store::runtime_dir());
+    if !conflicts.is_empty() {
+        let (msg, _) = format_conflict_error(&conflicts);
+        return Err(anyhow!(msg));
     }
     if !has_fw4() {
         return Err(anyhow!(
@@ -315,7 +563,7 @@ pub fn apply(cfg: &AppConfig) -> Result<Option<String>> {
         return Err(err);
     }
 
-    tune_kernel_forwarding();
+    tune_kernel_forwarding(&lan_ifaces);
 
     let topo = if wan_excludes.is_empty() {
         "旁路由/单臂模式".to_string()
@@ -388,5 +636,79 @@ br-lan\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         let fallback_dns = render_dns_hijack_nft(1053, &[], &[]);
         assert!(fallback_dns.contains("192.168.0.0/16"));
         assert!(fallback_dns.contains("fc00::/7"));
+        assert!(main_dns.contains("iifname \"tailscale*\" return"));
+    }
+
+    #[test]
+    fn detects_competing_transparent_proxies_without_self_false_positives() {
+        let own_rt = Some("/etc/kaze/runtime");
+
+        // Mio's own processes must never be flagged
+        assert!(classify_conflicting_process(100, "kaze-openwrt", "/usr/bin/kaze-openwrt", own_rt).is_none());
+        assert!(classify_conflicting_process(
+            101,
+            "mihomo-x86_64-u",
+            "/etc/kaze/bin/mihomo-x86_64-unknown-linux-gnu -d /etc/kaze/runtime -f /etc/kaze/runtime/config.yaml",
+            own_rt
+        )
+        .is_none());
+
+        // OpenClash core & watchdog must be caught
+        let oc = classify_conflicting_process(
+            9566,
+            "clash",
+            "/etc/openclash/core/clash_meta -d /etc/openclash -f /etc/openclash/config/sub.yaml",
+            own_rt,
+        )
+        .expect("should detect OpenClash clash");
+        assert_eq!(oc.name, "OpenClash");
+        assert!(oc.stop_hint.contains("openclash stop"));
+
+        let oc_watch = classify_conflicting_process(
+            9574,
+            "openclash_watch",
+            "/bin/sh /usr/share/openclash/openclash_watchdog.sh",
+            own_rt,
+        )
+        .expect("should detect openclash_watch");
+        assert_eq!(oc_watch.name, "OpenClash");
+
+        // PassWall / HomeProxy / dae must be caught; unrelated haproxy/frpc/tailscaled ignored
+        let pw = classify_conflicting_process(
+            2001,
+            "xray",
+            "/usr/bin/xray run -c /tmp/etc/passwall/TCP_UDP_SOCKS.json",
+            own_rt,
+        )
+        .expect("should detect PassWall");
+        assert_eq!(pw.name, "PassWall");
+
+        let hp = classify_conflicting_process(
+            2002,
+            "sing-box",
+            "/usr/bin/sing-box run -c /var/run/homeproxy/sing-box-c.json",
+            own_rt,
+        )
+        .expect("should detect HomeProxy");
+        assert_eq!(hp.name, "HomeProxy");
+
+        assert!(classify_conflicting_process(3001, "haproxy", "/usr/sbin/haproxy -f /etc/haproxy.cfg", own_rt).is_none());
+        assert!(classify_conflicting_process(3002, "tailscaled", "/usr/sbin/tailscaled", own_rt).is_none());
+        assert!(classify_conflicting_process(3003, "frpc", "/usr/bin/frpc -c /etc/frp/frpc.ini", own_rt).is_none());
+        // Zombie / transient probe / unrelated grep mentioning shellcrash must NOT trigger false positive
+        assert!(classify_conflicting_process(3004, "clash", "", own_rt).is_none());
+        assert!(classify_conflicting_process(3005, "mihomo", "/etc/kaze/bin/mihomo -v", own_rt).is_none());
+        assert!(classify_conflicting_process(3006, "grep", "grep -i shellcrash /var/log/messages", own_rt).is_none());
+        // Shell-invoked OpenClash watchdog and clash_tun core must be caught
+        assert_eq!(
+            classify_conflicting_process(3007, "sh", "/bin/sh /usr/share/openclash/openclash_watchdog.sh", own_rt)
+                .map(|c| c.name),
+            Some("OpenClash".to_string())
+        );
+        assert_eq!(
+            classify_conflicting_process(3008, "clash_tun", "/etc/openclash/core/clash_tun -d /etc/openclash", own_rt)
+                .map(|c| c.name),
+            Some("OpenClash".to_string())
+        );
     }
 }

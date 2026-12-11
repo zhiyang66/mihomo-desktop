@@ -1,7 +1,7 @@
 mod devices;
 mod transparent;
 
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -113,6 +113,18 @@ pub fn check_openwrt_tun_permission(binary: Option<&Path>) -> TunPermissionInfo 
             message: "未检测到 OpenWrt firewall4 (fw4)，透明代理需要 OpenWrt 22.03+（仍可使用局域网代理端口）".to_string(),
             hint_command: Some("opkg update && opkg install firewall4".to_string()),
         };
+    }
+    if transparent::is_openwrt_router() {
+        let conflicts = transparent::detect_conflicting_proxies(&store::runtime_dir());
+        if !conflicts.is_empty() {
+            let (message, hint_command) = transparent::format_conflict_error(&conflicts);
+            return TunPermissionInfo {
+                ready: false,
+                platform: "openwrt".to_string(),
+                message,
+                hint_command,
+            };
+        }
     }
     if is_effective_root() {
         let dns_port = transparent::active_dns_port();
@@ -333,6 +345,13 @@ async fn get_state(State(state): State<ServerState>) -> ApiResult<AppStateSnapsh
 
 async fn start_core(State(state): State<ServerState>) -> ApiResult<AppStateSnapshot> {
     let cfg = state.service.config_clone().await;
+    if cfg.settings.enable_tun {
+        let bin = MihomoManager::find_binary();
+        let perm = check_openwrt_tun_permission(bin.as_deref());
+        if !perm.ready {
+            return Err(err_resp(StatusCode::BAD_REQUEST, perm.message));
+        }
+    }
     state
         .service
         .core
@@ -340,10 +359,14 @@ async fn start_core(State(state): State<ServerState>) -> ApiResult<AppStateSnaps
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Err(e) = sync_router_transparent(&state.service.core, &cfg).await {
+        let _ = transparent::teardown();
+        if cfg.settings.enable_tun {
+            let _ = state.service.core.stop().await;
+        }
         state
             .service
             .core
-            .push_log("error", format!("应用 OpenWrt 透明代理规则失败: {}", e))
+            .push_log("error", format!("应用 OpenWrt 透明代理规则失败，已中止启动以防断网: {}", e))
             .await;
         return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
@@ -369,6 +392,13 @@ async fn stop_core(State(state): State<ServerState>) -> ApiResult<AppStateSnapsh
 
 async fn restart_core(State(state): State<ServerState>) -> ApiResult<AppStateSnapshot> {
     let cfg = state.service.config_clone().await;
+    if cfg.settings.enable_tun {
+        let bin = MihomoManager::find_binary();
+        let perm = check_openwrt_tun_permission(bin.as_deref());
+        if !perm.ready {
+            return Err(err_resp(StatusCode::BAD_REQUEST, perm.message));
+        }
+    }
     if !cfg.settings.enable_tun {
         let _ = transparent::teardown();
     }
@@ -379,10 +409,14 @@ async fn restart_core(State(state): State<ServerState>) -> ApiResult<AppStateSna
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Err(e) = sync_router_transparent(&state.service.core, &cfg).await {
+        let _ = transparent::teardown();
+        if cfg.settings.enable_tun {
+            let _ = state.service.core.stop().await;
+        }
         state
             .service
             .core
-            .push_log("error", format!("重建 OpenWrt 透明代理规则失败: {}", e))
+            .push_log("error", format!("重建 OpenWrt 透明代理规则失败，已中止内核以防断网: {}", e))
             .await;
         return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
@@ -392,7 +426,18 @@ async fn restart_core(State(state): State<ServerState>) -> ApiResult<AppStateSna
 async fn clear_cache(State(state): State<ServerState>) -> ApiResult<AppStateSnapshot> {
     let _ = transparent::teardown();
     let cfg = state.service.clear_cache_core().await.map_err(svc_err)?;
-    let _ = sync_router_transparent(&state.service.core, &cfg).await;
+    if let Err(e) = sync_router_transparent(&state.service.core, &cfg).await {
+        let _ = transparent::teardown();
+        if cfg.settings.enable_tun {
+            let _ = state.service.core.stop().await;
+        }
+        state
+            .service
+            .core
+            .push_log("error", format!("清理缓存后重建透明代理规则失败: {}", e))
+            .await;
+        return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
     Ok(Json(snapshot(&state).await))
 }
 
@@ -949,6 +994,221 @@ async fn clear_logs(State(state): State<ServerState>) -> Json<serde_json::Value>
     Json(serde_json::json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+struct RouterLogsQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RouterDiagnosticsLog {
+    system_logs: Vec<LogEntry>,
+    mem_total_kb: u64,
+    mem_available_kb: u64,
+    swap_total_kb: u64,
+    swap_free_kb: u64,
+    tun_iface_up: bool,
+    fw4_rules_installed: bool,
+    dns_port: u16,
+    conflicts: Vec<String>,
+    conflict_hint: Option<String>,
+}
+
+fn parse_proc_meminfo(raw: &str) -> (u64, u64, u64, u64) {
+    let mut mem_total = 0u64;
+    let mut mem_avail = 0u64;
+    let mut mem_free = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "MemTotal:" => mem_total = val,
+            "MemAvailable:" => mem_avail = val,
+            "MemFree:" => mem_free = val,
+            "SwapTotal:" => swap_total = val,
+            "SwapFree:" => swap_free = val,
+            _ => {}
+        }
+    }
+    if mem_avail == 0 {
+        mem_avail = mem_free;
+    }
+    (mem_total, mem_avail, swap_total, swap_free)
+}
+
+fn detect_sys_log_level(line: &str) -> &'static str {
+    let l = line.to_ascii_lowercase();
+    if l.contains(".err")
+        || l.contains(".crit")
+        || l.contains("out of memory")
+        || l.contains("oom-kill")
+        || l.contains("fatal")
+        || l.contains("error")
+        || l.contains("failed")
+    {
+        "error"
+    } else if l.contains(".warn") || l.contains("warn") || l.contains("timeout") {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+fn parse_logread_lines(raw: &str, scope_all: bool) -> Vec<LogEntry> {
+    let keywords = [
+        "kaze",
+        "mihomo",
+        "mio ",
+        "mio:",
+        "/mio",
+        "fw4",
+        "nftables",
+        "oom-kill",
+        "out of memory",
+        "openclash",
+        "clash",
+        "passwall",
+        "homeproxy",
+        "dnsmasq",
+        "kaze-tun",
+        "orphaned sockets",
+    ];
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !scope_all {
+            let lower = trimmed.to_ascii_lowercase();
+            if !keywords.iter().any(|kw| lower.contains(kw)) {
+                continue;
+            }
+        }
+        // Extract HH:MM:SS timestamp from standard syslog/logread prefix if present
+        let time = trimmed
+            .split_whitespace()
+            .find(|tok| {
+                tok.len() == 8
+                    && tok.as_bytes()[2] == b':'
+                    && tok.as_bytes()[5] == b':'
+                    && tok.bytes().enumerate().all(|(i, b)| i == 2 || i == 5 || b.is_ascii_digit())
+            })
+            .unwrap_or("--:--:--")
+            .to_string();
+        out.push(LogEntry {
+            time,
+            level: detect_sys_log_level(trimmed).to_string(),
+            message: trimmed.to_string(),
+        });
+    }
+    if out.len() > 250 {
+        let skip = out.len() - 250;
+        out.drain(0..skip);
+    }
+    out
+}
+
+async fn read_logread_with_timeout(scope_all: bool) -> Vec<LogEntry> {
+    let bin = if Path::new("/sbin/logread").exists() {
+        "/sbin/logread"
+    } else if Path::new("/usr/sbin/logread").exists() {
+        "/usr/sbin/logread"
+    } else {
+        "logread"
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["-l", "300"]).kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_logread_lines(&text, scope_all)
+        }
+        _ => Vec::new(),
+    }
+}
+
+async fn get_router_logs(
+    Query(q): Query<RouterLogsQuery>,
+) -> Json<RouterDiagnosticsLog> {
+    let scope_all = q.scope.as_deref() == Some("all");
+    let diag_fut = tokio::task::spawn_blocking(move || {
+        let mem_raw = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let (mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb) =
+            parse_proc_meminfo(&mem_raw);
+        let tun_iface_up = Path::new("/sys/class/net")
+            .join(transparent::TUN_DEVICE_NAME)
+            .exists();
+        let fw4_rules_installed = transparent::is_rules_installed();
+        let dns_port = transparent::active_dns_port();
+
+        let conflicts_raw = if transparent::is_openwrt_router() {
+            transparent::detect_conflicting_proxies(&store::runtime_dir())
+        } else {
+            Vec::new()
+        };
+        let conflict_hint = conflicts_raw.first().map(|c| c.stop_hint.clone());
+        let conflicts = conflicts_raw
+            .into_iter()
+            .map(|c| format!("{} (PID {})", c.name, c.pid))
+            .collect();
+
+        (
+            mem_total_kb,
+            mem_available_kb,
+            swap_total_kb,
+            swap_free_kb,
+            tun_iface_up,
+            fw4_rules_installed,
+            dns_port,
+            conflicts,
+            conflict_hint,
+        )
+    });
+
+    let (diag_res, system_logs) = tokio::join!(diag_fut, read_logread_with_timeout(scope_all));
+    let (
+        mem_total_kb,
+        mem_available_kb,
+        swap_total_kb,
+        swap_free_kb,
+        tun_iface_up,
+        fw4_rules_installed,
+        dns_port,
+        conflicts,
+        conflict_hint,
+    ) = diag_res.unwrap_or((
+        0,
+        0,
+        0,
+        0,
+        false,
+        false,
+        transparent::DEFAULT_DNS_PORT,
+        Vec::new(),
+        None,
+    ));
+
+    Json(RouterDiagnosticsLog {
+        system_logs,
+        mem_total_kb,
+        mem_available_kb,
+        swap_total_kb,
+        swap_free_kb,
+        tun_iface_up,
+        fw4_rules_installed,
+        dns_port,
+        conflicts,
+        conflict_hint,
+    })
+}
+
 async fn get_generated_yaml(State(state): State<ServerState>) -> ApiResult<serde_json::Value> {
     let yaml = state.service.get_generated_yaml().await.map_err(svc_err)?;
     Ok(Json(serde_json::json!({ "yaml": yaml })))
@@ -986,7 +1246,16 @@ async fn upgrade_mihomo_core(State(state): State<ServerState>) -> ApiResult<Core
     if tun_needs_regrant {
         let _ = transparent::teardown();
     } else if cfg.settings.enable_tun {
-        let _ = sync_router_transparent(&state.service.core, &cfg).await;
+        if let Err(e) = sync_router_transparent(&state.service.core, &cfg).await {
+            let _ = transparent::teardown();
+            let _ = state.service.core.stop().await;
+            state
+                .service
+                .core
+                .push_log("error", format!("升级内核后应用透明代理规则失败，已中止内核以防断网: {}", e))
+                .await;
+            return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
     }
 
     Ok(Json(CoreUpgradeResult {
@@ -1094,6 +1363,7 @@ fn build_router(state: ServerState) -> Router {
         .route("/connections", delete(close_all_connections))
         .route("/logs", get(get_logs))
         .route("/logs", delete(clear_logs))
+        .route("/router-logs", get(get_router_logs))
         .route("/generated-yaml", get(get_generated_yaml))
         .route("/updates/app", get(check_app_update))
         .route("/updates/core", get(check_core_update))
@@ -1212,18 +1482,11 @@ async fn main() -> anyhow::Result<()> {
 
     let mut initial_cfg = store::load_config().unwrap_or_default();
     if transparent::is_openwrt_router() && initial_cfg.subscriptions.is_empty() {
-        let mut changed = false;
+        // Fresh OpenWrt install: enable LAN proxy port access by default, but NEVER auto-enable
+        // TUN transparent proxy / DNS hijack before subscriptions are added or while another
+        // router proxy (e.g. OpenClash/PassWall) may still be running.
         if !initial_cfg.settings.allow_lan {
             initial_cfg.settings.allow_lan = true;
-            changed = true;
-        }
-        if !initial_cfg.settings.enable_tun
-            && check_openwrt_tun_permission(MihomoManager::find_binary().as_deref()).ready
-        {
-            initial_cfg.settings.enable_tun = true;
-            changed = true;
-        }
-        if changed {
             let _ = store::save_config(&initial_cfg);
         }
     }
@@ -1262,16 +1525,23 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             let mut boot_cfg = boot_cfg_arc.lock().await.clone();
             if let Some(bin) = MihomoManager::find_binary() {
-                if boot_cfg.settings.enable_tun && !check_openwrt_tun_permission(Some(&bin)).ready {
-                    boot_cfg.settings.enable_tun = false;
-                    {
-                        let mut g = boot_cfg_arc.lock().await;
-                        g.settings.enable_tun = false;
-                        let _ = store::save_config(&g);
+                if boot_cfg.settings.enable_tun {
+                    let perm = check_openwrt_tun_permission(Some(&bin));
+                    if !perm.ready {
+                        let _ = transparent::teardown();
+                        boot_cfg.settings.enable_tun = false;
+                        {
+                            let mut g = boot_cfg_arc.lock().await;
+                            g.settings.enable_tun = false;
+                            let _ = store::save_config(&g);
+                        }
+                        boot_core
+                            .push_log(
+                                "warn",
+                                format!("启动保护：已自动关闭透明代理回退至普通模式 — {}", perm.message),
+                            )
+                            .await;
                     }
-                    boot_core
-                        .push_log("warn", "当前环境未具备 TUN 权限，已自动回退为非 TUN 模式启动")
-                        .await;
                 }
                 if let Err(e) = boot_core.start(&boot_cfg).await {
                     let _ = transparent::teardown();
@@ -1280,9 +1550,28 @@ async fn main() -> anyhow::Result<()> {
                         .await;
                 } else if let Err(e) = sync_router_transparent(&boot_core, &boot_cfg).await {
                     let _ = transparent::teardown();
-                    boot_core
-                        .push_log("error", format!("应用 OpenWrt 透明代理规则失败: {}", e))
-                        .await;
+                    if boot_cfg.settings.enable_tun {
+                        boot_cfg.settings.enable_tun = false;
+                        {
+                            let mut g = boot_cfg_arc.lock().await;
+                            g.settings.enable_tun = false;
+                            let _ = store::save_config(&g);
+                        }
+                        let _ = boot_core.restart(&boot_cfg).await;
+                        boot_core
+                            .push_log(
+                                "error",
+                                format!(
+                                    "应用 OpenWrt 透明代理规则失败，已自动回退普通模式重启内核防止断网: {}",
+                                    e
+                                ),
+                            )
+                            .await;
+                    } else {
+                        boot_core
+                            .push_log("error", format!("同步 OpenWrt 透明代理状态失败: {}", e))
+                            .await;
+                    }
                 }
             } else {
                 let _ = transparent::teardown();
@@ -1344,6 +1633,25 @@ mod tests {
         assert!(constant_time_eq("secret123", "secret123"));
         assert!(!constant_time_eq("secret123", "secret124"));
         assert!(!constant_time_eq("short", "longer-string"));
+    }
+
+    #[test]
+    fn parses_meminfo_and_logread_correctly() {
+        let mem = "MemTotal:       1048576 kB\nMemFree:         200000 kB\nMemAvailable:    512000 kB\nSwapTotal:       332796 kB\nSwapFree:        300000 kB\n";
+        assert_eq!(parse_proc_meminfo(mem), (1048576, 512000, 332796, 300000));
+
+        let raw = "\
+Fri Dec 11 13:25:05 2026 daemon.info kaze-openwrt[30757]: Mio OpenWrt Web UI started\n\
+Fri Dec 11 13:25:06 2026 daemon.info crond[7032]: unrelated heartbeat\n\
+Fri Dec 11 13:31:33 2026 kern.err kernel: Out of memory: Killed process 9566 (clash)\n";
+        let filtered = parse_logread_lines(raw, false);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].time, "13:25:05");
+        assert_eq!(filtered[0].level, "info");
+        assert_eq!(filtered[1].level, "error");
+
+        let all = parse_logread_lines(raw, true);
+        assert_eq!(all.len(), 3);
     }
 
     #[tokio::test]

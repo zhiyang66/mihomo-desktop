@@ -1,5 +1,8 @@
 use crate::mihomo::MihomoManager;
-use crate::models::{AppConfig, AppUpdateInfo, CoreUpdateInfo, DownloadedUpdateResult};
+use crate::models::{
+    AppConfig, AppUpdateInfo, CoreUpdateInfo, DownloadedUpdateResult, ProxyGroupItem,
+    ProxyNodeItem,
+};
 use crate::store;
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
@@ -54,6 +57,26 @@ fn build_http_client(local_proxy_port: Option<u16>, timeout_secs: u64) -> Result
     builder.build().context("初始化更新 HTTP 客户端失败")
 }
 
+async fn try_http_get_once(
+    proxy_port: Option<u16>,
+    url: &str,
+    timeout_secs: u64,
+    accept: &str,
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>, String)> {
+    let client = build_http_client(proxy_port, timeout_secs)?;
+    let resp = client
+        .get(url)
+        .header("Accept", accept)
+        .send()
+        .await
+        .with_context(|| format!("请求失败: {}", url))?;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let final_url = resp.url().to_string();
+    let bytes = resp.bytes().await.context("读取响应内容失败")?.to_vec();
+    Ok((status, headers, bytes, final_url))
+}
+
 async fn get_response_with_fallback(
     cfg: &AppConfig,
     core_running: bool,
@@ -61,32 +84,17 @@ async fn get_response_with_fallback(
     timeout_secs: u64,
     accept: &str,
 ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>, String)> {
-    let try_once = |proxy_port: Option<u16>| async move {
-        let client = build_http_client(proxy_port, timeout_secs)?;
-        let resp = client
-            .get(url)
-            .header("Accept", accept)
-            .send()
-            .await
-            .with_context(|| format!("请求失败: {}", url))?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let final_url = resp.url().to_string();
-        let bytes = resp.bytes().await.context("读取响应内容失败")?.to_vec();
-        Ok::<_, anyhow::Error>((status, headers, bytes, final_url))
-    };
-
     let mut proxy_res: Option<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>, String)> =
         None;
     if core_running {
-        if let Ok(res) = try_once(Some(cfg.settings.mixed_port)).await {
+        if let Ok(res) = try_http_get_once(Some(cfg.settings.mixed_port), url, timeout_secs, accept).await {
             if res.0.is_success() || res.0 == reqwest::StatusCode::NOT_FOUND {
                 return Ok(res);
             }
             proxy_res = Some(res);
         }
     }
-    match try_once(None).await {
+    match try_http_get_once(None, url, timeout_secs, accept).await {
         Ok(res) => {
             if res.0.is_success() || res.0 == reqwest::StatusCode::NOT_FOUND || proxy_res.is_none() {
                 Ok(res)
@@ -116,21 +124,279 @@ async fn get_bytes_with_fallback(
     Ok((status, bytes))
 }
 
+fn is_github_rate_limited(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> bool {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let remaining_zero = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false);
+        let body_lower = String::from_utf8_lossy(body).to_lowercase();
+        return remaining_zero
+            || body_lower.contains("rate limit")
+            || body_lower.contains("abuse detection")
+            || body_lower.is_empty();
+    }
+    false
+}
+
+fn is_physical_proxy_node(node: &ProxyNodeItem) -> bool {
+    let n_up = node.name.trim().to_ascii_uppercase();
+    if matches!(
+        n_up.as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    ) {
+        return false;
+    }
+    !matches!(
+        node.node_type.to_ascii_lowercase().as_str(),
+        "selector"
+            | "urltest"
+            | "fallback"
+            | "loadbalance"
+            | "relay"
+            | "direct"
+            | "reject"
+            | "rejectdrop"
+            | "pass"
+            | "passrule"
+            | "compatible"
+    )
+}
+
+fn contains_ascii_code(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = code.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=(bytes.len() - needle.len()) {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphabetic();
+            let next_ok =
+                i + needle.len() == bytes.len() || !bytes[i + needle.len()].is_ascii_alphabetic();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn node_region_hint(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if name.contains("香港")
+        || name.contains("🇭🇰")
+        || contains_ascii_code(&lower, "hk")
+        || lower.contains("hong kong")
+    {
+        "HK"
+    } else if name.contains("日本")
+        || name.contains("东京")
+        || name.contains("大阪")
+        || name.contains("🇯🇵")
+        || contains_ascii_code(&lower, "jp")
+        || lower.contains("japan")
+    {
+        "JP"
+    } else if name.contains("新加坡")
+        || name.contains("狮城")
+        || name.contains("🇸🇬")
+        || contains_ascii_code(&lower, "sg")
+        || lower.contains("singapore")
+    {
+        "SG"
+    } else if name.contains("美国")
+        || name.contains("洛杉矶")
+        || name.contains("硅谷")
+        || name.contains("🇺🇸")
+        || contains_ascii_code(&lower, "us")
+        || lower.contains("america")
+    {
+        "US"
+    } else if name.contains("台湾")
+        || name.contains("台北")
+        || name.contains("🇹🇼")
+        || contains_ascii_code(&lower, "tw")
+        || lower.contains("taiwan")
+    {
+        "TW"
+    } else if name.contains("韩国")
+        || name.contains("首尔")
+        || name.contains("🇰🇷")
+        || contains_ascii_code(&lower, "kr")
+        || lower.contains("korea")
+    {
+        "KR"
+    } else if name.contains("英国")
+        || name.contains("伦敦")
+        || name.contains("🇬🇧")
+        || contains_ascii_code(&lower, "uk")
+        || lower.contains("london")
+    {
+        "UK"
+    } else if name.contains("德国")
+        || name.contains("法兰克福")
+        || name.contains("🇩🇪")
+        || contains_ascii_code(&lower, "de")
+        || lower.contains("germany")
+    {
+        "DE"
+    } else {
+        "OTHER"
+    }
+}
+
+fn is_failover_eligible_selector(g: &ProxyGroupItem) -> bool {
+    if !g.group_type.eq_ignore_ascii_case("Selector") {
+        return false;
+    }
+    let phys_count = g.nodes.iter().filter(|n| is_physical_proxy_node(n)).count();
+    let has_direct = g.nodes.iter().any(|n| n.name.eq_ignore_ascii_case("DIRECT"));
+    phys_count >= 2 || (phys_count >= 1 && has_direct)
+}
+
+/// Resolves the `Selector` proxy group most likely routing `api.github.com`.
+fn resolve_github_selector_group<'a>(
+    cfg: &AppConfig,
+    groups: &'a [ProxyGroupItem],
+) -> Option<&'a ProxyGroupItem> {
+    if cfg.settings.mode.eq_ignore_ascii_case("direct") {
+        return None;
+    }
+
+    if cfg.settings.mode.eq_ignore_ascii_case("global") {
+        return groups
+            .iter()
+            .find(|g| g.name == "GLOBAL" && is_failover_eligible_selector(g));
+    }
+
+    if cfg.settings.use_client_rules {
+        // Match rules in exact Mihomo order: enabled manual rules first, then enabled builtin rules
+        let ordered_rules = cfg
+            .rules
+            .iter()
+            .filter(|r| r.enabled && !r.id.starts_with("builtin-"))
+            .chain(
+                cfg.rules
+                    .iter()
+                    .filter(|r| r.enabled && r.id.starts_with("builtin-")),
+            );
+        for r in ordered_rules {
+            let p = r.payload.trim().to_ascii_lowercase();
+            let hits_github = match r.rule_type.as_str() {
+                "DOMAIN" => p == "api.github.com",
+                "DOMAIN-SUFFIX" => p == "github.com" || p == "api.github.com",
+                "DOMAIN-KEYWORD" => !p.is_empty() && "api.github.com".contains(&p),
+                "RULE-SET" => p == "github",
+                _ => false,
+            };
+            if hits_github {
+                let target = r.action.trim();
+                if target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
+                    return None;
+                }
+                // Respect the explicit matched rule target: never mutate a different unrelated group
+                return groups
+                    .iter()
+                    .find(|g| g.name == target && is_failover_eligible_selector(g));
+            }
+        }
+    }
+
+    // Prefer dedicated GitHub selector if present
+    if let Some(g) = groups.iter().find(|g| {
+        is_failover_eligible_selector(g)
+            && (g.name == "开发与 GitHub" || g.name.to_ascii_lowercase().contains("github"))
+    }) {
+        return Some(g);
+    }
+
+    // Fallback to primary user selector group (never 广告拦截 / GLOBAL)
+    if let Some(g) = groups
+        .iter()
+        .find(|g| g.name == "Proxy 节点选择" && is_failover_eligible_selector(g))
+    {
+        return Some(g);
+    }
+    groups.iter().find(|g| {
+        is_failover_eligible_selector(g) && g.name != "GLOBAL" && g.name != "广告拦截"
+    })
+}
+
+/// Picks up to `max_candidates` alternative alive physical nodes, preferring different
+/// regions from the currently rate-limited node so retries get a fresh exit IP.
+fn pick_failover_candidates(group: &ProxyGroupItem, max_candidates: usize) -> Vec<String> {
+    let cur_now = group.now.as_deref().unwrap_or("");
+    let cur_resolved = group.resolved_now.as_deref().unwrap_or("");
+    let active_leaf = if !cur_resolved.is_empty() {
+        cur_resolved
+    } else {
+        cur_now
+    };
+    let active_region = node_region_hint(active_leaf);
+
+    let mut candidates: Vec<&ProxyNodeItem> = group
+        .nodes
+        .iter()
+        .filter(|n| {
+            is_physical_proxy_node(n)
+                && n.alive
+                && n.name != cur_now
+                && (cur_resolved.is_empty() || n.name != cur_resolved)
+        })
+        .collect();
+
+    // Sort: different region first, then lowest tested latency (untested placed after tested < 2000ms)
+    candidates.sort_by_key(|n| {
+        let same_region = if active_region != "OTHER" && node_region_hint(&n.name) == active_region
+        {
+            1u8
+        } else {
+            0u8
+        };
+        let delay_rank = n.delay.filter(|&d| d > 0).unwrap_or(5000);
+        (same_region, delay_rank)
+    });
+
+    // Diversify selected regions first before picking a second node from the same region
+    let mut picked: Vec<String> = Vec::with_capacity(max_candidates);
+    let mut seen_regions: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
+    for n in &candidates {
+        if picked.len() >= max_candidates {
+            break;
+        }
+        let reg = node_region_hint(&n.name);
+        if reg == "OTHER" || seen_regions.insert(reg) {
+            picked.push(n.name.clone());
+        }
+    }
+    for n in &candidates {
+        if picked.len() >= max_candidates {
+            break;
+        }
+        if !picked.contains(&n.name) {
+            picked.push(n.name.clone());
+        }
+    }
+    picked
+}
+
 fn format_github_api_error(
     repo: &str,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: &[u8],
 ) -> String {
-    let body_lower = String::from_utf8_lossy(body).to_lowercase();
-    let remaining_zero = headers
-        .get("x-ratelimit-remaining")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false);
-    let is_rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || (status == reqwest::StatusCode::FORBIDDEN
-            && (remaining_zero || body_lower.contains("rate limit") || body_lower.is_empty()));
+    let is_rate_limited = is_github_rate_limited(status, headers, body);
 
     if is_rate_limited {
         let reset_hint = headers
@@ -172,7 +438,7 @@ fn parse_expanded_assets_html(repo: &str, tag: &str, html: &str) -> Vec<GithubAs
             continue;
         };
         if href.len() > prefix_lower.len()
-            && href[..prefix_lower.len()].eq_ignore_ascii_case(&prefix_lower)
+            && href.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
         {
             let rest = &href[prefix_lower.len()..];
             let clean = rest.split(['?', '#']).next().unwrap_or("");
@@ -219,12 +485,17 @@ async fn fetch_release_via_web_fallback(
         _ => Vec::new(),
     };
 
+    let note_suffix = if assets.is_empty() {
+        ""
+    } else {
+        "及安装包直链"
+    };
     Some(GithubRelease {
         tag_name: tag.clone(),
         name: Some(format!("Release {}", tag)),
         body: Some(format!(
-            "> 当前出口 IP 触发了 GitHub API 限流，已自动通过网页通道获取最新版本 **`{}`** 及安装包直链。\n\n如需查看完整版本说明，请点击左下角 **GitHub Releases**。",
-            tag
+            "> 当前出口 IP 触发了 GitHub API 限流，已自动通过网页通道获取最新版本 **`{}`**{}。\n\n如需查看完整版本说明，请点击左下角 **GitHub Releases**。",
+            tag, note_suffix
         )),
         published_at: None,
         html_url: final_url,
@@ -235,32 +506,222 @@ async fn fetch_release_via_web_fallback(
 async fn fetch_latest_github_release(
     cfg: &AppConfig,
     core_running: bool,
+    core: Option<&MihomoManager>,
     repo: &str,
-) -> Result<Option<GithubRelease>> {
+) -> Result<Option<(GithubRelease, Option<(String, String)>)>> {
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
-    let (status, headers, bytes, _) =
-        get_response_with_fallback(cfg, core_running, &api_url, 15, "application/vnd.github+json")
-            .await
-            .context("连接 GitHub Releases 失败，请检查网络连接或代理状态")?;
+    let accept = "application/vnd.github+json";
+
+    let mut proxy_res: Option<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>, String)> =
+        None;
+    let mut tried_os_direct = false;
+
+    if core_running {
+        if let Ok(res) = try_http_get_once(Some(cfg.settings.mixed_port), &api_url, 15, accept).await
+        {
+            if res.0 == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if res.0.is_success() {
+                let release: GithubRelease =
+                    serde_json::from_slice(&res.2).context("解析 GitHub Release 数据失败")?;
+                return Ok(Some((release, None)));
+            }
+
+            // Automatic proxy node failover when current exit IP hits GitHub API rate limit (403/429)
+            let mut rate_limit_failover_attempted = false;
+            if is_github_rate_limited(res.0, &res.1, &res.2) {
+                rate_limit_failover_attempted = true;
+                if let Some(mgr) = core {
+                    let _failover_guard = mgr.lock_updater_failover().await;
+                    if let Ok(overview) = mgr.get_proxies(cfg).await {
+                        if let Some(group) = resolve_github_selector_group(cfg, &overview.groups) {
+                            let group_name = group.name.clone();
+                            let original_now = group.now.clone();
+                            let direct_node_name = group
+                                .nodes
+                                .iter()
+                                .find(|n| n.name.eq_ignore_ascii_case("DIRECT"))
+                                .map(|n| n.name.clone());
+                            let candidates = pick_failover_candidates(group, 3);
+                            let switched_candidates_tried = candidates.len();
+
+                            for candidate in &candidates {
+                                if mgr.select_proxy(cfg, &group_name, candidate).await.is_err() {
+                                    continue;
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                if let Ok(retry_res) = try_http_get_once(
+                                    Some(cfg.settings.mixed_port),
+                                    &api_url,
+                                    12,
+                                    accept,
+                                )
+                                .await
+                                {
+                                    if retry_res.0 == reqwest::StatusCode::NOT_FOUND {
+                                        if let Some(orig) = original_now.as_deref() {
+                                            let _ = mgr.select_proxy(cfg, &group_name, orig).await;
+                                        }
+                                        return Ok(None);
+                                    }
+                                    if retry_res.0.is_success() {
+                                        if let Ok(release) =
+                                            serde_json::from_slice::<GithubRelease>(&retry_res.2)
+                                        {
+                                            mgr.push_log(
+                                                "info",
+                                                format!(
+                                                    "GitHub API 触发限流，已自动将分组「{}」切换至节点「{}」并成功获取更新信息",
+                                                    group_name, candidate
+                                                ),
+                                            )
+                                            .await;
+                                            return Ok(Some((
+                                                release,
+                                                Some((group_name, candidate.clone())),
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // All proxy candidates hit rate-limit (or none available): try genuine DIRECT
+                            // via the selector group (works even when TUN mode intercepts traffic),
+                            // then always restore user's original proxy selection.
+                            if let Some(ref direct_name) = direct_node_name {
+                                if mgr.select_proxy(cfg, &group_name, direct_name).await.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    let direct_try = try_http_get_once(
+                                        Some(cfg.settings.mixed_port),
+                                        &api_url,
+                                        12,
+                                        accept,
+                                    )
+                                    .await;
+                                    if let Some(orig) = original_now.as_deref() {
+                                        let _ = mgr.select_proxy(cfg, &group_name, orig).await;
+                                    }
+                                    if let Ok(dres) = direct_try {
+                                        if dres.0 == reqwest::StatusCode::NOT_FOUND {
+                                            return Ok(None);
+                                        }
+                                        if dres.0.is_success() {
+                                            if let Ok(release) =
+                                                serde_json::from_slice::<GithubRelease>(&dres.2)
+                                            {
+                                                let log_msg = if switched_candidates_tried > 0 {
+                                                    format!(
+                                                        "尝试切换 {} 个代理节点均遇 GitHub API 限流，已自动直连获取更新信息（原代理节点已还原）",
+                                                        switched_candidates_tried
+                                                    )
+                                                } else {
+                                                    "当前节点触发 GitHub API 限流，已自动直连获取更新信息（原代理节点已还原）"
+                                                        .to_string()
+                                                };
+                                                mgr.push_log("info", log_msg).await;
+                                                return Ok(Some((
+                                                    release,
+                                                    Some(("DIRECT".to_string(), "DIRECT".to_string())),
+                                                )));
+                                            }
+                                        }
+                                    }
+                                } else if let Some(orig) = original_now.as_deref() {
+                                    let _ = mgr.select_proxy(cfg, &group_name, orig).await;
+                                }
+                            } else if let Some(orig) = original_now.as_deref() {
+                                let _ = mgr.select_proxy(cfg, &group_name, orig).await;
+                            }
+
+                            if switched_candidates_tried > 0 {
+                                mgr.push_log(
+                                    "warn",
+                                    format!(
+                                        "GitHub API 限流自动尝试切换 {} 个节点均受限，已还原原节点并尝试直连/网页通道兜底",
+                                        switched_candidates_tried
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+            proxy_res = Some(res);
+            if rate_limit_failover_attempted {
+                // Direct OS socket fallback (bypasses local HTTP proxy in non-TUN mode)
+                tried_os_direct = true;
+                if let Ok(dres) = try_http_get_once(None, &api_url, 12, accept).await {
+                    if dres.0 == reqwest::StatusCode::NOT_FOUND {
+                        return Ok(None);
+                    }
+                    if dres.0.is_success() {
+                        if let Ok(release) = serde_json::from_slice::<GithubRelease>(&dres.2) {
+                            if let Some(mgr) = core {
+                                mgr.push_log(
+                                    "info",
+                                    "代理通道触发 GitHub API 限流，已通过本地直连成功获取更新信息",
+                                )
+                                .await;
+                            }
+                            return Ok(Some((
+                                release,
+                                Some(("DIRECT".to_string(), "DIRECT".to_string())),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (status, headers, bytes, _) = if tried_os_direct {
+        proxy_res.unwrap()
+    } else {
+        match try_http_get_once(None, &api_url, 15, accept).await {
+            Ok(res) => {
+                if res.0.is_success() || res.0 == reqwest::StatusCode::NOT_FOUND || proxy_res.is_none()
+                {
+                    res
+                } else {
+                    proxy_res.unwrap()
+                }
+            }
+            Err(err) => {
+                if let Some(prev) = proxy_res {
+                    prev
+                } else {
+                    return Err(err)
+                        .context("连接 GitHub Releases 失败，请检查网络连接或代理状态");
+                }
+            }
+        }
+    };
 
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
 
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
         if let Some(web_rel) = fetch_release_via_web_fallback(cfg, core_running, repo).await {
-            return Ok(Some(web_rel));
+            return Ok(Some((web_rel, None)));
         }
-        return Err(anyhow!(format_github_api_error(repo, status, &headers, &bytes)));
+        return Err(anyhow!(format_github_api_error(
+            repo, status, &headers, &bytes
+        )));
     }
 
     if !status.is_success() {
-        return Err(anyhow!(format_github_api_error(repo, status, &headers, &bytes)));
+        return Err(anyhow!(format_github_api_error(
+            repo, status, &headers, &bytes
+        )));
     }
 
     let release: GithubRelease =
         serde_json::from_slice(&bytes).context("解析 GitHub Release 数据失败")?;
-    Ok(Some(release))
+    Ok(Some((release, None)))
 }
 
 fn extract_semver_token(raw: &str) -> String {
@@ -449,26 +910,43 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
+fn format_switch_meta(switched: &Option<(String, String)>) -> (Option<String>, String) {
+    match switched {
+        Some((grp, node)) if grp == "DIRECT" && node == "DIRECT" => (
+            Some("DIRECT".to_string()),
+            "（代理节点遇 GitHub 限流，已自动直连获取）".to_string(),
+        ),
+        Some((grp, node)) => (
+            Some(format!("{} → {}", grp, node)),
+            format!("（遇 GitHub 限流已自动切换「{}」至「{}」）", grp, node),
+        ),
+        None => (None, String::new()),
+    }
+}
+
 pub async fn check_app_update(cfg: &AppConfig, core_running: bool) -> Result<AppUpdateInfo> {
-    check_app_update_for_target(cfg, core_running, None).await
+    check_app_update_for_target(cfg, core_running, None, None).await
 }
 
 pub async fn check_app_update_for_target(
     cfg: &AppConfig,
     core_running: bool,
+    core: Option<&MihomoManager>,
     os_override: Option<&str>,
 ) -> Result<AppUpdateInfo> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let repo_url = format!("https://github.com/{}", APP_REPO);
     let releases_url = format!("{}/releases", repo_url);
 
-    let Some(release) = fetch_latest_github_release(cfg, core_running, APP_REPO).await? else {
+    let Some((release, switched)) =
+        fetch_latest_github_release(cfg, core_running, core, APP_REPO).await?
+    else {
         return Ok(AppUpdateInfo {
             current_version: current.clone(),
             latest_version: current,
             has_update: false,
             release_name: "暂未发布正式版本".to_string(),
-            release_notes: "当前仓库尚未发布 GitHub Release；推送 v* 版本标签（例如 v1.0.2）后将自动触发多端打包并发布。".to_string(),
+            release_notes: "当前仓库尚未发布 GitHub Release；推送 v* 版本标签（例如 v1.1.0）后将自动触发多端打包并发布。".to_string(),
             published_at: None,
             html_url: releases_url,
             asset_name: None,
@@ -476,6 +954,7 @@ pub async fn check_app_update_for_target(
             download_url: None,
             repo_url,
             message: "尚未发布远端 Release，当前运行本地最新版本".to_string(),
+            switched_node: None,
         });
     };
     let latest_clean = extract_semver_token(&release.tag_name);
@@ -484,10 +963,15 @@ pub async fn check_app_update_for_target(
     let os = os_override.unwrap_or(detected_os);
     let matched = pick_app_asset(&release.assets, os, arch);
 
+    let (switched_label, switch_suffix) = format_switch_meta(&switched);
+
     let message = if has_update {
-        format!("发现新版本 v{}，支持一键下载并自动安装", latest_clean)
+        format!(
+            "发现新版本 v{}，支持一键下载并自动安装{}",
+            latest_clean, switch_suffix
+        )
     } else {
-        format!("当前已是最新版本 v{}", current)
+        format!("当前已是最新版本 v{}{}", current, switch_suffix)
     };
 
     Ok(AppUpdateInfo {
@@ -509,6 +993,7 @@ pub async fn check_app_update_for_target(
         download_url: matched.map(|a| a.browser_download_url.clone()),
         repo_url,
         message,
+        switched_node: switched_label,
     })
 }
 
@@ -568,9 +1053,10 @@ pub async fn download_app_update(
 pub async fn check_core_update(
     cfg: &AppConfig,
     core_running: bool,
+    core: Option<&MihomoManager>,
     current_version: &str,
 ) -> Result<CoreUpdateInfo> {
-    let release = fetch_latest_github_release(cfg, core_running, CORE_REPO)
+    let (release, switched) = fetch_latest_github_release(cfg, core_running, core, CORE_REPO)
         .await?
         .ok_or_else(|| anyhow!("未找到 MetaCubeX/mihomo 正式 Release"))?;
     let (os, arch) = current_platform_arch();
@@ -585,10 +1071,15 @@ pub async fn check_core_update(
         compare_versions(&cur_clean, &lat_clean) == Ordering::Greater
     };
 
+    let (switched_label, switch_suffix) = format_switch_meta(&switched);
+
     let message = if has_update {
-        format!("发现 Mihomo 新版本 v{}，可一键下载并平滑切换", lat_clean)
+        format!(
+            "发现 Mihomo 新版本 v{}，可一键下载并平滑切换{}",
+            lat_clean, switch_suffix
+        )
     } else {
-        format!("当前 Mihomo 内核 v{} 已是最新版本", cur_clean)
+        format!("当前 Mihomo 内核 v{} 已是最新版本{}", cur_clean, switch_suffix)
     };
 
     Ok(CoreUpdateInfo {
@@ -606,6 +1097,7 @@ pub async fn check_core_update(
         download_url: matched.map(|a| a.browser_download_url.clone()),
         target: target_label.to_string(),
         message,
+        switched_node: switched_label,
     })
 }
 
@@ -670,7 +1162,7 @@ where
         .cached_version()
         .await
         .unwrap_or_else(|| "v0.0.0".to_string());
-    let info = check_core_update(cfg, running_before, &cur_ver).await?;
+    let info = check_core_update(cfg, running_before, Some(core), &cur_ver).await?;
 
     let download_url = info
         .download_url
@@ -926,5 +1418,95 @@ mod tests {
         let assets = parse_expanded_assets_html(APP_REPO, "v1.0.2", html);
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].name, "Mio_1.0.2_amd64.deb");
+    }
+
+    fn mk_node(name: &str, node_type: &str, delay: Option<u64>, alive: bool) -> ProxyNodeItem {
+        ProxyNodeItem {
+            name: name.to_string(),
+            node_type: node_type.to_string(),
+            delay,
+            alive,
+            subscription_id: None,
+            subscription_name: None,
+            resolved_node: None,
+        }
+    }
+
+    #[test]
+    fn resolves_github_selector_group_and_picks_diverse_failover_nodes() {
+        let mut cfg = AppConfig::default();
+        cfg.settings.use_client_rules = true;
+        cfg.settings.mode = "rule".to_string();
+
+        let github_grp = ProxyGroupItem {
+            name: "开发与 GitHub".to_string(),
+            group_type: "Selector".to_string(),
+            now: Some("Auto 自动测速".to_string()),
+            resolved_now: Some("🇭🇰 HK-01".to_string()),
+            nodes: vec![
+                mk_node("Auto 自动测速", "URLTest", Some(30), true),
+                mk_node("🇭🇰 HK-01", "Trojan", Some(28), true),
+                mk_node("🇭🇰 HK-02", "Trojan", Some(32), true),
+                mk_node("🇯🇵 JP-01", "VMess", Some(68), true),
+                mk_node("🇸🇬 SG-01", "Shadowsocks", Some(52), true),
+                mk_node("🇺🇸 US-Dead", "VLESS", None, false),
+                mk_node("🇺🇸 US-01", "VLESS", Some(140), true),
+                mk_node("DIRECT", "Direct", Some(1), true),
+            ],
+        };
+        let proxy_grp = ProxyGroupItem {
+            name: "Proxy 节点选择".to_string(),
+            group_type: "Selector".to_string(),
+            now: Some("🇭🇰 HK-01".to_string()),
+            resolved_now: Some("🇭🇰 HK-01".to_string()),
+            nodes: vec![
+                mk_node("🇭🇰 HK-01", "Trojan", Some(28), true),
+                mk_node("🇯🇵 JP-01", "VMess", Some(68), true),
+            ],
+        };
+        let groups = vec![proxy_grp.clone(), github_grp.clone()];
+
+        // 1. Default rule-set github targets "开发与 GitHub"
+        let picked_grp = resolve_github_selector_group(&cfg, &groups)
+            .expect("should pick 开发与 GitHub");
+        assert_eq!(picked_grp.name, "开发与 GitHub");
+
+        // 2. Failover candidates must exclude both `now` (Auto) and `resolved_now` (HK-01),
+        //    skip dead nodes & DIRECT, and prioritize non-HK regions by latency!
+        let cands = pick_failover_candidates(picked_grp, 3);
+        assert_eq!(cands, vec!["🇸🇬 SG-01", "🇯🇵 JP-01", "🇺🇸 US-01"]);
+
+        // 3. Explicit manual DIRECT rule for github.com skips auto-switching
+        cfg.rules.insert(
+            0,
+            crate::models::CustomRule {
+                id: "manual-gh-direct".into(),
+                rule_type: "DOMAIN-SUFFIX".into(),
+                payload: "github.com".into(),
+                action: "DIRECT".into(),
+                enabled: true,
+                comment: String::new(),
+                no_resolve: false,
+            },
+        );
+        assert!(resolve_github_selector_group(&cfg, &groups).is_none());
+
+        // 4. Global mode skips rule check and picks GLOBAL if available
+        cfg.settings.mode = "global".to_string();
+        let mut with_global = groups.clone();
+        with_global.push(ProxyGroupItem {
+            name: "GLOBAL".to_string(),
+            group_type: "Selector".to_string(),
+            now: Some("🇭🇰 HK-01".to_string()),
+            resolved_now: None,
+            nodes: vec![
+                mk_node("🇭🇰 HK-01", "Trojan", Some(28), true),
+                mk_node("🇯🇵 JP-01", "VMess", Some(68), true),
+            ],
+        });
+        assert_eq!(
+            resolve_github_selector_group(&cfg, &with_global).map(|g| g.name.as_str()),
+            Some("GLOBAL")
+        );
     }
 }

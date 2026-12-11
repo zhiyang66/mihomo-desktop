@@ -23,8 +23,6 @@
   flex-shrink: 0;
   height: 100%;
   background: var(--surface-sidebar, var(--surface-low));
-  backdrop-filter: var(--surface-blur);
-  -webkit-backdrop-filter: var(--surface-blur);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -331,8 +329,6 @@
   flex-shrink: 0;
   padding: 0 20px;
   background: var(--surface-topbar, var(--surface-bright));
-  backdrop-filter: var(--surface-blur);
-  -webkit-backdrop-filter: var(--surface-blur);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
@@ -354,13 +350,13 @@
   height: 8px;
   border-radius: 9999px;
   background: var(--success);
-  animation: status-pulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.22);
   flex-shrink: 0;
 }
 
 .status-dot.offline {
   background: var(--error);
-  animation: none;
+  box-shadow: none;
 }
 
 .status-text {
@@ -571,5 +567,192 @@
 }
 .workspace-inner > section:nth-child(5) {
   animation-delay: 180ms;
+}
+
+/* ---------- Topbar New-Version Update Pill ---------- */
+.topbar-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--primary-border);
+  background: var(--primary-tint);
+  color: var(--on-primary-tint);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.topbar-update-pill:hover {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.topbar-update-pill svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+/* ---------- OpenWrt LuCI Embedded Top-Tab Shell (?embed=luci) ---------- */
+.app-shell.luci-embed {
+  border-radius: 0;
+  border: none;
+}
+
+.topbar.luci-embed-topbar {
+  padding: 0 14px;
+  gap: 10px;
+  height: 52px;
+}
+
+.embed-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.embed-brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 6px;
+  border-radius: var(--radius-full);
+  background: var(--surface-low);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.embed-brand-logo {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: block;
+}
+
+.embed-brand-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.embed-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+
+.embed-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.embed-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.embed-tab-btn svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.embed-tab-btn:hover {
+  background: var(--surface-container);
+  color: var(--text);
+}
+
+.embed-tab-btn.active {
+  background: var(--primary-tint);
+  border-color: var(--primary-border);
+  color: var(--on-primary-tint);
+  font-weight: 600;
+}
+
+.embed-tab-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--radius-full);
+  background: var(--surface-container);
+  color: var(--text-sub);
+}
+
+.embed-tab-btn.active .embed-tab-count {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.topbar-search.compact .topbar-search-input {
+  width: clamp(120px, 13vw, 184px);
+  height: 30px;
+  padding: 0 26px 0 28px;
+  font-size: 12.5px;
+}
+
+.app-shell.luci-embed .workspace {
+  padding: 14px 16px;
+}
+
+@media (max-width: 1180px) {
+  .topbar.luci-embed-topbar {
+    padding: 0 10px;
+    gap: 8px;
+  }
+  .embed-brand-pill {
+    padding: 4px 7px 4px 5px;
+    gap: 5px;
+  }
+  .embed-brand-name {
+    display: none;
+  }
+  .embed-tabs {
+    gap: 2px;
+  }
+  .embed-tab-btn {
+    padding: 0 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .topbar.luci-embed-topbar .topbar-update-prefix {
+    display: none;
+  }
+  .topbar-search.compact .topbar-search-input {
+    width: 116px;
+  }
+}
+
+@media (max-width: 960px) {
+  .topbar.luci-embed-topbar .topbar-search.compact {
+    display: none;
+  }
 }
 

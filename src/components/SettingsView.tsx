@@ -1150,49 +1150,124 @@ export function SettingsView({
           <h2 className="section-title">版本更新与故障维护</h2>
         </header>
 
-        <div className="setting-row">
-          <div className="setting-info">
-            <div className="setting-title">
-              <span>{isOpenWrt ? "服务端版本 (Mio · OpenWrt)" : "客户端版本 (Mio)"}</span>
-              {appUpdate?.hasUpdate ? (
-                <span className="badge badge-primary mono">
-                  发现新版本 v{appUpdate.latestVersion}
-                </span>
-              ) : appUpdate ? (
-                <span className="badge badge-success">已是最新</span>
-              ) : null}
+        <div className="setting-parent-block">
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-title">
+                <span>{isOpenWrt ? "服务端版本 (Mio · OpenWrt)" : "客户端版本 (Mio)"}</span>
+                {appUpdate?.hasUpdate ? (
+                  <span className="badge badge-primary mono">
+                    发现新版本 v{appUpdate.latestVersion.replace(/^v/i, "")}
+                  </span>
+                ) : appUpdate ? (
+                  <span className="badge badge-success">已是最新</span>
+                ) : null}
+              </div>
+              <div className="setting-desc mono" style={{ fontSize: 11 }}>
+                {core.appVersion
+                  ? `v${core.appVersion.replace(/^v/i, "")}`
+                  : "—"}{" "}
+                · GitHub Releases (zhiyang66/mio)
+              </div>
             </div>
-            <div className="setting-desc mono" style={{ fontSize: 11 }}>
-              {core.appVersion
-                ? `v${core.appVersion.replace(/^v/i, "")}`
-                : "—"}{" "}
-              · GitHub Releases (zhiyang66/mio)
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {appUpdate?.hasUpdate ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onOpenUpdateModal}
+                >
+                  <Download size={13} />
+                  <span>查看 v{appUpdate.latestVersion.replace(/^v/i, "")}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={checkingAppUpdate}
+                  onClick={onCheckAppUpdate}
+                >
+                  {checkingAppUpdate ? (
+                    <Loader2 size={13} className="is-spinning" />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>{checkingAppUpdate ? "检查中..." : "检查更新"}</span>
+                </button>
+              )}
             </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            {appUpdate?.hasUpdate ? (
+
+          <div className="setting-children-group">
+            <div
+              className="setting-child-row"
+              style={{ cursor: "pointer" }}
+              onClick={() =>
+                onUpdateSettings({
+                  ...settings,
+                  autoCheckUpdate: !(settings.autoCheckUpdate ?? true),
+                })
+              }
+            >
+              <div className="setting-info">
+                <div className="setting-title">
+                  <span>自动检测更新</span>
+                  <HelpTip
+                    title="后台定时检测更新与限流切节点"
+                    summary="按设定频率在后台静默检查 GitHub Releases 新版本，有更新时会在顶栏显示醒目的「新版本」入口。若手动或自动检测遇到 GitHub API 403/429 限流，会自动切换代理节点重试。"
+                    scenario="保持开启即可第一时间收到版本更新提示，无需手动频繁点击。"
+                    recommend="开启（每 1 小时一次）"
+                  />
+                </div>
+                <div className="setting-desc">
+                  后台定时静默检查新版本；遇 GitHub API 限流自动切换可用节点重试
+                </div>
+              </div>
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
-                onClick={onOpenUpdateModal}
+                role="switch"
+                aria-checked={settings.autoCheckUpdate ?? true}
+                className="switch sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUpdateSettings({
+                    ...settings,
+                    autoCheckUpdate: !(settings.autoCheckUpdate ?? true),
+                  });
+                }}
               >
-                <Download size={13} />
-                <span>查看 v{appUpdate.latestVersion}</span>
+                <span className="switch-thumb" />
               </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={checkingAppUpdate}
-                onClick={onCheckAppUpdate}
-              >
-                {checkingAppUpdate ? (
-                  <Loader2 size={13} className="is-spinning" />
-                ) : (
-                  <RefreshCw size={13} />
-                )}
-                <span>{checkingAppUpdate ? "检查中..." : "检查更新"}</span>
-              </button>
+            </div>
+
+            {(settings.autoCheckUpdate ?? true) && (
+              <div className="setting-child-row">
+                <div className="setting-info">
+                  <div className="setting-title">检测频率</div>
+                  <div className="setting-desc">每隔指定时间在后台静默检查一次</div>
+                </div>
+                <div style={{ width: 152 }}>
+                  <SelectMenu
+                    compact
+                    ariaLabel="自动检测更新频率"
+                    value={String(settings.updateCheckIntervalMins ?? 60)}
+                    onChange={(v) =>
+                      onUpdateSettings({
+                        ...settings,
+                        updateCheckIntervalMins: Number(v) || 60,
+                      })
+                    }
+                    options={[
+                      { value: "15", label: "每 15 分钟" },
+                      { value: "30", label: "每 30 分钟" },
+                      { value: "60", label: "每 1 小时 (推荐)" },
+                      { value: "360", label: "每 6 小时" },
+                      { value: "720", label: "每 12 小时" },
+                      { value: "1440", label: "每 24 小时" },
+                    ]}
+                  />
+                </div>
+              </div>
             )}
           </div>
         </div>

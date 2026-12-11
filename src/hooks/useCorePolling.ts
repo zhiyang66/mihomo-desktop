@@ -38,6 +38,7 @@ interface UseCorePollingOptions {
   authRequired: boolean;
   authenticated: boolean;
   logsModalOpen: boolean;
+  windowVisible: boolean;
   onBootPoll: () => void;
 }
 
@@ -48,6 +49,7 @@ export function useCorePolling({
   authRequired,
   authenticated,
   logsModalOpen,
+  windowVisible,
   onBootPoll,
 }: UseCorePollingOptions) {
   const [traffic, setTraffic] = useState<TrafficSnapshot>({ up: 0, down: 0 });
@@ -74,6 +76,10 @@ export function useCorePolling({
   const hasState = Boolean(state);
   const coreRunning = Boolean(state?.core.running);
   const hasBootError = Boolean(state?.core.lastError);
+  const hasBinary = Boolean(state?.core.binaryPath);
+  const needsTraffic = tab === "home" || tab === "connections";
+  const connPollMs =
+    tab === "connections" ? 2000 : tab === "home" ? 4000 : 10000;
 
   const seedPreviewTraffic = useCallback(() => {
     setDownHistory(PREVIEW_SEED_DOWN);
@@ -120,21 +126,27 @@ export function useCorePolling({
 
   // Keep polling during cold boot until core becomes ready or reports an error
   useEffect(() => {
-    if (!hasState || coreRunning || hasBootError) return;
+    if (!hasState || coreRunning || hasBootError || !hasBinary || !windowVisible) return;
     const id = window.setInterval(() => {
       onBootPollRef.current();
     }, 1500);
     return () => window.clearInterval(id);
-  }, [hasState, coreRunning, hasBootError]);
+  }, [hasState, coreRunning, hasBootError, hasBinary, windowVisible]);
 
-  // Poll live traffic (30 samples x 2s = 60s window)
+  // Poll live traffic ONLY when window is visible and user is on Home or Connections
   useEffect(() => {
-    if (!state?.core.running) {
+    if (!coreRunning) {
       setTraffic({ up: 0, down: 0 });
       return;
     }
+    if (!windowVisible || !needsTraffic) {
+      return;
+    }
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const t = await api.getTraffic();
         if (!cancelled) {
@@ -144,6 +156,8 @@ export function useCorePolling({
         }
       } catch {
         // ignore transient errors
+      } finally {
+        inFlight = false;
       }
     };
     void poll();
@@ -152,40 +166,44 @@ export function useCorePolling({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [state?.core.running]);
+  }, [coreRunning, windowVisible, needsTraffic]);
 
-  // Poll live connections
+  // Poll live connections (paused completely when hidden to tray/minimized; slower on static tabs)
   useEffect(() => {
-    if (!state?.core.running || connPaused) return;
+    if (!coreRunning || connPaused || !windowVisible) return;
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       const seq = ++connSeqRef.current;
       try {
         const c = await api.getConnections();
         if (!cancelled) mergeConnections(c, seq);
       } catch {
         // ignore
+      } finally {
+        inFlight = false;
       }
     };
     void poll();
-    const ms = tab === "connections" ? 1500 : 3500;
-    const id = window.setInterval(poll, ms);
+    const id = window.setInterval(poll, connPollMs);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [state?.core.running, tab, connPaused, mergeConnections]);
+  }, [coreRunning, connPollMs, connPaused, windowVisible, mergeConnections]);
 
   // Refresh rule providers when visiting Rules tab (available even before core starts)
   useEffect(() => {
-    if (tab !== "rules" || !authenticated || !hasState) return;
+    if (tab !== "rules" || !authenticated || !hasState || !windowVisible) return;
     api
       .getRuleProviders()
       .then(setRuleProviders)
       .catch(() => {});
-  }, [tab, authenticated, hasState, coreRunning]);
+  }, [tab, authenticated, hasState, coreRunning, windowVisible]);
 
-  // Refresh running OS desktop apps on Connections tab (Task-Manager style, with in-flight guard)
+  // Refresh running OS desktop apps on Connections tab (paused when window hidden)
   const refreshSystemProcesses = useCallback(async () => {
     if (runtimeMode === "openwrt" || sysProcBusyRef.current) return;
     sysProcBusyRef.current = true;
@@ -200,19 +218,25 @@ export function useCorePolling({
   }, [runtimeMode]);
 
   useEffect(() => {
-    if (runtimeMode === "openwrt" || tab !== "connections" || !authenticated || !hasState) {
+    if (
+      runtimeMode === "openwrt" ||
+      tab !== "connections" ||
+      !authenticated ||
+      !hasState ||
+      !windowVisible
+    ) {
       return;
     }
     void refreshSystemProcesses();
     const id = window.setInterval(() => {
       void refreshSystemProcesses();
-    }, 5000);
+    }, 6000);
     return () => window.clearInterval(id);
-  }, [runtimeMode, tab, authenticated, hasState, refreshSystemProcesses]);
+  }, [runtimeMode, tab, authenticated, hasState, windowVisible, refreshSystemProcesses]);
 
-  // Refresh logs when logs modal is open and session is authenticated
+  // Refresh logs when logs modal is open, visible, and authenticated
   useEffect(() => {
-    if (!logsModalOpen || !authenticated || !hasState) return;
+    if (!logsModalOpen || !authenticated || !hasState || !windowVisible) return;
     let cancelled = false;
     const fetchLogs = async () => {
       try {
@@ -228,7 +252,7 @@ export function useCorePolling({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [logsModalOpen, authenticated, hasState]);
+  }, [logsModalOpen, authenticated, hasState, windowVisible]);
 
   // Refresh OpenWrt LAN devices on relevant tabs
   const refreshLanDevices = useCallback(async () => {

@@ -1,20 +1,31 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  ArrowUpCircle,
   Check,
   Cpu,
+  ExternalLink,
+  Globe,
+  Home,
+  Link2,
   LogOut,
   Minus,
+  MonitorSmartphone,
   Palette,
+  Route,
   Router,
+  Rss,
   Search,
+  Settings,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import { formatCoreVersion, formatMemory } from "../lib/format";
 import { getThemeOption, THEME_OPTIONS } from "../lib/themes";
-import type { NavTab, RuntimeMode, ThemeMode } from "../types";
+import type { AppUpdateInfo, NavTab, RuntimeMode, ThemeMode } from "../types";
 import type { DesktopPlatform } from "./Sidebar";
+import mioLogo from "../assets/mio-logo.png";
 
 export { formatCoreVersion };
 
@@ -24,12 +35,31 @@ const SEARCH_PLACEHOLDERS: Record<NavTab, string> = {
   subscriptions: "搜索订阅名称或链接...",
   connections: "搜索主机、进程、规则或节点...",
   devices: "搜索设备备注、主机名或 IP...",
-  rules: "搜索规则说明、域名或进程...",
+  rules: "搜索规则、域名或进程...",
+  logs: "搜索日志...",
   settings: "",
 };
 
+const EMBED_NAV_ITEMS: {
+  id: NavTab;
+  label: string;
+  icon: typeof Home;
+  openwrtOnly?: boolean;
+}[] = [
+  { id: "home", label: "首页", icon: Home },
+  { id: "proxies", label: "代理", icon: Globe },
+  { id: "subscriptions", label: "订阅", icon: Rss },
+  { id: "connections", label: "连接", icon: Link2 },
+  { id: "devices", label: "设备分流", icon: MonitorSmartphone, openwrtOnly: true },
+  { id: "rules", label: "规则", icon: Route },
+  { id: "logs", label: "运行日志", icon: Terminal, openwrtOnly: true },
+  { id: "settings", label: "设置", icon: Settings },
+];
+
 interface TitlebarProps {
   activeTab: NavTab;
+  onSelectTab?: (tab: NavTab) => void;
+  activeConnCount?: number;
   running: boolean;
   hasBinary?: boolean;
   lastError?: string | null;
@@ -37,10 +67,13 @@ interface TitlebarProps {
   memoryBytes: number;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  appUpdate?: AppUpdateInfo | null;
+  onOpenUpdateModal?: () => void;
   theme: ThemeMode;
   onSelectTheme: (theme: ThemeMode) => void;
   platform: DesktopPlatform;
   runtimeMode?: RuntimeMode;
+  isLuciEmbed?: boolean;
   authRequired?: boolean;
   onLogout?: () => void;
   onMinimize: () => void;
@@ -51,6 +84,8 @@ interface TitlebarProps {
 
 export function Titlebar({
   activeTab,
+  onSelectTab,
+  activeConnCount = 0,
   running,
   hasBinary = true,
   lastError,
@@ -58,10 +93,13 @@ export function Titlebar({
   memoryBytes,
   searchQuery,
   onSearchChange,
+  appUpdate,
+  onOpenUpdateModal,
   theme,
   onSelectTheme,
   platform,
   runtimeMode = "desktop",
+  isLuciEmbed = false,
   authRequired = false,
   onLogout,
   onMinimize,
@@ -79,6 +117,15 @@ export function Titlebar({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const themeBtnRef = useRef<HTMLButtonElement>(null);
   const themePopoverRef = useRef<HTMLDivElement>(null);
+  const embedTabsRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!isLuciEmbed) return;
+    const activeBtn = embedTabsRef.current?.querySelector<HTMLElement>(
+      ".embed-tab-btn.active"
+    );
+    activeBtn?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [isLuciEmbed, activeTab]);
 
   useEffect(() => {
     if (running || !hasBinary || lastError) {
@@ -211,39 +258,97 @@ export function Titlebar({
   };
 
   const activeThemeMeta = getThemeOption(theme);
+  const latestVerLabel = appUpdate?.hasUpdate
+    ? `v${appUpdate.latestVersion.replace(/^v/i, "")}`
+    : null;
 
   return (
     <>
-      <header className="topbar" onMouseDown={onStartDrag}>
-      <div className="topbar-left">
-        <div
-          style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}
-          title={!running && lastError ? lastError : undefined}
-        >
-          <span
-            className={`status-dot ${running ? "" : "offline"}`}
-            role="status"
-            aria-label={statusLabel}
-          />
-          <span className={`status-text ${running ? "" : "offline"}`}>
-            {statusLabel}
-          </span>
-        </div>
-        <span className="topbar-sep" aria-hidden="true">
-          |
-        </span>
-        <span className="topbar-ver">内核 {formatCoreVersion(version)}</span>
-        <span className="topbar-ram-pill">
-          <Cpu size={13} />
-          <span>RAM {formatMemory(memoryBytes)}</span>
-        </span>
-        {runtimeMode === "openwrt" && (
-          <span className="topbar-openwrt-pill" title="运行在 OpenWrt 路由器 Web 管理模式">
-            <Router size={12} />
-            <span>OpenWrt</span>
-          </span>
+      <header
+        className={`topbar ${isLuciEmbed ? "luci-embed-topbar" : ""}`}
+        onMouseDown={onStartDrag}
+      >
+        {isLuciEmbed ? (
+          <div
+            className="embed-nav-row"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div
+              className="embed-brand-pill"
+              title={!running && lastError ? lastError : `Mio · 内核 ${formatCoreVersion(version)} · RAM ${formatMemory(memoryBytes)}`}
+            >
+              <img src={mioLogo} alt="Mio" className="embed-brand-logo" />
+              <span
+                className={`status-dot ${running ? "" : "offline"}`}
+                role="status"
+                aria-label={statusLabel}
+              />
+              <span className="embed-brand-name">Mio</span>
+            </div>
+
+            <nav
+              ref={embedTabsRef}
+              aria-label="主导航"
+              className="embed-tabs"
+              onWheel={(e) => {
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && embedTabsRef.current) {
+                  embedTabsRef.current.scrollLeft += e.deltaY;
+                }
+              }}
+            >
+              {EMBED_NAV_ITEMS.filter(
+                (item) => !item.openwrtOnly || runtimeMode === "openwrt"
+              ).map(({ id, label, icon: Icon }) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    className={`embed-tab-btn ${active ? "active" : ""}`}
+                    onClick={() => onSelectTab?.(id)}
+                  >
+                    <Icon size={14} strokeWidth={active ? 2.1 : 1.8} />
+                    <span>{label}</span>
+                    {id === "connections" && activeConnCount > 0 && (
+                      <span className="embed-tab-count">{activeConnCount}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        ) : (
+          <div className="topbar-left">
+            <div
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}
+              title={!running && lastError ? lastError : undefined}
+            >
+              <span
+                className={`status-dot ${running ? "" : "offline"}`}
+                role="status"
+                aria-label={statusLabel}
+              />
+              <span className={`status-text ${running ? "" : "offline"}`}>
+                {statusLabel}
+              </span>
+            </div>
+            <span className="topbar-sep" aria-hidden="true">
+              |
+            </span>
+            <span className="topbar-ver">内核 {formatCoreVersion(version)}</span>
+            <span className="topbar-ram-pill">
+              <Cpu size={13} />
+              <span>RAM {formatMemory(memoryBytes)}</span>
+            </span>
+            {runtimeMode === "openwrt" && (
+              <span className="topbar-openwrt-pill" title="运行在 OpenWrt 路由器 Web 管理模式">
+                <Router size={12} />
+                <span>OpenWrt</span>
+              </span>
+            )}
+          </div>
         )}
-      </div>
 
       <div
         className="topbar-right"
@@ -251,7 +356,7 @@ export function Titlebar({
         onDoubleClick={(e) => e.stopPropagation()}
       >
         {showSearch && (
-          <label className="topbar-search">
+          <label className={`topbar-search ${isLuciEmbed ? "compact" : ""}`}>
             <Search size={15} className="topbar-search-icon" />
             <input
               ref={searchInputRef}
@@ -281,12 +386,25 @@ export function Titlebar({
               >
                 <X size={12} />
               </button>
-            ) : (
+            ) : !isLuciEmbed ? (
               <span className="topbar-kbd" aria-hidden="true">
                 {platform === "macos" ? "⌘K" : "Ctrl K"}
               </span>
-            )}
+            ) : null}
           </label>
+        )}
+
+        {latestVerLabel && onOpenUpdateModal && (
+          <button
+            type="button"
+            className="topbar-update-pill"
+            onClick={onOpenUpdateModal}
+            title={appUpdate?.message || `发现新版本 ${latestVerLabel}，点击查看更新`}
+          >
+            <ArrowUpCircle size={13} />
+            <span className="topbar-update-prefix">新版本 </span>
+            <span>{latestVerLabel}</span>
+          </button>
         )}
 
         <button
@@ -301,6 +419,24 @@ export function Titlebar({
         >
           <Palette size={15} />
         </button>
+
+        {isLuciEmbed && (
+          <button
+            type="button"
+            className="win-btn"
+            onClick={() => {
+              if (typeof window !== "undefined") {
+                const next = new URL(window.location.href);
+                next.searchParams.delete("embed");
+                window.open(next.toString(), "_blank", "noopener,noreferrer");
+              }
+            }}
+            title="在独立标签页全屏打开 Mio"
+            aria-label="在独立标签页打开"
+          >
+            <ExternalLink size={15} />
+          </button>
+        )}
 
         {runtimeMode === "openwrt" && authRequired && onLogout && (
           <button

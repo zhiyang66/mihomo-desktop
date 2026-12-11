@@ -9,6 +9,7 @@ import {
   Rss,
   Settings,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import { formatUptime } from "../lib/format";
@@ -22,12 +23,14 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   activeConnCount: number;
   hasAppUpdate?: boolean;
+  latestAppVersion?: string | null;
   onOpenUpdateModal?: () => void;
   subLabel: string;
   running: boolean;
   trafficRemainingText?: string | null;
   trafficRemainingPercent?: number | null;
   startedAt?: number | null;
+  windowVisible?: boolean;
   platform: DesktopPlatform;
   runtimeMode?: RuntimeMode;
   onMinimize: () => void;
@@ -48,20 +51,46 @@ const NAV_ITEMS: {
   { id: "connections", label: "连接", icon: Link2 },
   { id: "devices", label: "设备分流", icon: MonitorSmartphone, openwrtOnly: true },
   { id: "rules", label: "规则", icon: Route },
+  { id: "logs", label: "运行日志", icon: Terminal, openwrtOnly: true },
   { id: "settings", label: "设置", icon: Settings },
 ];
+
+function SidebarUptime({
+  startedAt,
+  windowVisible,
+}: {
+  startedAt?: number | null;
+  windowVisible: boolean;
+}) {
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!startedAt || !windowVisible) return;
+    setTick((v) => v + 1);
+    const id = window.setInterval(() => setTick((v) => v + 1), 30_000);
+    return () => window.clearInterval(id);
+  }, [startedAt, windowVisible]);
+
+  return (
+    <span className="summary-meta mono">
+      {startedAt ? `运行 ${formatUptime(startedAt)}` : "未运行"}
+    </span>
+  );
+}
 
 export function Sidebar({
   activeTab,
   onSelectTab,
   activeConnCount,
   hasAppUpdate = false,
+  latestAppVersion,
   onOpenUpdateModal,
   subLabel,
   running,
   trafficRemainingText,
   trafficRemainingPercent,
   startedAt,
+  windowVisible = true,
   platform,
   runtimeMode = "desktop",
   onMinimize,
@@ -69,16 +98,6 @@ export function Sidebar({
   onClose,
   onStartDrag,
 }: SidebarProps) {
-  const [tick, setTick] = useState(0);
-
-  useEffect(() => {
-    if (!startedAt) return;
-    const id = window.setInterval(() => setTick((v) => v + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [startedAt]);
-
-  void tick;
-  const uptimeText = formatUptime(startedAt);
   const hasTrafficBar =
     typeof trafficRemainingPercent === "number" &&
     Number.isFinite(trafficRemainingPercent);
@@ -176,7 +195,9 @@ export function Sidebar({
                       }
                     }}
                   >
-                    新版本
+                    {latestAppVersion
+                      ? `v${latestAppVersion.replace(/^v/i, "")}`
+                      : "新版本"}
                   </span>
                 )}
               </button>
@@ -222,7 +243,7 @@ export function Sidebar({
         )}
 
         <div className="summary-row" style={{ paddingTop: hasTrafficBar ? 4 : 2 }}>
-          <span className="summary-meta mono">运行 {uptimeText}</span>
+          <SidebarUptime startedAt={startedAt} windowVisible={windowVisible} />
           {hasTrafficBar && (
             <span className="summary-meta mono">余量 {clampedRemain}%</span>
           )}

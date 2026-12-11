@@ -17,6 +17,7 @@ import type {
   RuleProviderItem,
   RuleSetEntriesPage,
   RuleSetGlobalMatch,
+  RouterDiagnosticsLog,
   RuntimeInfo,
   RuntimeMode,
   SubscriptionInspection,
@@ -137,7 +138,7 @@ export async function initRuntime(): Promise<RuntimeInfo> {
     currentRuntimeMode = "desktop";
     currentRuntimeInfo = {
       runtime: "desktop",
-      version: "1.1.0",
+      version: "1.1.1",
       arch: "desktop",
       authRequired: false,
       authenticated: true,
@@ -174,7 +175,7 @@ export async function initRuntime(): Promise<RuntimeInfo> {
   currentRuntimeMode = "preview";
   currentRuntimeInfo = {
     runtime: "preview",
-    version: "1.1.0",
+    version: "1.1.1",
     arch: "preview",
     authRequired: false,
     authenticated: true,
@@ -254,6 +255,8 @@ let previewState: AppStateSnapshot = {
       logLevel: "info",
       tunStack: "mixed",
       dnsFakeIp: true,
+      autoCheckUpdate: true,
+      updateCheckIntervalMins: 60,
     },
     subscriptions: [
       {
@@ -460,7 +463,7 @@ let previewState: AppStateSnapshot = {
   core: {
     running: true,
     version: "v1.19.34",
-    appVersion: "1.1.0",
+    appVersion: "1.1.1",
     binaryPath: "src-tauri/binaries/mihomo-x86_64-unknown-linux-gnu",
     configPath: "~/.config/kaze/runtime/config.yaml",
     dataDir: "~/.config/kaze",
@@ -1602,6 +1605,36 @@ export const api = {
     }
     previewLogs = [];
   },
+  async getRouterLogs(scope: "mio" | "all" = "mio"): Promise<RouterDiagnosticsLog> {
+    if (isOpenWrt()) {
+      return owrtFetch<RouterDiagnosticsLog>(
+        `/api/router-logs?scope=${encodeURIComponent(scope)}`
+      );
+    }
+    return {
+      systemLogs: [
+        {
+          time: "13:25:05",
+          level: "info",
+          message: "daemon.info kaze-openwrt: Mio OpenWrt Web UI listening on http://0.0.0.0:9098",
+        },
+        {
+          time: "13:25:06",
+          level: "info",
+          message: "OpenWrt 透明代理已启用：fw4 放行 kaze-tun 转发 + 局域网 DNS 53→:1053",
+        },
+      ],
+      memTotalKb: 1048576,
+      memAvailableKb: 642048,
+      swapTotalKb: 332796,
+      swapFreeKb: 320000,
+      tunIfaceUp: true,
+      fw4RulesInstalled: true,
+      dnsPort: 1053,
+      conflicts: [],
+      conflictHint: null,
+    };
+  },
   async getGeneratedYaml(): Promise<string> {
     if (isTauri()) return invoke("get_generated_yaml");
     if (isOpenWrt()) {
@@ -1614,32 +1647,25 @@ export const api = {
     if (isTauri()) return invoke("check_app_update");
     if (isOpenWrt()) return owrtFetch<AppUpdateInfo>("/api/updates/app");
     return {
-      currentVersion: "1.0.1",
-      latestVersion: "1.0.2",
-      hasUpdate: true,
-      releaseName: "Mio v1.0.2",
+      currentVersion: "1.1.1",
+      latestVersion: "1.1.1",
+      hasUpdate: false,
+      releaseName: "Mio v1.1.1",
       releaseNotes: [
-        "### 新增功能",
-        "- **品牌升级为 Mio + 全新视觉图标**：启用全新 Logo 与桌面/托盘图标。",
-        "- **订阅流量与到期可视化**：自动识别 `Subscription-Userinfo` 响应头及 YAML 流量节点，在订阅卡片中展示已用/剩余流量进度条与到期倒计时。",
-        "- **OpenWrt 路由器支持**：新增轻量级 Rust Web 服务端与 `.ipk` 安装包。",
-        "- **更新日志 Markdown 渲染与跨端自动安装**：",
-        "  - 原生渲染标题、列表、行内代码与链接；",
-        "  - Linux / macOS / Windows 一键下载后自动提权覆盖安装并重启；",
-        "  - GitHub API 403 限流时自动切换网页通道免限流检测。",
-        "",
-        "---",
-        "",
-        "> Google 与 Antigravity / Cloud Code / Vertex AI 流量已统一归入 **AI 服务** 分组，老版本配置启动时将自动迁移。",
+        "### 新增与优化",
+        "- **OpenWrt 透明代理稳定性与防冲突保护**：自动检测 OpenClash / PassWall / HomeProxy 等冲突代理，避免双向回环与内存爆满；按内存自动注入 Go `GOMEMLIMIT`。",
+        "- **OpenWrt LuCI 右侧直嵌面板与专属运行日志**：点击 LuCI `服务 → Mio` 直接在右侧展示完整单行顶栏界面，新增双源运行日志与诊断条。",
+        "- **定时自动检测更新与限流兜底**：默认每小时后台静默检测，顶栏常驻新版本提示；遇 GitHub API 403/429 限流自动跨区切节点，全限流时自动直连获取。",
+        "- **桌面端低占用优化**：移除 60fps 无限动画与模糊层，窗口最小化/隐藏至托盘时自动暂停轮询。",
       ].join("\n"),
       publishedAt: new Date().toISOString(),
       htmlUrl: "https://github.com/zhiyang66/mio/releases",
-      assetName: "Mio_1.0.2_amd64.deb",
+      assetName: "Mio_1.1.1_amd64.deb",
       assetSize: 26_800_000,
       downloadUrl:
-        "https://github.com/zhiyang66/mio/releases/download/v1.0.2/Mio_1.0.2_amd64.deb",
+        "https://github.com/zhiyang66/mio/releases/download/v1.1.1/Mio_1.1.1_amd64.deb",
       repoUrl: "https://github.com/zhiyang66/mio",
-      message: "发现新版本 v1.0.2，支持一键下载并自动安装",
+      message: "当前已是最新版本 v1.1.1",
     };
   },
   async downloadAppUpdate(
