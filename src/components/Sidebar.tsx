@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Cpu,
   Globe,
@@ -29,6 +29,7 @@ interface SidebarProps {
   running: boolean;
   hasBinary: boolean;
   lastError?: string | null;
+  appVersion?: string | null;
   version?: string | null;
   memoryBytes: number;
   startedAt?: number | null;
@@ -90,6 +91,7 @@ export function Sidebar({
   running,
   hasBinary,
   lastError,
+  appVersion,
   version,
   memoryBytes,
   startedAt,
@@ -102,6 +104,53 @@ export function Sidebar({
   onStartDrag,
 }: SidebarProps) {
   const [bootTimedOut, setBootTimedOut] = useState(false);
+  const navListRef = useRef<HTMLElement>(null);
+  const sliderMountedRef = useRef(false);
+  const [slider, setSlider] = useState<{
+    top: number;
+    height: number;
+    ready: boolean;
+    animate: boolean;
+  }>({ top: 0, height: 0, ready: false, animate: false });
+
+  useLayoutEffect(() => {
+    const navEl = navListRef.current;
+    if (!navEl) return;
+    const activeBtn = navEl.querySelector<HTMLElement>(".nav-btn.active");
+    if (!activeBtn) {
+      setSlider((prev) => (prev.ready ? { ...prev, ready: false } : prev));
+      return;
+    }
+    const shouldAnimate = sliderMountedRef.current;
+    sliderMountedRef.current = true;
+    setSlider({
+      top: activeBtn.offsetTop,
+      height: activeBtn.offsetHeight,
+      ready: true,
+      animate: shouldAnimate,
+    });
+  }, [activeTab, runtimeMode]);
+
+  useEffect(() => {
+    const navEl = navListRef.current;
+    if (!navEl || typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(() => {
+      const activeBtn = navEl.querySelector<HTMLElement>(".nav-btn.active");
+      if (!activeBtn) return;
+      setSlider((prev) =>
+        prev.top === activeBtn.offsetTop && prev.height === activeBtn.offsetHeight
+          ? prev
+          : {
+              ...prev,
+              top: activeBtn.offsetTop,
+              height: activeBtn.offsetHeight,
+              ready: true,
+            }
+      );
+    });
+    ro.observe(navEl);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (running || !hasBinary || lastError) {
@@ -174,7 +223,17 @@ export function Sidebar({
         </div>
 
         {/* Primary Navigation */}
-        <nav aria-label="主导航" className="nav-list">
+        <nav ref={navListRef} aria-label="主导航" className="nav-list">
+          {slider.ready && (
+            <span
+              className={`nav-active-slider ${slider.animate ? "animated" : ""}`}
+              style={{
+                transform: `translateY(${slider.top}px)`,
+                height: slider.height,
+              }}
+              aria-hidden="true"
+            />
+          )}
           {NAV_ITEMS.filter(
             (item) => !item.openwrtOnly || runtimeMode === "openwrt"
           ).map(({ id, label, icon: Icon }) => {
@@ -184,7 +243,7 @@ export function Sidebar({
                 key={id}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                className={`nav-btn ${active ? "active" : ""}`}
+                className={`nav-btn ${active ? "active" : ""} ${active && slider.ready ? "with-slider" : ""}`}
                 onClick={() => onSelectTab(id)}
               >
                 <span className="nav-btn-left">
@@ -211,13 +270,13 @@ export function Sidebar({
         </nav>
       </div>
 
-      {/* Bottom-Left Core Status Card */}
+      {/* Bottom-Left Status Card */}
       <div
         className="sidebar-foot"
         title={
           !running && lastError
             ? lastError
-            : `Mihomo ${formatCoreVersion(version)} · RAM ${formatMemory(memoryBytes)}`
+            : `Mio ${appVersion ? `v${appVersion.replace(/^v/i, "")}` : "—"} · Mihomo ${formatCoreVersion(version)} · RAM ${formatMemory(memoryBytes)}`
         }
       >
         <div className="summary-row">
@@ -231,7 +290,9 @@ export function Sidebar({
               {statusLabel}
             </span>
           </span>
-          <span className="sidebar-core-ver mono">{formatCoreVersion(version)}</span>
+          <span className="sidebar-core-ver mono">
+            {appVersion ? `v${appVersion.replace(/^v/i, "")}` : "—"}
+          </span>
         </div>
 
         <div className="summary-row sidebar-core-meta-row">

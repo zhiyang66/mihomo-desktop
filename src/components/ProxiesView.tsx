@@ -22,6 +22,7 @@ import {
 import { HelpTip } from "./HelpTip";
 import { NodeHealthView } from "./NodeHealthView";
 import { SelectMenu, type SelectOption } from "./SelectMenu";
+import { SlidingTabs } from "./SlidingTabs";
 import type {
   CustomProxyGroup,
   CustomRule,
@@ -488,7 +489,12 @@ export function ProxiesView({
       {/* Unified Proxies Sub-View Bar: Strategy Groups | Global Node Radar */}
       <section aria-label="代理视图切换与操作" className="card proxies-util-bar">
         <div className="proxies-util-left">
-          <div role="tablist" aria-label="代理视图模式" className="seg-tabs">
+          <SlidingTabs
+            activeKey={subView}
+            role="tablist"
+            aria-label="代理视图模式"
+            className="seg-tabs"
+          >
             <button
               type="button"
               role="tab"
@@ -509,7 +515,7 @@ export function ProxiesView({
               <Activity size={14} />
               <span>全球节点雷达</span>
             </button>
-          </div>
+          </SlidingTabs>
 
           {subView === "groups" && proxies.groups.length > 0 && (
             <div className="proxies-util-meta">
@@ -914,7 +920,13 @@ export function ProxiesView({
                   {(regionTabs.length > 0 || showSubFilter) && (
                     <div className="group-filter-bar">
                       {regionTabs.length > 0 ? (
-                        <div role="tablist" aria-label="地区筛选" className="seg-tabs">
+                        <SlidingTabs
+                          activeKey={activeRegionCode}
+                          syncKey={`${subMatchedNodes.length}-${regionTabs.length}`}
+                          role="tablist"
+                          aria-label="地区筛选"
+                          className="seg-tabs"
+                        >
                           <button
                             type="button"
                             role="tab"
@@ -947,7 +959,7 @@ export function ProxiesView({
                               {shortRegionLabel(spec)}
                             </button>
                           ))}
-                        </div>
+                        </SlidingTabs>
                       ) : (
                         <span className="mono" style={{ fontSize: 12, color: "var(--text-sub)" }}>
                           共 {subMatchedNodes.length} 个可选项

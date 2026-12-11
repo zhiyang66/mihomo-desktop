@@ -12,6 +12,7 @@ import {
   SignalMedium,
 } from "lucide-react";
 import { formatAxisRate, formatBytes, formatRate } from "../lib/format";
+import { SlidingTabs } from "./SlidingTabs";
 import {
   delayBadgeClass,
   delayToLatencyTier,
@@ -244,7 +245,12 @@ export function HomeView({
       {/* Section 1: Quick Control Bar */}
       <section aria-label="快捷控制栏" className="card home-toolbar">
         <div className="home-toolbar-left">
-          <div role="tablist" aria-label="代理模式" className="seg-tabs">
+          <SlidingTabs
+            activeKey={settings.mode}
+            role="tablist"
+            aria-label="代理模式"
+            className="seg-tabs"
+          >
             {(
               [
                 ["rule", "规则 Rule"],
@@ -263,7 +269,7 @@ export function HomeView({
                 {label}
               </button>
             ))}
-          </div>
+          </SlidingTabs>
 
           <div className="toggle-inline-group">
             {runtimeMode !== "openwrt" && (

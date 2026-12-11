@@ -58,8 +58,8 @@
   justify-content: space-between;
   gap: 8px;
   min-height: 108px;
-  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    box-shadow 160ms ease, border-color 160ms ease;
+  transition: transform 300ms var(--spring),
+    box-shadow 220ms ease, border-color 160ms ease;
 }
 
 .kpi-card.clickable {
@@ -67,8 +67,12 @@
 }
 
 .kpi-card.clickable:hover {
-  transform: translateY(-2px);
+  transform: translateY(-3px) scale(1.01);
   box-shadow: var(--shadow-hover);
+}
+
+.kpi-card.clickable:active {
+  transform: scale(0.97);
 }
 
 .kpi-head {
@@ -180,6 +184,7 @@
   overflow-y: auto;
   padding: 14px 16px 16px;
   background: var(--surface-card);
+  animation: accordion-reveal 260ms var(--spring-soft) both;
 }
 
 .node-card {
@@ -194,24 +199,25 @@
   background: var(--surface-tile);
   text-align: left;
   cursor: pointer;
-  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    box-shadow 160ms ease, border-color 160ms ease, background-color 140ms ease;
+  transition: transform 300ms var(--spring),
+    box-shadow 220ms ease, border-color 180ms ease, background-color 160ms ease;
 }
 
 .node-card:hover {
-  transform: translateY(-2px);
+  transform: translateY(-3px) scale(1.012);
   background: var(--surface-tile-hover);
   box-shadow: var(--shadow-hover);
 }
 
 .node-card:active {
-  transform: scale(0.98);
+  transform: scale(0.955);
 }
 
 .node-card.selected {
   background: var(--primary-tint);
   border-color: var(--primary-border);
   box-shadow: 0 2px 10px -2px var(--primary-ring);
+  animation: select-pop 320ms var(--spring);
 }
 
 .node-card-head {
@@ -270,16 +276,17 @@
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 260ms var(--spring);
 }
 
 .kpi-copy-btn:hover {
   background: var(--primary-tint);
   color: var(--on-primary-tint);
+  transform: translateY(-1px);
 }
 
 .kpi-copy-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.9);
 }
 
 
@@ -441,6 +448,7 @@
   padding: 10px 16px;
   background: var(--surface-card);
   border-bottom: 1px solid var(--divider);
+  animation: accordion-reveal 220ms var(--spring-soft) both;
 }
 
 .group-filter-right {
@@ -461,7 +469,7 @@
 
 .group-chevron {
   color: var(--text-sub);
-  transition: transform 160ms var(--ease-state);
+  transition: transform 300ms var(--spring);
 }
 
 .group-chevron.collapsed {
@@ -534,13 +542,17 @@
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, transform 160ms var(--spring);
+  transition: background-color 140ms ease, color 140ms ease, transform 280ms var(--spring);
 }
 
 .health-region-active-chip:hover {
   background: var(--primary);
   color: var(--on-primary);
-  transform: translateY(-1px);
+  transform: translateY(-1px) scale(1.03);
+}
+
+.health-region-active-chip:active {
+  transform: scale(0.93);
 }
 
 .health-map-card {
@@ -569,10 +581,19 @@
   width: 100%;
   border-radius: var(--radius-md);
   background: var(--map-canvas-bg);
+  box-shadow: inset 0 0 0 1px var(--map-hud-border);
   overflow: hidden;
   aspect-ratio: 1000 / 480;
-  min-height: 280px;
-  max-height: 440px;
+  min-height: 300px;
+  max-height: 468px;
+}
+
+.world-map-viewport {
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
+  transition: transform 540ms var(--spring-soft);
+  will-change: transform;
 }
 
 .world-map-svg {
@@ -584,16 +605,25 @@
 .world-map-graticule path {
   fill: none;
   stroke: var(--map-graticule);
-  stroke-width: 0.7;
-  stroke-dasharray: 3 4;
+  stroke-width: 0.6;
+  stroke-dasharray: 2.5 4.5;
+}
+
+.world-map-graticule path.world-map-equator {
+  stroke: var(--map-equator);
+  stroke-dasharray: 5 5;
+}
+
+.world-map-countries {
+  filter: drop-shadow(0 2px 3px var(--map-land-shadow));
 }
 
 .world-country-path {
   fill: var(--map-land-fill);
   stroke: var(--map-land-stroke);
-  stroke-width: 0.55;
+  stroke-width: 0.5;
   stroke-linejoin: round;
-  transition: fill 160ms ease, stroke 160ms ease, filter 160ms ease;
+  transition: fill 180ms ease, stroke 180ms ease, filter 180ms ease;
 }
 
 .world-country-path:hover {
@@ -604,12 +634,30 @@
   cursor: pointer;
 }
 
-.world-country-path.has-nodes:hover {
-  filter: brightness(1.08);
+.world-country-path.has-nodes:hover,
+.world-country-path.has-nodes.hovered {
+  filter: brightness(1.12);
 }
 
 .world-country-path.selected {
-  filter: drop-shadow(0 0 6px var(--primary-ring));
+  filter: drop-shadow(0 0 7px var(--primary-ring)) brightness(1.1);
+}
+
+.world-arc-path {
+  transition: stroke-opacity 220ms ease, stroke-width 220ms ease;
+}
+
+@keyframes world-arc-flow {
+  from {
+    stroke-dashoffset: 46;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.world-arc-flow {
+  animation: world-arc-flow 1.35s linear infinite;
 }
 
 .world-pin-group {
@@ -617,59 +665,249 @@
   outline: none;
 }
 
+.world-pin-group circle {
+  transition: r 260ms var(--spring-soft), fill-opacity 180ms ease;
+}
+
 .world-pin-group:focus-visible circle:nth-of-type(2) {
   stroke: var(--primary);
-  stroke-width: 2.5;
+  stroke-width: 2.2;
 }
 
 .world-pin-pulse {
-  opacity: 0.28;
   pointer-events: none;
 }
 
 .world-pin-count {
   font-family: var(--font-mono);
-  font-size: 7.5px;
+  font-size: 7px;
   font-weight: 700;
   fill: #ffffff;
   pointer-events: none;
   user-select: none;
 }
 
+.world-pin-tag-text {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  fill: var(--map-label-fg);
+  user-select: none;
+}
+
+/* Frosted Glass Floating HUD inside Map Stage */
+.world-map-hud {
+  position: absolute;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.world-map-hud > * {
+  pointer-events: auto;
+}
+
+.world-map-hud-tl {
+  top: 12px;
+  left: 12px;
+}
+
+.world-map-hud-tr {
+  top: 12px;
+  right: 12px;
+}
+
+.world-map-hud-bl {
+  bottom: 12px;
+  left: 12px;
+}
+
+.world-map-hud-br {
+  bottom: 12px;
+  right: 12px;
+}
+
+.world-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  background: var(--map-hud-bg);
+  box-shadow: inset 0 0 0 1px var(--map-hud-border), 0 4px 14px -4px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.world-hud-pill.muted {
+  color: var(--text-sub);
+  animation: pill-pop 200ms var(--spring-soft) both;
+}
+
+.world-hud-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 3px var(--success-bg);
+  flex-shrink: 0;
+}
+
+.world-hud-sep {
+  width: 1px;
+  height: 11px;
+  background: var(--border-strong);
+  opacity: 0.6;
+}
+
+.world-hud-accent {
+  color: var(--success-fg);
+  font-weight: 600;
+}
+
+.world-hud-legend {
+  height: 26px;
+  padding: 0 10px;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.world-hud-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  border: none;
+  background: var(--map-hud-bg);
+  box-shadow: inset 0 0 0 1px var(--map-hud-border), 0 4px 14px -4px rgba(15, 23, 42, 0.16);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  animation: pill-pop 240ms var(--spring) both;
+  transition: background-color 140ms ease, color 140ms ease, transform 240ms var(--spring);
+}
+
+.world-hud-action:hover {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  transform: translateY(-1px);
+}
+
+.world-hud-action:active {
+  transform: scale(0.93);
+}
+
+.world-map-zoom-tabs {
+  background: var(--map-hud-bg);
+  box-shadow: inset 0 0 0 1px var(--map-hud-border), 0 4px 14px -4px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  border-radius: var(--radius-full);
+  padding: 3px;
+}
+
+.world-map-zoom-tabs .seg-btn {
+  border-radius: var(--radius-full);
+  height: 24px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.world-map-zoom-tabs .seg-slider {
+  border-radius: var(--radius-full);
+}
+
 .world-map-tooltip {
   position: absolute;
   transform: translate(-50%, calc(-100% - 14px));
-  z-index: 20;
+  z-index: 24;
   pointer-events: none;
-  min-width: 162px;
-  padding: 8px 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-solid, var(--surface-card));
+  min-width: 178px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--map-hud-border);
+  background: var(--map-hud-bg);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  transition: left 140ms var(--ease-enter), top 140ms var(--ease-enter);
+}
+
+.world-map-tooltip.below {
+  transform: translate(-50%, 16px);
 }
 
 .world-map-tooltip-title {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
 }
 
+.world-tooltip-latency {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.world-tooltip-bar {
+  width: 100%;
+  height: 4px;
+  border-radius: var(--radius-full);
+  background: var(--surface-high);
+  overflow: hidden;
+}
+
+.world-tooltip-bar-fill {
+  height: 100%;
+  border-radius: var(--radius-full);
+  transition: width 240ms var(--ease-enter);
+}
+
 .world-map-tooltip-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px;
   font-size: 11px;
   color: var(--text-sub);
   white-space: nowrap;
+}
+
+.world-map-tooltip-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--divider);
+  padding-top: 5px;
+}
+
+@media (max-width: 720px) {
+  .world-map-hud-bl {
+    display: none;
+  }
+  .world-hud-pill {
+    height: 25px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
 }
 
 .health-map-foot {
@@ -718,7 +956,7 @@
   gap: 5px;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease,
-    transform 160ms var(--spring);
+    transform 260ms var(--spring);
 }
 
 .health-region-pill:hover {
@@ -727,10 +965,15 @@
   transform: translateY(-1px);
 }
 
+.health-region-pill:active {
+  transform: scale(0.93);
+}
+
 .health-region-pill.active {
   background: var(--primary-tint);
   color: var(--on-primary-tint);
   font-weight: 600;
+  animation: pill-pop 260ms var(--spring);
 }
 
 .health-list-card {
@@ -763,12 +1006,13 @@
   justify-content: space-between;
   gap: 10px;
   min-width: 0;
-  transition: background-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease, box-shadow 200ms ease, transform 280ms var(--spring);
 }
 
 .health-node-row:hover {
   background: var(--surface-tile-hover);
   box-shadow: var(--shadow-hover);
+  transform: translateY(-2px);
 }
 
 .health-node-row.unhealthy {
@@ -854,12 +1098,12 @@
   flex-direction: column;
   justify-content: space-between;
   gap: 12px;
-  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    box-shadow 160ms ease, border-color 160ms ease, background-color 140ms ease;
+  transition: transform 300ms var(--spring),
+    box-shadow 220ms ease, border-color 160ms ease, background-color 160ms ease;
 }
 
 .sub-card:hover {
-  transform: translateY(-2px);
+  transform: translateY(-3px);
   box-shadow: var(--shadow-hover);
 }
 
@@ -943,7 +1187,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 260ms var(--spring);
 }
 
 .conn-noise-btn:hover {
@@ -1066,7 +1310,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  animation: modal-pop 140ms var(--ease-enter) both;
+  animation: popover-pop 220ms var(--spring) both;
 }
 
 .conn-quick-item {
@@ -1080,7 +1324,11 @@
   gap: 10px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 110ms ease;
+  transition: background-color 120ms ease, transform 240ms var(--spring);
+}
+
+.conn-quick-item:active {
+  transform: scale(0.97);
 }
 
 .conn-quick-item:hover {
@@ -1257,8 +1505,8 @@
   background: var(--surface-container);
   color: var(--text);
   font-weight: 500;
-  transition: background-color 130ms ease, color 130ms ease,
-    transform 160ms var(--spring);
+  transition: background-color 140ms ease, color 140ms ease,
+    transform 260ms var(--spring);
 }
 
 .rule-priority-step.primary {
@@ -1270,6 +1518,10 @@
 .rule-priority-step.clickable:hover {
   background: var(--surface-high);
   transform: translateY(-1px);
+}
+
+.rule-priority-step.clickable:active {
+  transform: scale(0.94);
 }
 
 .rule-priority-step.primary.clickable:hover {
@@ -1505,12 +1757,17 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 260ms var(--spring);
 }
 
 .mode-status-pill:hover {
   background: var(--primary-tint);
   color: var(--on-primary-tint);
+  transform: translateY(-1px);
+}
+
+.mode-status-pill:active {
+  transform: scale(0.94);
 }
 
 .mode-status-dot {
@@ -1581,7 +1838,7 @@
   display: flex;
   flex-direction: column;
   gap: 22px;
-  animation: panel-enter 200ms var(--ease-enter) both;
+  animation: panel-enter 300ms var(--spring-soft) both;
 }
 
 .settings-group {
@@ -1717,12 +1974,13 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  transition: background-color 180ms ease, color 180ms ease;
+  transition: transform 340ms var(--spring-jelly), background-color 200ms ease, color 200ms ease;
 }
 
 .settings-hero-icon.active {
   background: var(--success-bg);
   color: var(--success-fg);
+  animation: nav-icon-hop 360ms var(--spring-jelly);
 }
 
 .settings-hero-right {
@@ -1864,7 +2122,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  animation: modal-pop 140ms var(--ease-enter) both;
+  animation: popover-pop 220ms var(--spring) both;
 }
 
 .theme-picker-head {
@@ -1934,21 +2192,23 @@
   color: var(--text);
   text-align: left;
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease, transform 100ms ease,
-    box-shadow 140ms ease;
+  transition: border-color 160ms ease, background-color 160ms ease, transform 280ms var(--spring),
+    box-shadow 200ms ease;
 }
 
 .theme-option-card:hover {
   background: var(--surface-container);
+  transform: translateY(-2px);
 }
 
 .theme-option-card:active {
-  transform: scale(0.985);
+  transform: scale(0.955);
 }
 
 .theme-option-card.active {
   border-color: var(--primary-border);
   background: var(--primary-tint);
+  animation: select-pop 320ms var(--spring);
 }
 
 .theme-option-swatch {
@@ -2003,18 +2263,23 @@
   color: var(--primary);
   flex-shrink: 0;
   display: block;
+  animation: check-pop 280ms var(--spring-jelly);
 }
 
 /* ---------- Builtin Rulesets Clickable Cards & Cross-Ruleset Reverse Lookup ---------- */
 .rule-provider-pill.clickable {
   cursor: pointer;
-  transition: background-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  transition: background-color 160ms ease, box-shadow 200ms ease, transform 280ms var(--spring);
 }
 
 .rule-provider-pill.clickable:hover {
   background: var(--surface-tile-hover);
   box-shadow: var(--shadow-hover);
-  transform: translateY(-1px);
+  transform: translateY(-2px);
+}
+
+.rule-provider-pill.clickable:active {
+  transform: scale(0.97);
 }
 
 .ruleset-global-search-box {
@@ -2143,12 +2408,17 @@
   background: var(--primary-tint);
   color: var(--on-primary-tint);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 260ms var(--spring);
 }
 
 .ruleset-sample-act:hover {
   background: var(--primary);
   color: var(--on-primary);
+  transform: translateY(-1px);
+}
+
+.ruleset-sample-act:active {
+  transform: scale(0.92);
 }
 
 .ruleset-sample-act.done {
@@ -2370,17 +2640,23 @@
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 260ms var(--spring);
 }
 
 .logs-filter-pill:hover {
   background: var(--surface-high);
   color: var(--text);
+  transform: translateY(-1px);
+}
+
+.logs-filter-pill:active {
+  transform: scale(0.93);
 }
 
 .logs-filter-pill.active {
   background: var(--primary-tint);
   color: var(--on-primary-tint);
+  animation: pill-pop 260ms var(--spring);
 }
 
 .logs-filter-pill.error.active {

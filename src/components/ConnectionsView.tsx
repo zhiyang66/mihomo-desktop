@@ -18,6 +18,7 @@ import {
 import { formatBytes, formatDuration, formatRate } from "../lib/format";
 import { resolveTopLevelApp } from "../lib/processGroup";
 import { Modal } from "./Modal";
+import { SlidingTabs } from "./SlidingTabs";
 import type {
   ConnectionItem,
   ConnectionsSnapshot,
@@ -739,7 +740,13 @@ export function ConnectionsView({
       {/* Section 1: Connections Top Bar with Normal / Process / Closed Tabs */}
       <section aria-label="连接状态与操作" className="card home-toolbar">
         <div className="home-toolbar-left">
-          <div role="tablist" aria-label="连接视图切换" className="seg-tabs">
+          <SlidingTabs
+            activeKey={effectiveTab}
+            syncKey={`${activeConnStats.visibleTotal}-${procStats.all}-${closedConnStats.visibleTotal}`}
+            role="tablist"
+            aria-label="连接视图切换"
+            className="seg-tabs"
+          >
             <button
               type="button"
               role="tab"
@@ -770,7 +777,7 @@ export function ConnectionsView({
             >
               <span>已关闭 ({closedConnStats.visibleTotal})</span>
             </button>
-          </div>
+          </SlidingTabs>
 
           <div className="rate-inline">
             <span
@@ -856,7 +863,14 @@ export function ConnectionsView({
         <div className="conn-filter-bar">
           <div className="conn-filter-left">
             {effectiveTab === "processes" ? (
-              <div className="seg-tabs" role="group" aria-label="进程或设备筛选">
+              <SlidingTabs
+                key="proc-filter"
+                activeKey={procFilter}
+                syncKey={`${procStats.all}-${procStats.connected}-${procStats.proxy}-${procStats.direct}-${procStats.reject}`}
+                className="seg-tabs"
+                role="group"
+                aria-label="进程或设备筛选"
+              >
                 <button
                   type="button"
                   className={`seg-btn compact mono ${procFilter === "all" ? "active-white" : ""}`}
@@ -896,9 +910,16 @@ export function ConnectionsView({
                     含拦截 ({procStats.reject})
                   </button>
                 )}
-              </div>
+              </SlidingTabs>
             ) : (
-              <div className="seg-tabs" role="group" aria-label="流量类型筛选">
+              <SlidingTabs
+                key="conn-filter"
+                activeKey={routeFilter}
+                syncKey={`${currentConnStats.visibleTotal}-${currentConnStats.proxy}-${currentConnStats.direct}-${currentConnStats.reject}`}
+                className="seg-tabs"
+                role="group"
+                aria-label="流量类型筛选"
+              >
                 <button
                   type="button"
                   className={`seg-btn compact mono ${routeFilter === "all" ? "active-white" : ""}`}
@@ -929,7 +950,7 @@ export function ConnectionsView({
                     已拦截 ({currentConnStats.reject})
                   </button>
                 )}
-              </div>
+              </SlidingTabs>
             )}
 
             {(() => {
@@ -962,7 +983,13 @@ export function ConnectionsView({
           <div className="conn-filter-right">
             <span className="conn-sort-label">排序</span>
             {effectiveTab === "processes" ? (
-              <div className="seg-tabs" role="group" aria-label="进程排序方式">
+              <SlidingTabs
+                key="proc-sort"
+                activeKey={processSortBy}
+                className="seg-tabs"
+                role="group"
+                aria-label="进程排序方式"
+              >
                 <button
                   type="button"
                   className={`seg-btn compact ${processSortBy === "count" ? "active-white" : ""}`}
@@ -993,9 +1020,16 @@ export function ConnectionsView({
                     内存
                   </button>
                 )}
-              </div>
+              </SlidingTabs>
             ) : (
-              <div className="seg-tabs" role="group" aria-label="连接排序方式">
+              <SlidingTabs
+                key="conn-sort"
+                activeKey={effectiveSortBy}
+                syncKey={effectiveTab}
+                className="seg-tabs"
+                role="group"
+                aria-label="连接排序方式"
+              >
                 <button
                   type="button"
                   className={`seg-btn compact ${effectiveSortBy === "newest" ? "active-white" : ""}`}
@@ -1019,7 +1053,7 @@ export function ConnectionsView({
                 >
                   流量
                 </button>
-              </div>
+              </SlidingTabs>
             )}
           </div>
         </div>

@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { SelectMenu } from "./SelectMenu";
+import { SlidingTabs } from "./SlidingTabs";
 import type {
   AppSettings,
   CoreStatus,
@@ -473,7 +474,13 @@ export function LogsView({
       <section className="card logs-panel-card">
         <div className="logs-toolbar">
           <div className="logs-toolbar-left">
-            <div className="seg-tabs" role="tablist" aria-label="日志来源">
+            <SlidingTabs
+              activeKey={source}
+              syncKey={`${coreLogs.length}-${routerDiag?.systemLogs.length ?? 0}`}
+              className="seg-tabs"
+              role="tablist"
+              aria-label="日志来源"
+            >
               <button
                 type="button"
                 role="tab"
@@ -492,10 +499,15 @@ export function LogsView({
               >
                 系统 / 防火墙日志 ({routerDiag?.systemLogs.length ?? 0})
               </button>
-            </div>
+            </SlidingTabs>
 
             {source === "system" && (
-              <div className="seg-tabs" role="tablist" aria-label="系统日志范围">
+              <SlidingTabs
+                activeKey={sysScope}
+                className="seg-tabs"
+                role="tablist"
+                aria-label="系统日志范围"
+              >
                 <button
                   type="button"
                   role="tab"
@@ -514,7 +526,7 @@ export function LogsView({
                 >
                   全部 logread
                 </button>
-              </div>
+              </SlidingTabs>
             )}
           </div>
 

@@ -7,11 +7,14 @@
   position: fixed;
   inset: 0;
   z-index: 2000;
-  background: rgba(15, 23, 42, 0.5);
+  background: rgba(15, 23, 42, 0.46);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
+  animation: backdrop-fade 180ms ease-out both;
 }
 
 .modal-card {
@@ -24,7 +27,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  animation: modal-pop 200ms var(--ease-enter) both;
+  animation: modal-pop 300ms var(--spring-soft) both;
 }
 
 .modal-header {
@@ -580,15 +583,16 @@
   color: var(--text);
   text-align: left;
   cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease, transform 90ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, transform 260ms var(--spring);
 }
 
 .group-node-pick-item:hover {
   background: var(--surface-container);
+  transform: translateY(-1px);
 }
 
 .group-node-pick-item:active {
-  transform: scale(0.99);
+  transform: scale(0.96);
 }
 
 .group-node-pick-item:focus-visible {
@@ -618,6 +622,7 @@
 .group-pick-check.checked {
   background: var(--primary);
   border-color: var(--primary);
+  animation: check-pop 280ms var(--spring-jelly);
 }
 
 .group-pick-main {

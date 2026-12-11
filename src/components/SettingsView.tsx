@@ -30,6 +30,7 @@ import type {
 } from "../types";
 import { HelpTip } from "./HelpTip";
 import { SelectMenu } from "./SelectMenu";
+import { SlidingTabs } from "./SlidingTabs";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -249,7 +250,12 @@ export function SettingsView({
     <div className="workspace-inner settings-shell">
       {/* Top Category Tab Bar */}
       <section aria-label="设置分类导航" className="card settings-tab-bar">
-        <div role="tablist" aria-label="设置分类" className="seg-tabs settings-tabs-track">
+        <SlidingTabs
+          activeKey={activeTab}
+          role="tablist"
+          aria-label="设置分类"
+          className="seg-tabs settings-tabs-track"
+        >
           {tabs.map(({ id, label, icon: Icon, dot }) => {
             const active = activeTab === id;
             return (
@@ -272,7 +278,7 @@ export function SettingsView({
               </button>
             );
           })}
-        </div>
+        </SlidingTabs>
 
         <span className="settings-bar-meta mono">
           Mio {core.appVersion ? `v${core.appVersion.replace(/^v/i, "")}` : "—"}
@@ -281,7 +287,7 @@ export function SettingsView({
 
       {/* ① 常规与外观 */}
       {activeTab === "general" && (
-        <div className="settings-panel">
+        <div key="general" className="settings-panel">
           <div className="settings-group">
             <div className="settings-group-head">
               <h2 className="settings-group-title">外观主题</h2>
@@ -416,7 +422,7 @@ export function SettingsView({
 
       {/* ② 代理与入口 */}
       {activeTab === "proxy" && (
-        <div className="settings-panel">
+        <div key="proxy" className="settings-panel">
           <div className="settings-group">
             <div className="settings-group-head">
               <h2 className="settings-group-title">连接行为</h2>
@@ -619,7 +625,7 @@ export function SettingsView({
 
       {/* ③ 虚拟网卡 / 路由器透明代理 (TUN) */}
       {activeTab === "tun" && (
-        <div className="settings-panel">
+        <div key="tun" className="settings-panel">
           <section aria-label="TUN 主开关" className="card settings-hero-card">
             <div className="settings-hero-left">
               <span
@@ -741,7 +747,12 @@ export function SettingsView({
                       : "Redir-Host：返回真实 IP，配合海外 DoH 兜底防污染"}
                   </div>
                 </div>
-                <div role="tablist" aria-label="DNS 增强模式" className="seg-tabs">
+                <SlidingTabs
+                  activeKey={settings.dnsFakeIp}
+                  role="tablist"
+                  aria-label="DNS 增强模式"
+                  className="seg-tabs"
+                >
                   <button
                     type="button"
                     role="tab"
@@ -766,7 +777,7 @@ export function SettingsView({
                   >
                     Redir-Host
                   </button>
-                </div>
+                </SlidingTabs>
               </div>
 
               <div
@@ -878,7 +889,7 @@ export function SettingsView({
 
       {/* ④ 高级与调试 */}
       {activeTab === "advanced" && (
-        <div className="settings-panel">
+        <div key="advanced" className="settings-panel">
           <div className="settings-group">
             <div className="settings-group-head">
               <h2 className="settings-group-title">网络与测速性能</h2>
@@ -1162,7 +1173,7 @@ export function SettingsView({
 
       {/* ⑤ 更新与维护 */}
       {activeTab === "updates" && (
-        <div className="settings-panel">
+        <div key="updates" className="settings-panel">
           <div className="settings-group">
             <div className="settings-group-head">
               <h2 className="settings-group-title">版本状态</h2>

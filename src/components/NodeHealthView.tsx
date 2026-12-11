@@ -31,6 +31,7 @@ import {
   type NodeHealthStatus,
 } from "../lib/proxyNodes";
 import { SelectMenu, type SelectOption } from "./SelectMenu";
+import { SlidingTabs } from "./SlidingTabs";
 import type { ProxiesOverview, ProxyNodeItem, Subscription } from "../types";
 
 interface WorldCountryFeature {
@@ -44,6 +45,48 @@ const WORLD_COUNTRIES = worldData.countries as WorldCountryFeature[];
 type HealthStatus = NodeHealthStatus;
 type StatusFilter = "all" | HealthStatus;
 type SortMode = "delay" | "status" | "region" | "name";
+type MapRegionZoom = "world" | "apac" | "eu" | "americas";
+
+const MAP_ZOOM_PRESETS: Array<{
+  id: MapRegionZoom;
+  label: string;
+  scale: number;
+  cx: number;
+  cy: number;
+}> = [
+  { id: "world", label: "全球", scale: 1, cx: 500, cy: 240 },
+  { id: "apac", label: "亚太", scale: 2.1, cx: 815, cy: 235 },
+  { id: "eu", label: "欧洲", scale: 2.65, cx: 530, cy: 112 },
+  { id: "americas", label: "美洲", scale: 1.9, cx: 265, cy: 215 },
+];
+
+// Local telemetry anchor in Central China (clean geodesic separation from HK/TW/JP/KR/SG)
+const LOCAL_ORIGIN = projectLonLat(106.5, 33.0);
+
+function computeMapViewport(preset: (typeof MAP_ZOOM_PRESETS)[number]) {
+  const { scale, cx, cy } = preset;
+  if (scale <= 1) return { scale: 1, tx: 0, ty: 0 };
+  const minT = -(scale - 1) * 100;
+  const rawTx = 50 - (cx / worldData.width) * 100 * scale;
+  const rawTy = 50 - (cy / worldData.height) * 100 * scale;
+  return {
+    scale,
+    tx: Math.min(0, Math.max(minT, rawTx)),
+    ty: Math.min(0, Math.max(minT, rawTy)),
+  };
+}
+
+function buildTelemetryArc(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const dist = Math.hypot(dx, dy);
+  const mx = (x1 + x2) / 2;
+  const my = (y1 + y2) / 2;
+  const lift = Math.min(86, Math.max(16, dist * 0.24));
+  const cx = mx - dy * 0.06;
+  const cy = Math.max(14, my - lift);
+  return `M${x1},${y1} Q${cx.toFixed(1)},${cy.toFixed(1)} ${x2},${y2}`;
+}
 
 interface EnrichedHealthNode {
   node: ProxyNodeItem;
@@ -83,14 +126,14 @@ interface NodeHealthViewProps {
 
 // Precompute Natural Earth graticule paths (every 30 deg lat & 60 deg lon)
 const GRATICULE_PATHS = (() => {
-  const paths: string[] = [];
+  const paths: Array<{ d: string; isEquator: boolean }> = [];
   for (const lat of [-30, 0, 30, 60]) {
     let d = "";
     for (let lon = -180; lon <= 180; lon += 10) {
       const [x, y] = projectLonLat(lon, lat);
       d += lon === -180 ? `M${x},${y}` : `L${x},${y}`;
     }
-    paths.push(d);
+    paths.push({ d, isEquator: lat === 0 });
   }
   for (const lon of [-120, -60, 0, 60, 120]) {
     let d = "";
@@ -98,7 +141,7 @@ const GRATICULE_PATHS = (() => {
       const [x, y] = projectLonLat(lon, lat);
       d += lat === -58 ? `M${x},${y}` : `L${x},${y}`;
     }
-    paths.push(d);
+    paths.push({ d, isEquator: false });
   }
   return paths;
 })();
@@ -119,6 +162,7 @@ export function NodeHealthView({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selectedRegionCode, setSelectedRegionCode] = useState<string | null>(null);
   const [sortMode, setSortMode] = useState<SortMode>("delay");
+  const [mapZoom, setMapZoom] = useState<MapRegionZoom>("world");
   const [hoveredCluster, setHoveredCluster] = useState<RegionCluster | null>(null);
   const [hoveredCountryName, setHoveredCountryName] = useState<string | null>(null);
 
@@ -227,10 +271,12 @@ export function NodeHealthView({
     let unhealthy = 0;
     let untested = 0;
     let delaySum = 0;
+    let minDelay: number | null = null;
     for (const item of scope) {
       if (item.status === "healthy" && item.delay !== null) {
         healthy += 1;
         delaySum += item.delay;
+        if (minDelay === null || item.delay < minDelay) minDelay = item.delay;
       } else if (item.status === "unhealthy") {
         unhealthy += 1;
       } else {
@@ -243,6 +289,7 @@ export function NodeHealthView({
       unhealthy,
       untested,
       avgDelay: healthy > 0 ? Math.round(delaySum / healthy) : null,
+      minDelay,
     };
   }, [allNodes, activeSubFilter, searchQuery]);
 
@@ -362,6 +409,26 @@ export function NodeHealthView({
   const toggleRegion = (code: string) => {
     setSelectedRegionCode((prev) => (prev === code ? null : code));
   };
+
+  const activeZoomPreset =
+    MAP_ZOOM_PRESETS.find((p) => p.id === mapZoom) || MAP_ZOOM_PRESETS[0];
+  const mapViewport = useMemo(
+    () => computeMapViewport(activeZoomPreset),
+    [activeZoomPreset]
+  );
+  const invPinScale = 1 / Math.sqrt(mapViewport.scale);
+  const focusedClusterCode = hoveredCluster?.region.code ?? activeRegionCode;
+
+  const hoveredTooltipPos = useMemo(() => {
+    if (!hoveredCluster) return null;
+    const sx = (hoveredCluster.x / worldData.width) * mapViewport.scale * 100 + mapViewport.tx;
+    const sy = (hoveredCluster.y / worldData.height) * mapViewport.scale * 100 + mapViewport.ty;
+    return {
+      left: Math.min(86, Math.max(14, sx)),
+      top: Math.min(88, Math.max(12, sy)),
+      below: sy < 30,
+    };
+  }, [hoveredCluster, mapViewport]);
 
   const isTestingAll = Boolean(healthTestProgress);
   const hasNarrowFilter =
@@ -490,7 +557,13 @@ export function NodeHealthView({
                 />
               </div>
 
-              <div role="tablist" aria-label="健康状态筛选" className="seg-tabs">
+              <SlidingTabs
+                activeKey={statusFilter}
+                syncKey={`${summary.total}-${summary.healthy}-${summary.unhealthy}-${summary.untested}`}
+                role="tablist"
+                aria-label="健康状态筛选"
+                className="seg-tabs"
+              >
                 {(
                   [
                     ["all", `全部 (${summary.total})`],
@@ -510,7 +583,7 @@ export function NodeHealthView({
                     {label}
                   </button>
                 ))}
-              </div>
+              </SlidingTabs>
             </div>
 
             <div className="health-filter-right">
@@ -545,193 +618,488 @@ export function NodeHealthView({
             </div>
           </section>
 
-          {/* Section 3: Country-Level World Map Radar */}
+          {/* Section 3: Studio-Grade Country-Level World Map Radar */}
           <section aria-label="世界地图雷达" className="card health-map-card">
             <div className="health-map-head">
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <h2 className="section-title">世界地图雷达</h2>
+                  <h2 className="section-title">全球节点拓扑雷达</h2>
                   <span className="badge badge-primary mono">
-                    {clusters.length} 个国家/地区
+                    {clusters.length} 地区
                   </span>
                 </div>
                 <p className="section-sub">
-                  按国家/地区精确轮廓打点，颜色反映平均延迟；点击任意高亮国家或雷达光点即可筛选下方节点。
+                  按国家轮廓与大圆航线映射全球节点健康度；悬浮查看链路脉冲，点击国家或切换区域视角聚焦筛选。
                 </p>
-              </div>
-              <div className="health-map-head-right">
-                {hoveredCountryName && !hoveredCluster && (
-                  <span className="badge badge-neutral">{hoveredCountryName}</span>
-                )}
-                {activeRegionCluster && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setSelectedRegionCode(null)}
-                  >
-                    显示全球全部地区
-                  </button>
-                )}
               </div>
             </div>
 
-            <div className="world-map-stage">
-              <svg
-                viewBox={`0 0 ${worldData.width} ${worldData.height}`}
-                className="world-map-svg"
-                role="img"
-                aria-label="全球代理节点国家分布健康雷达图"
-              >
-                <defs>
-                  <radialGradient id="mioRadarGlow" cx="56%" cy="46%" r="55%">
-                    <stop offset="0%" stopColor="var(--map-glow-center)" />
-                    <stop offset="100%" stopColor="transparent" />
-                  </radialGradient>
-                </defs>
+            <div
+              className="world-map-stage"
+              onDoubleClick={() => {
+                if (mapZoom !== "world") setMapZoom("world");
+              }}
+            >
+              {/* Frosted Glass HUD: Top-Left Live Telemetry */}
+              <div className="world-map-hud world-map-hud-tl">
+                <span className="world-hud-pill">
+                  <span className="world-hud-live-dot" aria-hidden="true" />
+                  <span className="mono">
+                    {summary.healthy}/{summary.total} 在线
+                  </span>
+                  {summary.minDelay !== null && (
+                    <>
+                      <span className="world-hud-sep" aria-hidden="true" />
+                      <span className="mono world-hud-accent">
+                        最快 {summary.minDelay}ms
+                      </span>
+                    </>
+                  )}
+                </span>
+                {hoveredCountryName && !hoveredCluster && (
+                  <span className="world-hud-pill muted">{hoveredCountryName}</span>
+                )}
+              </div>
 
-                {/* Subtle radar ambient radial background */}
-                <rect
-                  x="0"
-                  y="0"
-                  width={worldData.width}
-                  height={worldData.height}
-                  fill="url(#mioRadarGlow)"
-                />
-
-                {/* Curved Natural Earth graticules */}
-                <g className="world-map-graticule">
-                  {GRATICULE_PATHS.map((d, i) => (
-                    <path key={i} d={d} />
+              {/* Frosted Glass HUD: Top-Right Region Zoom Switcher */}
+              <div className="world-map-hud world-map-hud-tr">
+                <SlidingTabs
+                  activeKey={mapZoom}
+                  role="tablist"
+                  aria-label="地图区域视角"
+                  className="seg-tabs world-map-zoom-tabs"
+                >
+                  {MAP_ZOOM_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={mapZoom === preset.id}
+                      className={`seg-btn compact ${mapZoom === preset.id ? "active-white" : ""}`}
+                      onClick={() => setMapZoom(preset.id)}
+                    >
+                      {preset.label}
+                    </button>
                   ))}
-                </g>
+                </SlidingTabs>
+              </div>
 
-                {/* 176 Real Natural Earth Country Outlines */}
-                <g className="world-map-countries">
-                  {WORLD_COUNTRIES.map((country) => {
-                    const cluster = clusterByWorldId.get(country.id);
-                    const isSelected = Boolean(
-                      cluster && activeRegionCode === cluster.region.code
-                    );
-                    const color = cluster ? tierColor(cluster.tier) : undefined;
-                    const zhLabel =
-                      WORLD_COUNTRY_NAME_ZH[country.id] ||
-                      getGeoRegionByWorldId(country.id)?.nameZh ||
-                      country.name;
-                    return (
+              {/* Zoomable GPU Viewport */}
+              <div
+                className="world-map-viewport"
+                style={{
+                  transform: `translate(${mapViewport.tx}%, ${mapViewport.ty}%) scale(${mapViewport.scale})`,
+                }}
+              >
+                <svg
+                  viewBox={`0 0 ${worldData.width} ${worldData.height}`}
+                  className="world-map-svg"
+                  role="img"
+                  aria-label="全球代理节点国家分布健康雷达图"
+                >
+                  <defs>
+                    <pattern
+                      id="mioMapDotGrid"
+                      width="14"
+                      height="14"
+                      patternUnits="userSpaceOnUse"
+                    >
+                      <circle cx="7" cy="7" r="0.85" fill="var(--map-dot-color)" />
+                    </pattern>
+                    <radialGradient id="mioRadarGlow" cx="58%" cy="42%" r="54%">
+                      <stop offset="0%" stopColor="var(--map-glow-center)" />
+                      <stop offset="100%" stopColor="transparent" />
+                    </radialGradient>
+                    <radialGradient id="mioRadarGlow2" cx="24%" cy="60%" r="44%">
+                      <stop offset="0%" stopColor="var(--map-glow-secondary)" />
+                      <stop offset="100%" stopColor="transparent" />
+                    </radialGradient>
+                    <filter id="mioArcGlow" x="-25%" y="-25%" width="150%" height="150%">
+                      <feGaussianBlur stdDeviation="2.6" />
+                    </filter>
+                  </defs>
+
+                  {/* Atmospheric Ocean Canvas & Micro-Dot Cartographic Grid */}
+                  <rect
+                    x="0"
+                    y="0"
+                    width={worldData.width}
+                    height={worldData.height}
+                    fill="url(#mioRadarGlow)"
+                  />
+                  <rect
+                    x="0"
+                    y="0"
+                    width={worldData.width}
+                    height={worldData.height}
+                    fill="url(#mioRadarGlow2)"
+                  />
+                  <rect
+                    x="0"
+                    y="0"
+                    width={worldData.width}
+                    height={worldData.height}
+                    fill="url(#mioMapDotGrid)"
+                  />
+
+                  {/* Curved Natural Earth Graticules */}
+                  <g className="world-map-graticule">
+                    {GRATICULE_PATHS.map((g, i) => (
                       <path
-                        key={country.id}
-                        d={country.d}
-                        className={`world-country-path ${cluster ? "has-nodes" : ""} ${isSelected ? "selected" : ""}`}
-                        style={
-                          cluster
-                            ? {
-                                fill: isSelected
-                                  ? `${color}48`
-                                  : `${color}26`,
-                                stroke: color,
-                                strokeWidth: isSelected ? 1.4 : 0.9,
-                              }
-                            : undefined
-                        }
-                        onMouseEnter={() => {
-                          if (cluster) {
-                            setHoveredCluster(cluster);
-                            setHoveredCountryName(null);
-                          } else {
-                            setHoveredCountryName(zhLabel);
-                          }
-                        }}
-                        onMouseLeave={() => {
-                          setHoveredCountryName(null);
-                          if (cluster) {
-                            setHoveredCluster((cur) =>
-                              cur?.region.code === cluster.region.code ? null : cur
-                            );
-                          }
-                        }}
-                        onClick={() => {
-                          if (cluster) toggleRegion(cluster.region.code);
-                        }}
+                        key={i}
+                        d={g.d}
+                        className={g.isEquator ? "world-map-equator" : undefined}
+                        style={{ strokeWidth: (g.isEquator ? 0.85 : 0.6) * invPinScale }}
                       />
-                    );
-                  })}
-                </g>
+                    ))}
+                  </g>
 
-                {/* Glowing Interactive Region Radar Pins */}
-                <g className="world-map-pins">
-                  {clusters.map((cluster) => {
-                    const color = tierColor(cluster.tier);
-                    const isSelected = activeRegionCode === cluster.region.code;
-                    const isHovered = hoveredCluster?.region.code === cluster.region.code;
-                    const radius = Math.min(9.5, 4.8 + Math.sqrt(cluster.total) * 0.95);
-                    return (
-                      <g
-                        key={cluster.region.code}
-                        transform={`translate(${cluster.x}, ${cluster.y})`}
-                        className={`world-pin-group ${isSelected ? "selected" : ""}`}
-                        onMouseEnter={() => setHoveredCluster(cluster)}
-                        onMouseLeave={() =>
-                          setHoveredCluster((cur) =>
-                            cur?.region.code === cluster.region.code ? null : cur
-                          )
-                        }
-                        onClick={() => toggleRegion(cluster.region.code)}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`${cluster.region.nameZh} ${cluster.total} 个节点`}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            toggleRegion(cluster.region.code);
+                  {/* 176 Real Natural Earth Country Outlines with Matte Relief */}
+                  <g className="world-map-countries">
+                    {WORLD_COUNTRIES.map((country) => {
+                      const cluster = clusterByWorldId.get(country.id);
+                      const isSelected = Boolean(
+                        cluster && activeRegionCode === cluster.region.code
+                      );
+                      const isHovered = Boolean(
+                        cluster && hoveredCluster?.region.code === cluster.region.code
+                      );
+                      const color = cluster ? tierColor(cluster.tier) : undefined;
+                      const zhLabel =
+                        WORLD_COUNTRY_NAME_ZH[country.id] ||
+                        getGeoRegionByWorldId(country.id)?.nameZh ||
+                        country.name;
+                      return (
+                        <path
+                          key={country.id}
+                          d={country.d}
+                          className={`world-country-path ${cluster ? "has-nodes" : ""} ${isSelected ? "selected" : ""} ${isHovered ? "hovered" : ""}`}
+                          style={
+                            cluster
+                              ? {
+                                  fill: isSelected
+                                    ? `${color}54`
+                                    : isHovered
+                                      ? `${color}42`
+                                      : `${color}28`,
+                                  stroke: color,
+                                  strokeWidth:
+                                    (isSelected || isHovered ? 1.35 : 0.8) * invPinScale,
+                                }
+                              : { strokeWidth: 0.5 * invPinScale }
                           }
-                        }}
-                      >
-                        {/* Outer ambient pulse halo */}
-                        <circle
-                          r={radius + (isSelected || isHovered ? 8 : 5)}
-                          fill={color}
-                          fillOpacity={isSelected ? 0.32 : 0.2}
-                          className="world-pin-pulse"
+                          onMouseEnter={() => {
+                            if (cluster) {
+                              setHoveredCluster(cluster);
+                              setHoveredCountryName(null);
+                            } else {
+                              setHoveredCountryName(zhLabel);
+                            }
+                          }}
+                          onMouseLeave={() => {
+                            setHoveredCountryName(null);
+                            if (cluster) {
+                              setHoveredCluster((cur) =>
+                                cur?.region.code === cluster.region.code ? null : cur
+                              );
+                            }
+                          }}
+                          onClick={() => {
+                            if (cluster) toggleRegion(cluster.region.code);
+                          }}
                         />
-                        {isSelected && (
-                          <circle
-                            r={radius + 4}
+                      );
+                    })}
+                  </g>
+
+                  {/* Great-Circle Curved Telemetry Arcs from Local Origin */}
+                  <g className="world-map-arcs" pointerEvents="none">
+                    {clusters.map((cluster) => {
+                      const dist = Math.hypot(
+                        cluster.x - LOCAL_ORIGIN[0],
+                        cluster.y - LOCAL_ORIGIN[1]
+                      );
+                      if (dist < 10) return null;
+                      const d = buildTelemetryArc(
+                        LOCAL_ORIGIN[0],
+                        LOCAL_ORIGIN[1],
+                        cluster.x,
+                        cluster.y
+                      );
+                      const color = tierColor(cluster.tier);
+                      const isFocused = focusedClusterCode === cluster.region.code;
+                      const hasFocus = Boolean(focusedClusterCode);
+                      const isBad = cluster.tier === "bad";
+                      return (
+                        <g key={`arc-${cluster.region.code}`}>
+                          {isFocused && (
+                            <path
+                              d={d}
+                              fill="none"
+                              stroke={color}
+                              strokeOpacity={0.34}
+                              strokeWidth={3.8 * invPinScale}
+                              strokeLinecap="round"
+                              filter="url(#mioArcGlow)"
+                            />
+                          )}
+                          <path
+                            d={d}
                             fill="none"
                             stroke={color}
-                            strokeWidth={1.6}
+                            strokeOpacity={
+                              isFocused
+                                ? 0.92
+                                : hasFocus
+                                  ? 0.11
+                                  : isBad
+                                    ? 0.16
+                                    : 0.28
+                            }
+                            strokeWidth={(isFocused ? 1.45 : 0.82) * invPinScale}
+                            strokeLinecap="round"
+                            strokeDasharray={
+                              isBad && !isFocused
+                                ? `${2.8 * invPinScale} ${3.8 * invPinScale}`
+                                : undefined
+                            }
+                            className="world-arc-path"
                           />
-                        )}
-                        {/* Main crisp dot */}
-                        <circle
-                          r={radius}
-                          fill={color}
-                          stroke="var(--map-pin-stroke)"
-                          strokeWidth={1.5}
-                        />
-                        {/* Compact count text inside larger hubs */}
-                        {cluster.total >= 2 && (
-                          <text
-                            y={0.5}
-                            textAnchor="middle"
-                            dominantBaseline="central"
-                            className="world-pin-count"
-                          >
-                            {cluster.total > 99 ? "99+" : cluster.total}
-                          </text>
-                        )}
-                      </g>
-                    );
-                  })}
-                </g>
-              </svg>
+                          {isFocused && !isBad && (
+                            <path
+                              d={d}
+                              fill="none"
+                              stroke="#ffffff"
+                              strokeOpacity={0.82}
+                              strokeWidth={1.15 * invPinScale}
+                              strokeLinecap="round"
+                              strokeDasharray={`${5 * invPinScale} ${18 * invPinScale}`}
+                              className="world-arc-flow"
+                            />
+                          )}
+                        </g>
+                      );
+                    })}
+                  </g>
 
-              {/* Floating Pin Tooltip */}
-              {hoveredCluster && (
+                  {/* Local Origin Beacon */}
+                  {clusters.length > 0 && (
+                    <g
+                      transform={`translate(${LOCAL_ORIGIN[0]}, ${LOCAL_ORIGIN[1]})`}
+                      className="world-origin-beacon"
+                      pointerEvents="none"
+                    >
+                      <circle
+                        r={7 * invPinScale}
+                        fill="var(--map-origin-color)"
+                        fillOpacity={0.14}
+                      />
+                      <circle
+                        r={3.8 * invPinScale}
+                        fill="none"
+                        stroke="var(--map-origin-color)"
+                        strokeOpacity={0.65}
+                        strokeWidth={0.9 * invPinScale}
+                      />
+                      <circle
+                        r={2 * invPinScale}
+                        fill="var(--map-origin-color)"
+                        stroke="var(--map-pin-stroke)"
+                        strokeWidth={0.8 * invPinScale}
+                      />
+                    </g>
+                  )}
+
+                  {/* Sculpted Interactive Region Radar Pins */}
+                  <g className="world-map-pins">
+                    {clusters.map((cluster) => {
+                      const color = tierColor(cluster.tier);
+                      const isSelected = activeRegionCode === cluster.region.code;
+                      const isHovered =
+                        hoveredCluster?.region.code === cluster.region.code;
+                      const isEmphasized = isSelected || isHovered;
+                      const baseRadius = Math.min(
+                        8.8,
+                        4.4 + Math.sqrt(cluster.total) * 0.85
+                      );
+                      const radius = baseRadius * invPinScale;
+                      const showPinTag =
+                        isSelected || (mapZoom !== "world" && !isHovered);
+                      const tagText =
+                        cluster.avgDelay !== null
+                          ? `${cluster.region.code} ${cluster.avgDelay}ms`
+                          : cluster.region.code;
+                      const tagWidth = Math.max(30, tagText.length * 4.5 + 10) * invPinScale;
+                      const tagHeight = 13.5 * invPinScale;
+                      return (
+                        <g
+                          key={cluster.region.code}
+                          transform={`translate(${cluster.x}, ${cluster.y})`}
+                          className={`world-pin-group ${isSelected ? "selected" : ""} ${isHovered ? "hovered" : ""}`}
+                          onMouseEnter={() => setHoveredCluster(cluster)}
+                          onMouseLeave={() =>
+                            setHoveredCluster((cur) =>
+                              cur?.region.code === cluster.region.code ? null : cur
+                            )
+                          }
+                          onClick={() => toggleRegion(cluster.region.code)}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`${cluster.region.nameZh} ${cluster.total} 个节点`}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              toggleRegion(cluster.region.code);
+                            }
+                          }}
+                        >
+                          {/* Outer ambient halo */}
+                          <circle
+                            r={radius + (isEmphasized ? 7.2 : 4.2) * invPinScale}
+                            fill={color}
+                            fillOpacity={isEmphasized ? 0.34 : 0.18}
+                            className="world-pin-pulse"
+                          />
+                          {/* Crisp telemetry ring on selection or hover */}
+                          {isEmphasized && (
+                            <circle
+                              r={radius + 3.4 * invPinScale}
+                              fill="none"
+                              stroke={color}
+                              strokeOpacity={0.85}
+                              strokeWidth={1.3 * invPinScale}
+                            />
+                          )}
+                          {/* Main sculpted beacon */}
+                          <circle
+                            r={radius}
+                            fill={color}
+                            stroke="var(--map-pin-stroke)"
+                            strokeWidth={1.35 * invPinScale}
+                          />
+                          {/* Specular gloss dot on smaller beacons without count */}
+                          {cluster.total < 2 && (
+                            <circle
+                              cx={-radius * 0.28}
+                              cy={-radius * 0.28}
+                              r={Math.max(0.9, radius * 0.28)}
+                              fill="#ffffff"
+                              fillOpacity={0.55}
+                              pointerEvents="none"
+                            />
+                          )}
+                          {/* Compact count text inside multi-node hubs */}
+                          {cluster.total >= 2 && (
+                            <text
+                              y={0.4 * invPinScale}
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              className="world-pin-count"
+                              style={{ fontSize: `${7 * invPinScale}px` }}
+                            >
+                              {cluster.total > 99 ? "99+" : cluster.total}
+                            </text>
+                          )}
+                          {/* Minimal crisp callout badge when zoomed or selected */}
+                          {showPinTag && (
+                            <g
+                              transform={`translate(0, ${radius + 4 * invPinScale})`}
+                              pointerEvents="none"
+                            >
+                              <rect
+                                x={-tagWidth / 2}
+                                y={0}
+                                width={tagWidth}
+                                height={tagHeight}
+                                rx={tagHeight / 2}
+                                fill="var(--map-label-bg)"
+                                stroke={isSelected ? color : "var(--map-label-stroke)"}
+                                strokeWidth={(isSelected ? 1 : 0.7) * invPinScale}
+                              />
+                              <text
+                                y={tagHeight / 2 + 0.3 * invPinScale}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                                className="world-pin-tag-text"
+                                style={{ fontSize: `${6.8 * invPinScale}px` }}
+                              >
+                                {tagText}
+                              </text>
+                            </g>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </g>
+                </svg>
+              </div>
+
+              {/* Frosted Glass HUD: Bottom-Left Compact Latency Legend */}
+              <div className="world-map-hud world-map-hud-bl">
+                <div className="world-hud-pill world-hud-legend">
+                  <span className="health-legend-item">
+                    <span className="legend-dot" style={{ background: "#10b981" }} />
+                    <span>≤120ms</span>
+                  </span>
+                  <span className="health-legend-item">
+                    <span className="legend-dot" style={{ background: "#3b82f6" }} />
+                    <span>≤300ms</span>
+                  </span>
+                  <span className="health-legend-item">
+                    <span className="legend-dot" style={{ background: "#f59e0b" }} />
+                    <span>≤600ms</span>
+                  </span>
+                  <span className="health-legend-item">
+                    <span className="legend-dot" style={{ background: "#ef4444" }} />
+                    <span>超时</span>
+                  </span>
+                  <span className="health-legend-item">
+                    <span className="legend-dot" style={{ background: "#94a3b8" }} />
+                    <span>待测</span>
+                  </span>
+                </div>
+              </div>
+
+              {/* Frosted Glass HUD: Bottom-Right Active Filter / Reset */}
+              {(activeRegionCluster || mapZoom !== "world") && (
+                <div className="world-map-hud world-map-hud-br">
+                  {activeRegionCluster && (
+                    <button
+                      type="button"
+                      className="world-hud-action"
+                      onClick={() => setSelectedRegionCode(null)}
+                      title="清除地区筛选"
+                    >
+                      <span>
+                        {activeRegionCluster.region.flag}{" "}
+                        {activeRegionCluster.region.nameZh}
+                      </span>
+                      <span className="mono" style={{ opacity: 0.75 }}>
+                        {activeRegionCluster.healthy}/{activeRegionCluster.total}
+                      </span>
+                      <X size={12} />
+                    </button>
+                  )}
+                  {mapZoom !== "world" && (
+                    <button
+                      type="button"
+                      className="world-hud-action"
+                      onClick={() => setMapZoom("world")}
+                      title="重置为全球视角（也可双击地图）"
+                    >
+                      <span>全球视角</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Frosted Glass Floating Pin Tooltip (tracks zoomed viewport accurately) */}
+              {hoveredCluster && hoveredTooltipPos && (
                 <div
-                  className="world-map-tooltip"
+                  className={`world-map-tooltip ${hoveredTooltipPos.below ? "below" : ""}`}
                   style={{
-                    left: `${Math.min(82, Math.max(18, (hoveredCluster.x / worldData.width) * 100))}%`,
-                    top: `${Math.max(14, (hoveredCluster.y / worldData.height) * 100)}%`,
+                    left: `${hoveredTooltipPos.left}%`,
+                    top: `${hoveredTooltipPos.top}%`,
                   }}
                 >
                   <div className="world-map-tooltip-title">
@@ -739,8 +1107,8 @@ export function NodeHealthView({
                       {hoveredCluster.region.flag} {hoveredCluster.region.nameZh}
                     </span>
                     <span
-                      className="mono"
-                      style={{ color: tierColor(hoveredCluster.tier), fontWeight: 600 }}
+                      className="world-tooltip-latency mono"
+                      style={{ color: tierColor(hoveredCluster.tier) }}
                     >
                       {hoveredCluster.avgDelay !== null
                         ? `${hoveredCluster.avgDelay} ms`
@@ -749,45 +1117,37 @@ export function NodeHealthView({
                           : "待检测"}
                     </span>
                   </div>
+                  <div className="world-tooltip-bar" aria-hidden="true">
+                    <div
+                      className="world-tooltip-bar-fill"
+                      style={{
+                        width: `${hoveredCluster.total > 0 ? Math.round((hoveredCluster.healthy / hoveredCluster.total) * 100) : 0}%`,
+                        background: tierColor(hoveredCluster.tier),
+                      }}
+                    />
+                  </div>
                   <div className="world-map-tooltip-meta mono">
-                    <span>总计 {hoveredCluster.total}</span>
-                    <span>可用 {hoveredCluster.healthy}</span>
+                    <span>
+                      可用 {hoveredCluster.healthy}/{hoveredCluster.total}
+                    </span>
                     {hoveredCluster.minDelay !== null && (
                       <span>最快 {hoveredCluster.minDelay} ms</span>
                     )}
+                  </div>
+                  <div className="world-map-tooltip-hint">
+                    {activeRegionCode === hoveredCluster.region.code
+                      ? "点击取消地区筛选"
+                      : "点击筛选该地区节点"}
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Bottom Legend + Quick Region Pills */}
-            <div className="health-map-foot">
-              <div className="health-legend">
-                <span className="health-legend-item">
-                  <span className="legend-dot" style={{ background: "#10b981" }} />
-                  <span>≤120ms</span>
-                </span>
-                <span className="health-legend-item">
-                  <span className="legend-dot" style={{ background: "#3b82f6" }} />
-                  <span>≤300ms</span>
-                </span>
-                <span className="health-legend-item">
-                  <span className="legend-dot" style={{ background: "#f59e0b" }} />
-                  <span>≤600ms</span>
-                </span>
-                <span className="health-legend-item">
-                  <span className="legend-dot" style={{ background: "#ef4444" }} />
-                  <span>&gt;600ms / 不可用</span>
-                </span>
-                <span className="health-legend-item">
-                  <span className="legend-dot" style={{ background: "#94a3b8" }} />
-                  <span>待检测</span>
-                </span>
-              </div>
-
-              {clusters.length > 0 && (
+            {/* Bottom Quick Region Filter Strip */}
+            {clusters.length > 0 && (
+              <div className="health-map-foot">
                 <div className="health-region-pills">
-                  {clusters.slice(0, 10).map((c) => {
+                  {clusters.slice(0, 12).map((c) => {
                     const active = activeRegionCode === c.region.code;
                     return (
                       <button
@@ -801,15 +1161,15 @@ export function NodeHealthView({
                           style={{ background: tierColor(c.tier), width: 6, height: 6 }}
                         />
                         <span>{c.region.nameZh}</span>
-                        <span className="mono" style={{ opacity: 0.75 }}>
-                          {c.total}
+                        <span className="mono" style={{ opacity: 0.72 }}>
+                          {c.avgDelay !== null ? `${c.avgDelay}ms` : c.total}
                         </span>
                       </button>
                     );
                   })}
                 </div>
-              )}
-            </div>
+              </div>
+            )}
           </section>
 
           {/* Section 4: Filtered Node Health List */}

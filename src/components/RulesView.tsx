@@ -30,6 +30,7 @@ import type {
   SubscriptionInspection,
 } from "../types";
 import { HelpTip } from "./HelpTip";
+import { SlidingTabs } from "./SlidingTabs";
 import {
   BUILTIN_PROVIDER_LABELS,
   convertRulesetEntryToRuleDraft,
@@ -528,7 +529,13 @@ export function RulesView({
 
       {/* Row 2: Tab Switcher Bar */}
       <section aria-label="规则分类切换" className="card proxies-util-bar">
-        <div role="tablist" aria-label="规则分区" className="seg-tabs">
+        <SlidingTabs
+          activeKey={subTab}
+          syncKey={`${searchMatchedManualRules.length}-${useClientRules ? filteredBuiltinCount : inspectedRules.length}-${displayedProviders.length}`}
+          role="tablist"
+          aria-label="规则分区"
+          className="seg-tabs"
+        >
           <button
             type="button"
             role="tab"
@@ -565,7 +572,7 @@ export function RulesView({
             <Database size={14} />
             <span>内置规则集 ({displayedProviders.length})</span>
           </button>
-        </div>
+        </SlidingTabs>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {subTab === "manual" && (
@@ -629,7 +636,13 @@ export function RulesView({
 
           {manualRules.length > 0 && (
             <div className="rule-sub-toolbar">
-              <div role="tablist" aria-label="我的规则筛选" className="seg-tabs">
+              <SlidingTabs
+                activeKey={effectiveManualFilter}
+                syncKey={visibleManualFilterTabs.map((t) => `${t.id}:${manualCategoryCounts[t.id] ?? 0}`).join(",")}
+                role="tablist"
+                aria-label="我的规则筛选"
+                className="seg-tabs"
+              >
                 {visibleManualFilterTabs.map((t) => (
                   <button
                     key={t.id}
@@ -644,7 +657,7 @@ export function RulesView({
                     </span>
                   </button>
                 ))}
-              </div>
+              </SlidingTabs>
             </div>
           )}
 

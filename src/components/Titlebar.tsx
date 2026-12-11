@@ -26,6 +26,7 @@ import { formatCoreVersion, formatMemory } from "../lib/format";
 import { getThemeOption, THEME_OPTIONS } from "../lib/themes";
 import type { AppUpdateInfo, NavTab, RuntimeMode, ThemeMode } from "../types";
 import type { DesktopPlatform } from "./Sidebar";
+import { SlidingTabs } from "./SlidingTabs";
 import mioLogo from "../assets/mio-logo.png";
 
 export { formatCoreVersion };
@@ -375,8 +376,12 @@ export function Titlebar({
               <span className="embed-brand-name">Mio</span>
             </div>
 
-            <nav
-              ref={embedTabsRef}
+            <SlidingTabs
+              as="nav"
+              containerRef={embedTabsRef}
+              activeKey={activeTab}
+              syncKey={activeConnCount > 0 ? activeConnCount : 0}
+              sliderVariant="embed"
               aria-label="主导航"
               className="embed-tabs"
               onWheel={(e) => {
@@ -405,7 +410,7 @@ export function Titlebar({
                   </button>
                 );
               })}
-            </nav>
+            </SlidingTabs>
           </div>
         ) : (
           <div className="topbar-left">

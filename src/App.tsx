@@ -1202,6 +1202,7 @@ export function App() {
           running={state.core.running}
           hasBinary={Boolean(state.core.binaryPath)}
           lastError={state.core.lastError}
+          appVersion={state.core.appVersion}
           version={state.core.version}
           memoryBytes={connections.memory}
           startedAt={state.core.startedAt}

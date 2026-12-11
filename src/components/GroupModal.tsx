@@ -18,6 +18,7 @@ import {
 } from "../lib/proxyNodes";
 import { Modal } from "./Modal";
 import { SelectMenu, type SelectOption } from "./SelectMenu";
+import { SlidingTabs } from "./SlidingTabs";
 import type { CustomProxyGroup, ProxyNodeItem, Subscription } from "../types";
 
 const STRATEGY_OPTIONS = [
@@ -453,7 +454,13 @@ export function GroupModal({
         <div className="field">
           <div className="summary-row" style={{ flexWrap: "wrap", gap: 8 }}>
             <label className="field-label">节点来源方式</label>
-            <div role="tablist" aria-label="节点来源方式" className="seg-tabs">
+            <SlidingTabs
+              activeKey={sourceMode}
+              syncKey={selectedNodes.length}
+              role="tablist"
+              aria-label="节点来源方式"
+              className="seg-tabs"
+            >
               <button
                 type="button"
                 role="tab"
@@ -483,7 +490,7 @@ export function GroupModal({
                 <SlidersHorizontal size={12} />
                 <span>按订阅与正则筛选</span>
               </button>
-            </div>
+            </SlidingTabs>
           </div>
         </div>
 

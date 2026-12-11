@@ -96,11 +96,15 @@
   padding: 3px;
   box-shadow: var(--shadow-sm);
   flex-shrink: 0;
-  transition: transform 200ms var(--spring);
+  transition: transform 320ms var(--spring-jelly);
 }
 
 .brand-mark:hover {
-  transform: scale(1.05);
+  transform: scale(1.09) rotate(-4deg);
+}
+
+.brand-mark:active {
+  transform: scale(0.92) rotate(2deg);
 }
 
 .brand-logo-img {
@@ -131,13 +135,32 @@
 }
 
 .nav-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
+.nav-active-slider {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border-radius: var(--radius);
+  background: var(--nav-active-bg);
+  box-shadow: var(--nav-active-shadow);
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+}
+
+.nav-active-slider.animated {
+  transition: transform 360ms var(--spring-soft), height 240ms var(--spring-soft);
+}
+
 .nav-btn {
   position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -153,9 +176,9 @@
   cursor: pointer;
   text-align: left;
   transition: background-color 140ms var(--ease-state),
-    color 140ms var(--ease-state),
-    box-shadow 180ms var(--ease-state),
-    transform 140ms var(--spring);
+    color 160ms var(--ease-state),
+    box-shadow 200ms var(--ease-state),
+    transform 280ms var(--spring);
 }
 
 .nav-btn-left {
@@ -166,7 +189,7 @@
 }
 
 .nav-icon {
-  transition: color 140ms var(--ease-state), transform 180ms var(--spring);
+  transition: color 160ms var(--ease-state), transform 280ms var(--spring);
 }
 
 .nav-btn:not(.active):hover {
@@ -176,10 +199,11 @@
 
 .nav-btn:not(.active):hover .nav-icon {
   color: var(--text);
+  transform: scale(1.08);
 }
 
-.nav-btn:active {
-  transform: scale(0.985);
+.nav-btn:not(.active):active {
+  transform: scale(0.96);
 }
 
 .nav-btn.active {
@@ -189,8 +213,14 @@
   box-shadow: var(--nav-active-shadow);
 }
 
+.nav-btn.active.with-slider {
+  background: transparent;
+  box-shadow: none;
+}
+
 .nav-btn.active .nav-icon {
   color: var(--primary);
+  animation: nav-icon-hop 360ms var(--spring) both;
 }
 
 .nav-pill-count {
@@ -516,16 +546,17 @@
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 260ms var(--spring);
 }
 
 .topbar-search-clear:hover {
   background: var(--surface-highest);
   color: var(--text);
+  transform: scale(1.08);
 }
 
 .topbar-search-clear:active {
-  transform: scale(0.9);
+  transform: scale(0.86);
 }
 
 .win-controls {
@@ -547,19 +578,20 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 280ms var(--spring);
 }
 
 .win-btn:hover {
   background: var(--surface-container);
   color: var(--text);
+  transform: translateY(-1px);
 }
 .win-btn.active {
   background: var(--primary-tint);
   color: var(--primary);
 }
 .win-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.88);
 }
 .win-btn.close:hover {
   background: var(--error-bg);
@@ -592,19 +624,19 @@
 }
 
 .workspace-inner > section {
-  animation: panel-enter 260ms var(--ease-enter) both;
+  animation: panel-enter 320ms var(--spring-soft) both;
 }
 .workspace-inner > section:nth-child(2) {
-  animation-delay: 45ms;
+  animation-delay: 35ms;
 }
 .workspace-inner > section:nth-child(3) {
-  animation-delay: 90ms;
+  animation-delay: 70ms;
 }
 .workspace-inner > section:nth-child(4) {
-  animation-delay: 135ms;
+  animation-delay: 105ms;
 }
 .workspace-inner > section:nth-child(5) {
-  animation-delay: 180ms;
+  animation-delay: 140ms;
 }
 
 /* ---------- Topbar New-Version Update Pill ---------- */
@@ -624,12 +656,17 @@
   white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, transform 280ms var(--spring);
 }
 
 .topbar-update-pill:hover {
   background: var(--primary);
   color: var(--on-primary);
+  transform: translateY(-1px) scale(1.03);
+}
+
+.topbar-update-pill:active {
+  transform: scale(0.93);
 }
 
 .topbar-update-pill svg {
@@ -683,6 +720,7 @@
 }
 
 .embed-tabs {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -697,6 +735,8 @@
 }
 
 .embed-tab-btn {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -712,7 +752,7 @@
   white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 200ms ease, transform 280ms var(--spring);
 }
 
 .embed-tab-btn svg {
@@ -725,15 +765,27 @@
   color: var(--text);
 }
 
+.embed-tab-btn:active {
+  transform: scale(0.94);
+}
+
 .embed-tab-btn.active {
   background: var(--nav-active-bg);
   color: var(--nav-active-fg);
   font-weight: 600;
   box-shadow: var(--nav-active-shadow);
+  animation: pill-pop 280ms var(--spring);
+}
+
+.embed-tabs.has-slider > .embed-tab-btn.active {
+  background: transparent;
+  box-shadow: none;
+  animation: none;
 }
 
 .embed-tab-btn.active svg {
   color: var(--primary);
+  animation: nav-icon-hop 320ms var(--spring);
 }
 
 .embed-tab-count {
