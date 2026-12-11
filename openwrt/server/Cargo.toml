@@ -1,6 +1,6 @@
 [package]
 name = "kaze-openwrt"
-version = "1.0.2"
+version = "1.1.0"
 description = "Lightweight OpenWrt headless Web UI & Mihomo controller server for Mihomo Meta"
 authors = ["zhiyang"]
 edition = "2021"
@@ -10,7 +10,7 @@ name = "kaze-openwrt"
 path = "src/main.rs"
 
 [dependencies]
-kaze-core = { path = "../../crates/kaze-core" }
+kaze-core = { path = "../../crates/kaze-core", default-features = false }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors", "limit"] }
 rust-embed = "8"

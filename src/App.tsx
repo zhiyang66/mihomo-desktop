@@ -1,16 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isPhysicalNode } from "./lib/proxyNodes";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
   CheckCircle2,
-  Code2,
   Loader2,
   Lock,
   RefreshCw,
   RotateCcw,
-  Terminal,
-  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -22,40 +20,42 @@ import {
   setUnauthorizedListener,
   UnauthorizedError,
 } from "./lib/api";
+import { formatBytes } from "./lib/format";
+import { isDarkTheme, normalizeTheme } from "./lib/themes";
+import { useCorePolling } from "./hooks/useCorePolling";
+import { useDelayTest } from "./hooks/useDelayTest";
 import mioLogo from "./assets/mio-logo.png";
 import { Sidebar, type DesktopPlatform } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { HomeView } from "./components/HomeView";
 import { ProxiesView } from "./components/ProxiesView";
-import { NodeHealthView } from "./components/NodeHealthView";
 import { SubscriptionsView } from "./components/SubscriptionsView";
-import {
-  ConnectionsView,
-  type ClosedConnectionItem,
-} from "./components/ConnectionsView";
+import { ConnectionsView } from "./components/ConnectionsView";
 import { RulesView } from "./components/RulesView";
+import { DevicesView } from "./components/DevicesView";
+import { DevicePolicyModal } from "./components/DevicePolicyModal";
 import { SettingsView } from "./components/SettingsView";
 import { GroupModal } from "./components/GroupModal";
 import { RuleModal } from "./components/RuleModal";
+import { RuleSetViewerModal } from "./components/RuleSetViewerModal";
 import { YamlEditorModal } from "./components/YamlEditorModal";
 import { ImportLocalModal } from "./components/ImportLocalModal";
 import { UpdateModal } from "./components/UpdateModal";
+import { LogsModal } from "./components/LogsModal";
+import { GenYamlModal } from "./components/GenYamlModal";
 import {
   ConfirmDangerModal,
   ConfirmDeleteModal,
 } from "./components/ConfirmModals";
-import { Modal } from "./components/Modal";
 import type {
   AppSettings,
   AppStateSnapshot,
   AppUpdateInfo,
-  ConnectionItem,
-  ConnectionsSnapshot,
   CoreUpdateInfo,
   CustomProxyGroup,
   CustomRule,
+  DevicePolicy,
   DownloadedUpdateResult,
-  LogEntry,
   NavTab,
   ProxiesOverview,
   ProxyMode,
@@ -63,7 +63,7 @@ import type {
   RuntimeMode,
   Subscription,
   SubscriptionYamlPayload,
-  TrafficSnapshot,
+  ThemeMode,
 } from "./types";
 
 const EMPTY_PROXIES: ProxiesOverview = {
@@ -71,23 +71,6 @@ const EMPTY_PROXIES: ProxiesOverview = {
   totalNodes: 0,
   providers: {},
 };
-
-const EMPTY_CONNECTIONS: ConnectionsSnapshot = {
-  downloadTotal: 0,
-  uploadTotal: 0,
-  memory: 0,
-  connections: [],
-};
-
-const PREVIEW_SEED_DOWN = [
-  8_200_000, 10_400_000, 9_600_000, 12_800_000, 11_400_000, 14_200_000,
-  12_100_000, 18_600_000, 21_400_000, 16_200_000, 13_800_000, 14_200_000,
-];
-const PREVIEW_SEED_UP = [
-  920_000, 1_180_000, 980_000, 1_450_000, 1_320_000, 1_680_000, 1_240_000,
-  2_100_000, 1_960_000, 1_540_000, 1_420_000, 1_600_000,
-];
-const ZERO_SERIES = Array(30).fill(0);
 
 function detectPlatform(hint?: string): DesktopPlatform {
   if (hint === "macos" || hint === "windows" || hint === "linux") return hint;
@@ -113,45 +96,32 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [proxies, setProxies] = useState<ProxiesOverview>(EMPTY_PROXIES);
-  const [traffic, setTraffic] = useState<TrafficSnapshot>({ up: 0, down: 0 });
-  const [downHistory, setDownHistory] = useState<number[]>(ZERO_SERIES);
-  const [upHistory, setUpHistory] = useState<number[]>(ZERO_SERIES);
-  const [connections, setConnections] =
-    useState<ConnectionsSnapshot>(EMPTY_CONNECTIONS);
-  const [closedHistory, setClosedHistory] = useState<ClosedConnectionItem[]>([]);
-  const prevConnsRef = useRef<Map<string, ConnectionItem>>(new Map());
-  const [connPaused, setConnPaused] = useState(false);
-
-  const [ruleProviders, setRuleProviders] = useState<RuleProviderItem[]>([]);
-  const [updatingProvider, setUpdatingProvider] = useState<string | null>(null);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const proxiesRef = useRef<ProxiesOverview>(proxies);
+  proxiesRef.current = proxies;
 
   // Loading states
-  const [testingNodes, setTestingNodes] = useState<Set<string>>(() => new Set());
-  const [groupTestProgress, setGroupTestProgress] = useState<
-    Record<string, { done: number; total: number }>
-  >({});
-  const [healthTestProgress, setHealthTestProgress] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
-  const healthTestRunIdRef = useRef(0);
-  const [testingAll, setTestingAll] = useState(false);
+  const [updatingProvider, setUpdatingProvider] = useState<string | null>(null);
   const [refreshingSubs, setRefreshingSubs] = useState(false);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
   const [busyTun, setBusyTun] = useState(false);
   const [busyAutostart, setBusyAutostart] = useState(false);
-
-  const proxiesRef = useRef<ProxiesOverview>(proxies);
-  proxiesRef.current = proxies;
-  const testingNodeCountsRef = useRef<Map<string, number>>(new Map());
-  const groupTestRunIdRef = useRef<Record<string, number>>({});
 
   // Modals
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<CustomProxyGroup | null>(null);
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<CustomRule | null>(null);
+  const [viewingRuleset, setViewingRuleset] = useState<{
+    name: string;
+    currentAction?: string | null;
+    initialQuery?: string;
+  } | null>(null);
+  const [deviceModalOpen, setDeviceModalOpen] = useState(false);
+  const [editingDevice, setEditingDevice] = useState<{
+    policy: DevicePolicy;
+    ipReadOnly: boolean;
+    hostnameHint?: string;
+  } | null>(null);
   const [yamlModalOpen, setYamlModalOpen] = useState(false);
   const [yamlPayload, setYamlPayload] = useState<SubscriptionYamlPayload | null>(null);
   const [importLocalOpen, setImportLocalOpen] = useState(false);
@@ -189,6 +159,7 @@ export function App() {
 
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const themeSeqRef = useRef(0);
 
   const navigateTab = useCallback((nextTab: NavTab) => {
     setTab(nextTab);
@@ -204,35 +175,51 @@ export function App() {
     );
   }, []);
 
-  const connSeqRef = useRef(0);
+  const loadAllRef = useRef<() => Promise<void>>(async () => {});
 
-  const mergeConnections = useCallback((next: ConnectionsSnapshot, seq?: number) => {
-    if (seq !== undefined && seq < connSeqRef.current) return;
-    if (seq !== undefined) connSeqRef.current = seq;
-    const nextIds = new Set(next.connections.map((c) => c.id));
-    const nowMs = Date.now();
-    const newlyClosed: ClosedConnectionItem[] = [];
-    for (const [id, oldItem] of prevConnsRef.current.entries()) {
-      if (!nextIds.has(id)) newlyClosed.push({ ...oldItem, closedAt: nowMs });
-    }
-    if (newlyClosed.length > 0) {
-      setClosedHistory((prev) => {
-        const seen = new Set<string>();
-        const merged: ClosedConnectionItem[] = [];
-        for (const item of [...newlyClosed, ...prev]) {
-          if (seen.has(item.id)) continue;
-          seen.add(item.id);
-          merged.push(item);
-          if (merged.length >= 80) break;
-        }
-        return merged;
-      });
-    }
-    const nextMap = new Map<string, ConnectionItem>();
-    for (const c of next.connections) nextMap.set(c.id, c);
-    prevConnsRef.current = nextMap;
-    setConnections(next);
-  }, []);
+  const {
+    traffic,
+    downHistory,
+    upHistory,
+    seedPreviewTraffic,
+    connections,
+    closedHistory,
+    connPaused,
+    setConnPaused,
+    mergeConnections,
+    resetConnections,
+    nextConnSeq,
+    ruleProviders,
+    setRuleProviders,
+    logs,
+    setLogs,
+    lanDevices,
+    loadingDevices,
+    refreshLanDevices,
+    systemProcesses,
+  } = useCorePolling({
+    state,
+    tab,
+    runtimeMode,
+    authRequired,
+    authenticated,
+    logsModalOpen,
+    onBootPoll: () => void loadAllRef.current(),
+  });
+
+  const {
+    testingNodes,
+    groupTestProgress,
+    healthTestProgress,
+    handleTestGroup,
+    handleTestSingle,
+    handleTestAllHealth,
+    cancelAllTests,
+  } = useDelayTest({
+    proxiesRef,
+    setProxies,
+    notify,
+  });
 
   const loadAll = useCallback(async () => {
     try {
@@ -240,7 +227,7 @@ export function App() {
       setBootError(null);
       setState(snap);
       if (snap.core.running) {
-        const seq = ++connSeqRef.current;
+        const seq = nextConnSeq();
         const [p, c, rp] = await Promise.all([
           api.getProxies(),
           api.getConnections(),
@@ -252,8 +239,7 @@ export function App() {
       } else {
         const cachedProxies = await api.getProxies().catch(() => EMPTY_PROXIES);
         setProxies(cachedProxies);
-        setConnections(EMPTY_CONNECTIONS);
-        prevConnsRef.current = new Map();
+        resetConnections();
       }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -266,25 +252,25 @@ export function App() {
       setBootError(msg);
       notify(msg, true);
     }
-  }, [notify, mergeConnections]);
+  }, [notify, mergeConnections, resetConnections, nextConnSeq, setRuleProviders]);
+
+  loadAllRef.current = loadAll;
 
   const resetSessionUiState = useCallback(() => {
     setLogsModalOpen(false);
     setGroupModalOpen(false);
     setRuleModalOpen(false);
+    setViewingRuleset(null);
+    setDeviceModalOpen(false);
+    setEditingDevice(null);
     setYamlModalOpen(false);
     setImportLocalOpen(false);
     setUpdateModalOpen(false);
     setGenYamlPreview(null);
     setDeleteDialog(null);
     setDangerDialog(null);
-    healthTestRunIdRef.current += 1;
-    for (const key of Object.keys(groupTestRunIdRef.current)) {
-      groupTestRunIdRef.current[key] += 1;
-    }
-    setHealthTestProgress(null);
-    setGroupTestProgress({});
-  }, []);
+    cancelAllTests();
+  }, [cancelAllTests]);
 
   useEffect(() => {
     setUnauthorizedListener(() => {
@@ -300,8 +286,7 @@ export function App() {
       setAuthRequired(rt.authRequired);
       setAuthenticated(rt.authenticated);
       if (rt.runtime === "preview") {
-        setDownHistory(PREVIEW_SEED_DOWN);
-        setUpHistory(PREVIEW_SEED_UP);
+        seedPreviewTraffic();
       }
       setRuntimeReady(true);
     });
@@ -309,7 +294,7 @@ export function App() {
       cancelled = true;
       setUnauthorizedListener(null);
     };
-  }, [resetSessionUiState]);
+  }, [resetSessionUiState, seedPreviewTraffic]);
 
   useEffect(() => {
     if (!runtimeReady || (runtimeMode === "openwrt" && authRequired && !authenticated)) {
@@ -323,9 +308,7 @@ export function App() {
         .then((info) => {
           if (info.hasUpdate) setAppUpdate(info);
         })
-        .catch(() => {
-          // Silent background check
-        });
+        .catch(() => {});
     }, 3800);
     let disposed = false;
     let unlistenTray: (() => void) | null = null;
@@ -333,11 +316,8 @@ export function App() {
       void listen("tray-state-updated", () => {
         void loadAll();
       }).then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenTray = fn;
-        }
+        if (disposed) fn();
+        else unlistenTray = fn;
       });
     }
     return () => {
@@ -349,98 +329,27 @@ export function App() {
   }, [runtimeReady, runtimeMode, authRequired, authenticated, loadAll]);
 
   useEffect(() => {
-    const theme = state?.config.settings.theme || "light";
+    const rawTheme =
+      state?.config.settings.theme ??
+      (typeof window !== "undefined"
+        ? window.localStorage.getItem("mio_last_theme")
+        : undefined);
+    const theme = normalizeTheme(rawTheme);
     document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.setAttribute(
+      "data-theme-mode",
+      isDarkTheme(theme) ? "dark" : "light"
+    );
+    if (state?.config.settings.theme && typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem("mio_last_theme", theme);
+      } catch {
+        // ignore storage quota / private mode errors
+      }
+    }
   }, [state?.config.settings.theme]);
 
-  // Keep polling during cold boot until core becomes ready or reports an error
-  useEffect(() => {
-    if (!state || state.core.running || state.core.lastError) return;
-    const id = window.setInterval(() => {
-      void loadAll();
-    }, 1500);
-    return () => window.clearInterval(id);
-  }, [state, loadAll]);
-
-  // Poll live traffic (30 samples x 2s = 60s window)
-  useEffect(() => {
-    if (!state?.core.running) {
-      setTraffic({ up: 0, down: 0 });
-      return;
-    }
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const t = await api.getTraffic();
-        if (!cancelled) {
-          setTraffic(t);
-          setDownHistory((prev) => [...prev.slice(-29), t.down]);
-          setUpHistory((prev) => [...prev.slice(-29), t.up]);
-        }
-      } catch {
-        // ignore transient errors
-      }
-    };
-    void poll();
-    const id = window.setInterval(poll, 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, [state?.core.running]);
-
-  // Poll live connections
-  useEffect(() => {
-    if (!state?.core.running || connPaused) return;
-    let cancelled = false;
-    const poll = async () => {
-      const seq = ++connSeqRef.current;
-      try {
-        const c = await api.getConnections();
-        if (!cancelled) mergeConnections(c, seq);
-      } catch {
-        // ignore
-      }
-    };
-    void poll();
-    const ms = tab === "connections" ? 1500 : 3500;
-    const id = window.setInterval(poll, ms);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, [state?.core.running, tab, connPaused, mergeConnections]);
-
-  // Refresh rule providers when visiting Rules tab
-  useEffect(() => {
-    if (tab !== "rules" || !state?.core.running) return;
-    api
-      .getRuleProviders()
-      .then(setRuleProviders)
-      .catch(() => {});
-  }, [tab, state?.core.running]);
-
-  // Refresh logs when logs modal is open and session is authenticated
-  useEffect(() => {
-    if (!logsModalOpen || !authenticated || !state) return;
-    let cancelled = false;
-    const fetchLogs = async () => {
-      try {
-        const items = await api.getLogs();
-        if (!cancelled) setLogs(items);
-      } catch {
-        // ignore
-      }
-    };
-    void fetchLogs();
-    const id = window.setInterval(fetchLogs, 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, [logsModalOpen, authenticated, state]);
-
-  // 3-OS frameless window actions (never hijack clicks on buttons/inputs; handle double-click maximize cleanly)
+  // 3-OS frameless window actions
   const handleStartDrag = (e: React.MouseEvent) => {
     if (e.button !== 0 || !isTauri()) return;
     const target = e.target as HTMLElement | null;
@@ -461,7 +370,7 @@ export function App() {
     if (isTauri()) void getCurrentWindow().hide();
   };
 
-  // Core & proxy actions (optimistic UI updates with isolated proxy refresh & safe rollback)
+  // Core & proxy actions
   const handleSetMode = async (mode: ProxyMode) => {
     const prevMode = state?.config.settings.mode;
     setState((prev) =>
@@ -497,10 +406,7 @@ export function App() {
       return;
     }
     if (next.core.running) {
-      api
-        .getProxies()
-        .then(setProxies)
-        .catch(() => {});
+      api.getProxies().then(setProxies).catch(() => {});
     }
   };
 
@@ -567,267 +473,45 @@ export function App() {
     }
   };
 
-  const handleToggleTheme = () => {
+  const handleSelectTheme = (nextTheme: ThemeMode) => {
     if (!state) return;
-    const nextTheme = state.config.settings.theme === "light" ? "dark" : "light";
+    const prevTheme = normalizeTheme(state.config.settings.theme);
+    if (prevTheme === nextTheme) return;
+    const seq = ++themeSeqRef.current;
+    // Apply immediately for zero-latency visual feedback, then persist to config
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            config: {
+              ...prev.config,
+              settings: { ...prev.config.settings, theme: nextTheme },
+            },
+          }
+        : prev
+    );
     void api
       .updateSettings({ ...state.config.settings, theme: nextTheme })
-      .then((next) => setState(next))
-      .catch((err) => notify(String(err), true));
-  };
-
-  const markNodesTesting = useCallback((names: string[], delta: 1 | -1) => {
-    const counts = testingNodeCountsRef.current;
-    for (const name of names) {
-      const next = (counts.get(name) || 0) + delta;
-      if (next <= 0) counts.delete(name);
-      else counts.set(name, next);
-    }
-    setTestingNodes(new Set(counts.keys()));
-  }, []);
-
-  const patchNodeDelay = useCallback((nodeName: string, delay: number | null) => {
-    setProxies((prev) => {
-      let anyChanged = false;
-      const groups = prev.groups.map((g) => {
-        let groupChanged = false;
-        const nodes = g.nodes.map((n) => {
-          if (n.name !== nodeName) return n;
-          groupChanged = true;
-          return {
-            ...n,
-            delay,
-            alive: delay !== null && delay > 0,
-          };
-        });
-        if (!groupChanged) return g;
-        anyChanged = true;
-        return { ...g, nodes };
+      .then((next) => {
+        if (seq === themeSeqRef.current) setState(next);
+      })
+      .catch((err) => {
+        if (!(err instanceof UnauthorizedError) && seq === themeSeqRef.current) {
+          setState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  config: {
+                    ...prev.config,
+                    settings: { ...prev.config.settings, theme: prevTheme },
+                  },
+                }
+              : prev
+          );
+        }
+        notify(String(err), true);
       });
-      return anyChanged ? { ...prev, groups } : prev;
-    });
-  }, []);
-
-  const isTestableNode = (name: string, nodeType: string) => {
-    if (name === "DIRECT" || name === "REJECT" || name === "PASS" || name === "COMPATIBLE") {
-      return false;
-    }
-    const lower = nodeType.toLowerCase();
-    return !(
-      lower === "direct" ||
-      lower === "reject" ||
-      lower === "rejectdrop" ||
-      lower === "pass" ||
-      lower === "passrule" ||
-      lower === "compatible"
-    );
   };
-
-  const runStreamingDelayTest = useCallback(
-    async (groupName: string, targetNames?: string[]) => {
-      const group = proxiesRef.current.groups.find((g) => g.name === groupName);
-      if (!group) return;
-
-      const allowSet = targetNames ? new Set(targetNames) : null;
-      const seen = new Set<string>();
-      const queue: string[] = [];
-      for (const n of group.nodes) {
-        if (allowSet && !allowSet.has(n.name)) continue;
-        if (!isTestableNode(n.name, n.nodeType)) continue;
-        if (seen.has(n.name)) continue;
-        seen.add(n.name);
-        queue.push(n.name);
-      }
-
-      if (queue.length === 0) {
-        notify("当前筛选条件下没有可测速节点");
-        return;
-      }
-
-      const runId = (groupTestRunIdRef.current[groupName] || 0) + 1;
-      groupTestRunIdRef.current[groupName] = runId;
-
-      markNodesTesting(queue, 1);
-      setGroupTestProgress((prev) => ({
-        ...prev,
-        [groupName]: { done: 0, total: queue.length },
-      }));
-
-      let cursor = 0;
-      let done = 0;
-      let okCount = 0;
-      const pendingSet = new Set(queue);
-      const concurrency = Math.min(10, queue.length);
-
-      const worker = async () => {
-        while (cursor < queue.length) {
-          if (groupTestRunIdRef.current[groupName] !== runId) break;
-          const nodeName = queue[cursor++];
-          let delay: number | null = null;
-          try {
-            delay = await api.testProxyDelay(nodeName);
-          } catch {
-            delay = null;
-          }
-          pendingSet.delete(nodeName);
-          markNodesTesting([nodeName], -1);
-          patchNodeDelay(nodeName, delay);
-          if (delay && delay > 0) okCount += 1;
-          done += 1;
-          if (groupTestRunIdRef.current[groupName] === runId) {
-            setGroupTestProgress((prev) => ({
-              ...prev,
-              [groupName]: { done, total: queue.length },
-            }));
-          }
-        }
-      };
-
-      try {
-        await Promise.all(Array.from({ length: concurrency }, () => worker()));
-      } finally {
-        if (pendingSet.size > 0) {
-          markNodesTesting(Array.from(pendingSet), -1);
-        }
-        if (groupTestRunIdRef.current[groupName] === runId) {
-          setGroupTestProgress((prev) => {
-            const copy = { ...prev };
-            delete copy[groupName];
-            return copy;
-          });
-        }
-      }
-
-      if (groupTestRunIdRef.current[groupName] === runId) {
-        if (testingNodeCountsRef.current.size === 0) {
-          try {
-            const fresh = await api.getProxies();
-            if (testingNodeCountsRef.current.size === 0) {
-              setProxies(fresh);
-            }
-          } catch {
-            // Keep already-streamed per-node latencies
-          }
-        }
-        notify(`${groupName} 测速完成（${okCount}/${queue.length} 可用）`);
-      }
-    },
-    [markNodesTesting, patchNodeDelay, notify]
-  );
-
-  const handleDelayTestAll = async () => {
-    const first = proxiesRef.current.groups[0];
-    if (!first) {
-      notify("请先导入并启用订阅后再测速");
-      return;
-    }
-    setTestingAll(true);
-    try {
-      await runStreamingDelayTest(first.name);
-    } catch (err) {
-      notify(String(err), true);
-    } finally {
-      setTestingAll(false);
-    }
-  };
-
-  const handleTestGroup = async (group: string, targetNames?: string[]) => {
-    try {
-      await runStreamingDelayTest(group, targetNames);
-    } catch (err) {
-      notify(String(err), true);
-    }
-  };
-
-  const handleTestAllHealth = useCallback(
-    async (targetNames?: string[]) => {
-      const metaTypes = new Set([
-        "selector",
-        "urltest",
-        "fallback",
-        "loadbalance",
-        "relay",
-        "direct",
-        "reject",
-        "rejectdrop",
-        "pass",
-        "passrule",
-        "compatible",
-      ]);
-      const allowSet = targetNames && targetNames.length > 0 ? new Set(targetNames) : null;
-      const seen = new Set<string>();
-      const queue: string[] = [];
-      for (const g of proxiesRef.current.groups) {
-        for (const n of g.nodes) {
-          if (allowSet && !allowSet.has(n.name)) continue;
-          if (!isTestableNode(n.name, n.nodeType)) continue;
-          if (metaTypes.has(n.nodeType.toLowerCase())) continue;
-          if (seen.has(n.name)) continue;
-          seen.add(n.name);
-          queue.push(n.name);
-        }
-      }
-      if (queue.length === 0) {
-        notify("当前条件下没有可检测的物理节点");
-        return;
-      }
-
-      const runId = ++healthTestRunIdRef.current;
-      markNodesTesting(queue, 1);
-      setHealthTestProgress({ done: 0, total: queue.length });
-
-      let cursor = 0;
-      let done = 0;
-      let okCount = 0;
-      const pendingSet = new Set(queue);
-      const concurrency = Math.min(12, queue.length);
-
-      const worker = async () => {
-        while (cursor < queue.length) {
-          if (healthTestRunIdRef.current !== runId) break;
-          const nodeName = queue[cursor++];
-          let delay: number | null = null;
-          try {
-            delay = await api.testProxyDelay(nodeName);
-          } catch {
-            delay = null;
-          }
-          pendingSet.delete(nodeName);
-          markNodesTesting([nodeName], -1);
-          patchNodeDelay(nodeName, delay);
-          if (delay && delay > 0) okCount += 1;
-          done += 1;
-          if (healthTestRunIdRef.current === runId) {
-            setHealthTestProgress({ done, total: queue.length });
-          }
-        }
-      };
-
-      try {
-        await Promise.all(Array.from({ length: concurrency }, () => worker()));
-      } finally {
-        if (pendingSet.size > 0) {
-          markNodesTesting(Array.from(pendingSet), -1);
-        }
-        if (healthTestRunIdRef.current === runId) {
-          setHealthTestProgress(null);
-        }
-      }
-
-      if (healthTestRunIdRef.current === runId) {
-        if (testingNodeCountsRef.current.size === 0) {
-          api
-            .getProxies()
-            .then((fresh) => {
-              if (testingNodeCountsRef.current.size === 0) setProxies(fresh);
-            })
-            .catch(() => {});
-        }
-        notify(`节点健康检测完成（${okCount}/${queue.length} 可用）`);
-      }
-    },
-    [markNodesTesting, patchNodeDelay, notify]
-  );
 
   const handleSelectProxy = async (group: string, name: string) => {
     const prevGroup = proxiesRef.current.groups.find((g) => g.name === group);
@@ -853,17 +537,16 @@ export function App() {
         setProxies((prev) => ({
           ...prev,
           groups: prev.groups.map((g) =>
-            g.name === group ? { ...g, now: prevNow, resolvedNow: prevResolved } : g
+            g.name === group
+              ? { ...g, now: prevNow, resolvedNow: prevResolved }
+              : g
           ),
         }));
       }
       notify(String(err), true);
       return;
     }
-    api
-      .getProxies()
-      .then(setProxies)
-      .catch(() => {});
+    api.getProxies().then(setProxies).catch(() => {});
   };
 
   const handleCopyText = async (text: string, label: string): Promise<boolean> => {
@@ -874,7 +557,7 @@ export function App() {
         return true;
       }
     } catch {
-      // Fall through to execCommand fallback (e.g. plain HTTP OpenWrt LAN)
+      // Fallback for non-HTTPS LAN origins
     }
     try {
       const ta = document.createElement("textarea");
@@ -899,49 +582,91 @@ export function App() {
     return false;
   };
 
-  const handleQuickCreateRule = (rawHost: string) => {
+  const handleSaveDevicePolicy = async (policy: DevicePolicy) => {
+    const next = await api.saveDevicePolicy(policy);
+    setState(next);
+    await refreshLanDevices();
+    const label = policy.name || policy.ip;
+    notify(
+      !policy.action || policy.action === "FOLLOW"
+        ? `设备「${label}」已恢复跟随规则`
+        : `设备「${label}」策略已更新为 ${policy.action}`
+    );
+  };
+
+  const handleDeleteDevicePolicy = async (id: string) => {
+    const next = await api.deleteDevicePolicy(id);
+    setState(next);
+    await refreshLanDevices();
+    notify("设备策略已删除");
+  };
+
+  const resolveDefaultProxyTarget = (): string => {
+    if (state?.config.settings.useClientRules) {
+      return state.config.proxyGroups[0]?.name || "DIRECT";
+    }
+    return (
+      proxies.groups.find(
+        (g) => g.name !== "GLOBAL" && g.name !== "DIRECT" && g.name !== "REJECT"
+      )?.name || "DIRECT"
+    );
+  };
+
+  const handleQuickCreateRule = (rawHost: string, currentlyDirect = false) => {
     const host = rawHost.trim().replace(/^\[|\]$/g, "");
     if (!host) return;
     const isIpv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
-    const defaultTarget = state?.config.settings.useClientRules
-      ? state.config.proxyGroups[0]?.name || "DIRECT"
-      : proxies.groups[0]?.name || "DIRECT";
+    const isIpv6 = !isIpv4 && host.includes(":") && /^[0-9a-fA-F:]+$/.test(host);
+    const defaultProxyTarget = resolveDefaultProxyTarget();
     setEditingRule({
       id: "",
-      ruleType: isIpv4 ? "IP-CIDR" : "DOMAIN",
-      payload: isIpv4 ? `${host}/32` : host,
-      action: defaultTarget,
+      ruleType: isIpv4 ? "IP-CIDR" : isIpv6 ? "IP-CIDR6" : "DOMAIN",
+      payload: isIpv4 ? `${host}/32` : isIpv6 ? `${host}/128` : host,
+      action: currentlyDirect ? defaultProxyTarget : "DIRECT",
       enabled: true,
       comment: "来自连接监控快速创建",
-      noResolve: isIpv4,
+      noResolve: isIpv4 || isIpv6,
     });
     setRuleModalOpen(true);
   };
 
-  const handleTestSingle = async (name: string) => {
-    let matchedType = "";
-    for (const g of proxiesRef.current.groups) {
-      const found = g.nodes.find((n) => n.name === name);
-      if (found) {
-        matchedType = found.nodeType;
-        break;
-      }
-    }
-    if (!isTestableNode(name, matchedType)) {
-      notify(`${name} 为内置本地策略，无需测速`);
-      return;
-    }
-    markNodesTesting([name], 1);
-    try {
-      const delay = await api.testProxyDelay(name);
-      patchNodeDelay(name, delay);
-      notify(delay ? `${name}: ${delay} ms` : `${name}: 超时`, !delay);
-    } catch (err) {
-      patchNodeDelay(name, null);
-      notify(String(err), true);
-    } finally {
-      markNodesTesting([name], -1);
-    }
+  const handleQuickCreateProcessRule = (
+    rawProcess: string,
+    currentlyDirect = false
+  ) => {
+    const proc = rawProcess.trim();
+    if (!proc) return;
+    const defaultProxyTarget = resolveDefaultProxyTarget();
+    setEditingRule({
+      id: "",
+      ruleType: "PROCESS-NAME",
+      payload: proc,
+      action: currentlyDirect ? defaultProxyTarget : "DIRECT",
+      enabled: true,
+      comment: `应用 ${proc} 专属分流规则`,
+      noResolve: false,
+    });
+    setRuleModalOpen(true);
+  };
+
+  const handleQuickSetDevicePolicy = (sourceIp: string) => {
+    const ip = sourceIp.trim();
+    if (!ip) return;
+    const matched = lanDevices.find((d) => d.ip === ip);
+    const existing = state?.config.devicePolicies?.find((p) => p.ip === ip);
+    setEditingDevice({
+      policy: {
+        id: existing?.id || matched?.policyId || "",
+        ip,
+        mac: existing?.mac || matched?.mac || "",
+        name: existing?.name || matched?.remark || "",
+        action: existing?.enabled ? existing.action : matched?.action || "DIRECT",
+        enabled: true,
+      },
+      ipReadOnly: true,
+      hostnameHint: matched?.hostname || undefined,
+    });
+    setDeviceModalOpen(true);
   };
 
   const handleReorderGroups = async (ids: string[]) => {
@@ -980,14 +705,16 @@ export function App() {
     }
   };
 
-  const handleUpdateRuleProvider = async (name: string) => {
+  const handleUpdateRuleProvider = async (name: string): Promise<boolean> => {
     setUpdatingProvider(name);
     try {
       const next = await api.updateRuleProvider(name);
       setRuleProviders(next);
       notify(`规则集 ${name} 更新成功`);
+      return true;
     } catch (err) {
       notify(String(err), true);
+      return false;
     } finally {
       setUpdatingProvider(null);
     }
@@ -1028,9 +755,7 @@ export function App() {
     try {
       const next = await api.refreshSubscription(id);
       setState(next);
-      if (next.core.running) {
-        setProxies(await api.getProxies());
-      }
+      if (next.core.running) setProxies(await api.getProxies());
       notify("订阅已更新并重载节点");
     } catch (err) {
       notify(String(err), true);
@@ -1049,6 +774,7 @@ export function App() {
     }
   };
 
+  // Updater actions
   const handleCheckAppUpdate = async (openModal = true) => {
     setCheckingAppUpdate(true);
     setAppUpdateError(null);
@@ -1083,7 +809,10 @@ export function App() {
     }
   };
 
-  const handleDownloadAndInstallUpdate = async (downloadUrl: string, assetName: string) => {
+  const handleDownloadAndInstallUpdate = async (
+    downloadUrl: string,
+    assetName: string
+  ) => {
     setDownloadingAppUpdate(true);
     setInstallAppError(null);
     let res: DownloadedUpdateResult;
@@ -1119,9 +848,7 @@ export function App() {
     try {
       const res = await api.upgradeMihomoCore();
       setState(res.snapshot);
-      if (res.snapshot.core.running) {
-        setProxies(await api.getProxies());
-      }
+      if (res.snapshot.core.running) setProxies(await api.getProxies());
       setCoreUpdate((prev) =>
         prev
           ? {
@@ -1173,10 +900,90 @@ export function App() {
     setAuthenticated(false);
   };
 
+  const deviceNameByIp = useMemo(
+    () =>
+      Object.fromEntries(
+        lanDevices
+          .filter((d) => d.remark || d.hostname)
+          .map((d) => [d.ip, d.remark || d.hostname])
+      ),
+    [lanDevices]
+  );
+
+  // Complete deduplicated physical node pool for GroupModal explicit node picker
+  const allAvailableNodes = useMemo(() => {
+    if (proxies.allNodes && proxies.allNodes.length > 0) {
+      return proxies.allNodes;
+    }
+    const seen = new Set<string>();
+    const out = [];
+    for (const g of proxies.groups) {
+      for (const n of g.nodes) {
+        if (!isPhysicalNode(n) || seen.has(n.name)) continue;
+        seen.add(n.name);
+        out.push(n);
+      }
+    }
+    return out;
+  }, [proxies.allNodes, proxies.groups]);
+
+  // Compute real sidebar subscription quota progress (only when traffic quota exists)
+  const sidebarTraffic = useMemo(() => {
+    if (!state) {
+      return { remainingText: null as string | null, remainingPercent: null as number | null };
+    }
+    const { settings, subscriptions } = state.config;
+    const enabledSubs = subscriptions.filter((s) => s.enabled);
+    const activeSingleSub =
+      subscriptions.find((s) => s.id === settings.activeSingleSubId) ||
+      enabledSubs[0] ||
+      subscriptions[0];
+    const activeSubs = settings.useClientRules
+      ? enabledSubs
+      : activeSingleSub
+        ? [activeSingleSub]
+        : [];
+
+    let totalQuota = 0;
+    let usedQuota = 0;
+    let remainingOnlySum = 0;
+    let hasRemainingOnly = false;
+
+    for (const sub of activeSubs) {
+      const info = proxies.subscriptionInfos?.[sub.id] ?? sub.trafficInfo;
+      if (!info) continue;
+      if (info.total > 0) {
+        totalQuota += info.total;
+        usedQuota += Math.max(0, info.upload + info.download);
+      } else if (typeof info.remainingBytes === "number" && info.remainingBytes >= 0) {
+        hasRemainingOnly = true;
+        remainingOnlySum += info.remainingBytes;
+      }
+    }
+
+    if (totalQuota > 0) {
+      const remaining = Math.max(0, totalQuota - usedQuota);
+      return {
+        remainingText: `剩 ${formatBytes(remaining)}`,
+        remainingPercent: (remaining / totalQuota) * 100,
+      };
+    }
+    if (hasRemainingOnly) {
+      return {
+        remainingText: `剩 ${formatBytes(remainingOnlySum)}`,
+        remainingPercent: null,
+      };
+    }
+    return { remainingText: null, remainingPercent: null };
+  }, [state, proxies.subscriptionInfos]);
+
   if (runtimeReady && runtimeMode === "openwrt" && authRequired && !authenticated) {
     return (
       <div className="openwrt-login-shell">
-        <form className="card openwrt-login-card" onSubmit={(e) => void handleOpenWrtLogin(e)}>
+        <form
+          className="card openwrt-login-card"
+          onSubmit={(e) => void handleOpenWrtLogin(e)}
+        >
           <div className="openwrt-login-head">
             <div className="openwrt-login-logo">
               <img src={mioLogo} alt="Mio" />
@@ -1255,7 +1062,7 @@ export function App() {
               textAlign: "center",
             }}
           >
-            <div style={{ fontWeight: 600, color: "var(--error)" }}>连接服务失败</div>
+            <div style={{ fontWeight: 600, color: "var(--error-fg)" }}>连接服务失败</div>
             <div style={{ fontSize: 12.5, color: "var(--text-sub)", wordBreak: "break-word" }}>
               {bootError}
             </div>
@@ -1291,25 +1098,9 @@ export function App() {
       ? "未导入订阅"
       : settings.useClientRules
         ? enabledSubs.length > 1
-          ? `多订阅合并 (${enabledSubs.length})`
+          ? `已启用 ${enabledSubs.length} 个订阅`
           : enabledSubs[0]?.name || "未启用订阅"
         : activeSingleSub?.name || "单订阅模式";
-
-  const subRightMeta =
-    subscriptions.length === 0 ? "0 节点" : `${proxies.totalNodes} 节点`;
-  const progressPct =
-    subscriptions.length === 0
-      ? 0
-      : settings.useClientRules
-        ? Math.round((enabledSubs.length / subscriptions.length) * 100)
-        : activeSingleSub
-          ? 100
-          : 0;
-
-  const footerRightText = settings.useClientRules ? "多合一" : "单订阅";
-  const firstGroup = proxies.groups[0];
-  const isMainGroupTesting =
-    testingAll || Boolean(firstGroup && groupTestProgress[firstGroup.name]);
 
   const requestRestartCoreDialog = () =>
     setDangerDialog({
@@ -1335,10 +1126,10 @@ export function App() {
         hasAppUpdate={Boolean(appUpdate?.hasUpdate)}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
         subLabel={subLabel}
-        subRightMeta={subRightMeta}
-        progressPercent={progressPct}
+        running={state.core.running}
+        trafficRemainingText={sidebarTraffic.remainingText}
+        trafficRemainingPercent={sidebarTraffic.remainingPercent}
         startedAt={state.core.startedAt}
-        footerRightText={footerRightText}
         platform={platform}
         runtimeMode={runtimeMode}
         onMinimize={handleMinimize}
@@ -1357,11 +1148,8 @@ export function App() {
           memoryBytes={connections.memory}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
-          testingDelay={isMainGroupTesting}
-          canDelayTest={Boolean(firstGroup && firstGroup.nodes.length > 0)}
-          onRunDelayTest={() => void handleDelayTestAll()}
-          theme={settings.theme}
-          onToggleTheme={handleToggleTheme}
+          theme={normalizeTheme(settings.theme)}
+          onSelectTheme={handleSelectTheme}
           platform={platform}
           runtimeMode={runtimeMode}
           authRequired={authRequired}
@@ -1422,30 +1210,27 @@ export function App() {
               rules={rules}
               useClientRules={settings.useClientRules}
               activeSingleSubId={settings.activeSingleSubId}
+              running={state.core.running}
               searchQuery={searchQuery}
               testingNodes={testingNodes}
               groupTestProgress={groupTestProgress}
+              healthTestProgress={healthTestProgress}
               onSelectProxy={(g, n) => void handleSelectProxy(g, n)}
               onTestGroup={(g, names) => void handleTestGroup(g, names)}
               onTestSingle={(n) => void handleTestSingle(n)}
+              onTestAllHealth={(names) => void handleTestAllHealth(names)}
+              onCreateGroup={() => {
+                setEditingGroup(null);
+                setGroupModalOpen(true);
+              }}
+              onEditGroup={(g) => {
+                setEditingGroup(g);
+                setGroupModalOpen(true);
+              }}
               onReorderGroups={(ids) => void handleReorderGroups(ids)}
               onReorderSingleGroups={(sid, names) =>
                 void handleReorderSingleGroups(sid, names)
               }
-              onGoSubscriptions={() => navigateTab("subscriptions")}
-            />
-          )}
-
-          {tab === "health" && (
-            <NodeHealthView
-              proxies={proxies}
-              subscriptions={subscriptions}
-              running={state.core.running}
-              searchQuery={searchQuery}
-              testingNodes={testingNodes}
-              healthTestProgress={healthTestProgress}
-              onTestAllHealth={(names) => void handleTestAllHealth(names)}
-              onTestSingle={(n) => void handleTestSingle(n)}
               onGoSubscriptions={() => navigateTab("subscriptions")}
             />
           )}
@@ -1508,19 +1293,58 @@ export function App() {
 
           {tab === "connections" && (
             <ConnectionsView
+              runtimeMode={runtimeMode}
+              coreRunning={state.core.running}
+              systemProxyEnabled={settings.systemProxy}
+              tunEnabled={settings.enableTun}
+              mixedPort={settings.mixedPort}
               snapshot={connections}
               closedConnections={closedHistory}
+              systemProcesses={systemProcesses}
               traffic={traffic}
               paused={connPaused}
               searchQuery={searchQuery}
+              deviceNameByIp={deviceNameByIp}
+              onGoHome={() => navigateTab("home")}
               onTogglePause={() => setConnPaused((v) => !v)}
               onCloseOne={(id) =>
                 void api
                   .closeConnection(id)
-                  .then(() => api.getConnections().then(mergeConnections))
+                  .then(async () => {
+                    const seq = nextConnSeq();
+                    const snap = await api.getConnections();
+                    mergeConnections(snap, seq);
+                  })
+                  .catch((err) => notify(String(err), true))
+              }
+              onCloseMany={(ids, label) =>
+                void Promise.allSettled(ids.map((id) => api.closeConnection(id)))
+                  .then(async (results) => {
+                    const fulfilled = results.filter((r) => r.status === "fulfilled").length;
+                    const rejected = results.length - fulfilled;
+                    const seq = nextConnSeq();
+                    try {
+                      const snap = await api.getConnections();
+                      mergeConnections(snap, seq);
+                    } catch {
+                      // ignore refresh error after close attempt
+                    }
+                    if (fulfilled === 0) {
+                      notify(`断开「${label}」连接失败，请重试`, true);
+                    } else if (rejected > 0) {
+                      notify(
+                        `已断开「${label}」的 ${fulfilled} 条连接，另有 ${rejected} 条断开失败`,
+                        true
+                      );
+                    } else {
+                      notify(`已断开「${label}」的 ${fulfilled} 条连接`);
+                    }
+                  })
                   .catch((err) => notify(String(err), true))
               }
               onQuickCreateRule={handleQuickCreateRule}
+              onQuickCreateProcessRule={handleQuickCreateProcessRule}
+              onQuickSetDevicePolicy={handleQuickSetDevicePolicy}
               onRequestCloseAll={() =>
                 setDangerDialog({
                   title: "确认断开全部活跃连接？",
@@ -1530,7 +1354,8 @@ export function App() {
                   confirmLabel: "确认断开",
                   onConfirm: async () => {
                     await api.closeAllConnections();
-                    mergeConnections(await api.getConnections());
+                    const seq = nextConnSeq();
+                    mergeConnections(await api.getConnections(), seq);
                     notify("已断开全部活跃连接");
                   },
                 })
@@ -1538,29 +1363,66 @@ export function App() {
             />
           )}
 
+          {tab === "devices" && runtimeMode === "openwrt" && (
+            <DevicesView
+              devices={lanDevices}
+              loading={loadingDevices}
+              groupNames={
+                settings.useClientRules
+                  ? proxyGroups.map((g) => g.name)
+                  : proxies.groups.map((g) => g.name)
+              }
+              searchQuery={searchQuery}
+              onRefresh={() => void refreshLanDevices()}
+              onSavePolicy={handleSaveDevicePolicy}
+              onDeletePolicy={handleDeleteDevicePolicy}
+              onNotifyError={(msg) => notify(msg, true)}
+              onOpenAddManual={() => {
+                setEditingDevice({
+                  policy: {
+                    id: "",
+                    ip: "",
+                    mac: "",
+                    name: "",
+                    action: "DIRECT",
+                    enabled: true,
+                  },
+                  ipReadOnly: false,
+                });
+                setDeviceModalOpen(true);
+              }}
+              onOpenEditDevice={(dev) => {
+                setEditingDevice({
+                  policy: {
+                    id: dev.policyId || "",
+                    ip: dev.ip,
+                    mac: dev.mac,
+                    name: dev.remark,
+                    action: dev.enabled ? dev.action : "FOLLOW",
+                    enabled: dev.enabled,
+                  },
+                  ipReadOnly: !dev.manual,
+                  hostnameHint: dev.hostname || undefined,
+                });
+                setDeviceModalOpen(true);
+              }}
+            />
+          )}
+
           {tab === "rules" && (
             <RulesView
+              runtimeMode={runtimeMode}
               useClientRules={settings.useClientRules}
               subscriptions={subscriptions}
               activeSingleSubId={settings.activeSingleSubId}
               proxyGroups={proxyGroups}
               rules={rules}
+              devicePolicies={state.config.devicePolicies ?? []}
               ruleProviders={ruleProviders}
               updatingProvider={updatingProvider}
               searchQuery={searchQuery}
-              onGoSettings={() => navigateTab("settings")}
-              onToggleClientRules={(en) =>
-                void handleUpdateSettings({ ...settings, useClientRules: en })
-              }
-              onCreateGroup={() => {
-                setEditingGroup(null);
-                setGroupModalOpen(true);
-              }}
-              onEditGroup={(g) => {
-                setEditingGroup(g);
-                setGroupModalOpen(true);
-              }}
-              onReorderGroups={(ids) => void handleReorderGroups(ids)}
+              onGoSubscriptions={() => navigateTab("subscriptions")}
+              onGoDevices={() => navigateTab("devices")}
               onApplyBuiltinRuleset={() =>
                 setDangerDialog({
                   title: "恢复推荐内置代理分组与规则？",
@@ -1575,6 +1437,13 @@ export function App() {
                 })
               }
               onUpdateRuleProvider={(name) => void handleUpdateRuleProvider(name)}
+              onInspectRuleset={(name, currentAction, initialQuery) =>
+                setViewingRuleset({ name, currentAction, initialQuery })
+              }
+              onMigrateRulesetEntry={(draft) => {
+                setEditingRule(draft);
+                setRuleModalOpen(true);
+              }}
               onCreateRule={() => {
                 setEditingRule(null);
                 setRuleModalOpen(true);
@@ -1583,6 +1452,17 @@ export function App() {
                 setEditingRule(r);
                 setRuleModalOpen(true);
               }}
+              onDeleteRule={(r) =>
+                setDeleteDialog({
+                  name: `${r.ruleType}, ${r.payload}`,
+                  impact: "删除后该条自定义分流规则立即失效，不可恢复。",
+                  onConfirm: async () => {
+                    const next = await api.deleteRule(r.id);
+                    setState(next);
+                    notify("分流规则已删除");
+                  },
+                })
+              }
               onToggleRule={(id, en) =>
                 void api
                   .toggleRule(id, en)
@@ -1608,7 +1488,9 @@ export function App() {
               checkingCoreUpdate={checkingCoreUpdate}
               upgradingCore={upgradingCore}
               onUpdateSettings={(next) => void handleUpdateSettings(next)}
+              onSelectTheme={handleSelectTheme}
               onNotifyError={(msg) => notify(msg, true)}
+              onCopyText={(text, label) => void handleCopyText(text, label)}
               onToggleTun={(en) => void handleToggleTun(en)}
               onToggleAutostart={(en) => void handleToggleAutostart(en)}
               onGrantTun={() => void handleGrantTun()}
@@ -1629,6 +1511,7 @@ export function App() {
                   .then(setGenYamlPreview)
                   .catch((err) => notify(String(err), true))
               }
+              onGoSubscriptions={() => navigateTab("subscriptions")}
               onRequestRestartCore={requestRestartCoreDialog}
               onRequestClearCache={() =>
                 setDangerDialog({
@@ -1649,7 +1532,7 @@ export function App() {
         </main>
       </div>
 
-      {/* Modal 4: Client Version & Release Update */}
+      {/* Modals */}
       <UpdateModal
         open={updateModalOpen}
         runtimeMode={runtimeMode}
@@ -1676,12 +1559,12 @@ export function App() {
         }
       />
 
-      {/* Modal 1: Create / Edit Proxy Group */}
       <GroupModal
         open={groupModalOpen}
         initial={editingGroup}
         subscriptions={subscriptions}
         providerCounts={proxies.providers}
+        allNodes={allAvailableNodes}
         canDelete={proxyGroups.length > 1}
         onClose={() => setGroupModalOpen(false)}
         onSave={async (group) => {
@@ -1705,12 +1588,34 @@ export function App() {
         }
       />
 
-      {/* Modal 2: Create / Edit Rule */}
+      {runtimeMode !== "openwrt" && (
+        <RuleSetViewerModal
+          open={Boolean(viewingRuleset)}
+          rulesetName={viewingRuleset?.name ?? null}
+          currentAction={viewingRuleset?.currentAction ?? null}
+          initialQuery={viewingRuleset?.initialQuery ?? ""}
+          manualRules={rules.filter((r) => !r.id.startsWith("builtin-"))}
+          defaultProxyAction={resolveDefaultProxyTarget()}
+          updatingProvider={updatingProvider}
+          onUpdateProvider={(name) => handleUpdateRuleProvider(name)}
+          onMigrateEntry={(draft) => {
+            setEditingRule(draft);
+            setRuleModalOpen(true);
+          }}
+          onEditExistingRule={(existing) => {
+            setEditingRule(existing);
+            setRuleModalOpen(true);
+          }}
+          onClose={() => setViewingRuleset(null)}
+        />
+      )}
+
       <RuleModal
         open={ruleModalOpen}
         initial={editingRule}
         proxyGroups={proxyGroups}
         allowRuleSet={settings.useClientRules}
+        allowProcessRule={runtimeMode !== "openwrt"}
         extraTargetNames={
           settings.useClientRules
             ? undefined
@@ -1738,7 +1643,29 @@ export function App() {
         }
       />
 
-      {/* Modal 3: Edit Subscription & YAML */}
+      {runtimeMode === "openwrt" && (
+        <DevicePolicyModal
+          open={deviceModalOpen}
+          initial={editingDevice?.policy ?? null}
+          ipReadOnly={Boolean(editingDevice?.ipReadOnly)}
+          hostnameHint={editingDevice?.hostnameHint}
+          groupNames={
+            settings.useClientRules
+              ? proxyGroups.map((g) => g.name)
+              : proxies.groups.map((g) => g.name)
+          }
+          onClose={() => setDeviceModalOpen(false)}
+          onSave={handleSaveDevicePolicy}
+          onDelete={
+            editingDevice?.policy.id
+              ? async (p) => {
+                  await handleDeleteDevicePolicy(p.id);
+                }
+              : undefined
+          }
+        />
+      )}
+
       <YamlEditorModal
         open={yamlModalOpen}
         payload={yamlPayload}
@@ -1751,7 +1678,6 @@ export function App() {
         }}
       />
 
-      {/* Modal 4: Import Local YAML */}
       <ImportLocalModal
         open={importLocalOpen}
         onClose={() => setImportLocalOpen(false)}
@@ -1763,7 +1689,6 @@ export function App() {
         }}
       />
 
-      {/* Modal 5: Clear Cache / Restart / Close All Confirm */}
       <ConfirmDangerModal
         open={Boolean(dangerDialog)}
         title={dangerDialog?.title || ""}
@@ -1783,7 +1708,6 @@ export function App() {
         }}
       />
 
-      {/* Modal 6: Delete Confirm */}
       <ConfirmDeleteModal
         open={Boolean(deleteDialog)}
         targetName={deleteDialog?.name || ""}
@@ -1800,110 +1724,33 @@ export function App() {
         }}
       />
 
-      {/* Kernel Logs Viewer Modal */}
-      <Modal
+      <LogsModal
         open={logsModalOpen}
-        title="Mihomo 内核运行日志"
-        subtitle={state.core.configPath}
-        icon={<Terminal size={16} />}
-        size="wide"
+        configPath={state.core.configPath}
+        logs={logs}
         onClose={() => setLogsModalOpen(false)}
-        leftFooter={
-          <button
-            type="button"
-            className="btn btn-text-danger btn-sm"
-            onClick={() =>
-              void api
-                .clearLogs()
-                .then(() => {
-                  setLogs([]);
-                  notify("运行日志已清空");
-                })
-                .catch((err) => notify(String(err), true))
-            }
-          >
-            <Trash2 size={14} />
-            <span>清空日志</span>
-          </button>
+        onRefresh={() =>
+          void api
+            .getLogs()
+            .then(setLogs)
+            .catch((err) => notify(String(err), true))
         }
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() =>
-                void api
-                  .getLogs()
-                  .then(setLogs)
-                  .catch((err) => notify(String(err), true))
-              }
-            >
-              <RefreshCw size={14} />
-              <span>刷新</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => setLogsModalOpen(false)}
-            >
-              关闭
-            </button>
-          </>
+        onClear={() =>
+          void api
+            .clearLogs()
+            .then(() => {
+              setLogs([]);
+              notify("运行日志已清空");
+            })
+            .catch((err) => notify(String(err), true))
         }
-      >
-        <div className="log-viewer selectable">
-          {logs.length === 0 ? (
-            <div style={{ color: "var(--text-muted)" }}>暂无内核日志输出</div>
-          ) : (
-            logs.map((entry, idx) => (
-              <div key={`${entry.time}-${idx}`} style={{ display: "flex", gap: 10 }}>
-                <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>
-                  {entry.time}
-                </span>
-                <span
-                  style={{
-                    color:
-                      entry.level === "error"
-                        ? "var(--error)"
-                        : entry.level === "warning" || entry.level === "warn"
-                          ? "var(--warning-fg)"
-                          : "var(--text)",
-                    wordBreak: "break-all",
-                  }}
-                >
-                  {entry.message}
-                </span>
-              </div>
-            ))
-          )}
-        </div>
-      </Modal>
+      />
 
-      {/* Generated Effective Mihomo YAML Preview Modal */}
-      <Modal
-        open={genYamlPreview !== null}
-        title="当前生效 Mihomo 配置 (config.yaml)"
-        subtitle={state.core.configPath}
-        icon={<Code2 size={16} />}
-        size="wide"
+      <GenYamlModal
+        content={genYamlPreview}
+        configPath={state.core.configPath}
         onClose={() => setGenYamlPreview(null)}
-        footer={
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => setGenYamlPreview(null)}
-          >
-            关闭
-          </button>
-        }
-      >
-        <pre
-          className="log-viewer selectable"
-          style={{ margin: 0, whiteSpace: "pre-wrap", height: 340 }}
-        >
-          {genYamlPreview || ""}
-        </pre>
-      </Modal>
+      />
 
       {toast && (
         <div

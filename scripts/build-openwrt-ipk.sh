@@ -87,6 +87,11 @@ cat > "$CTRL_DIR/prerm" <<'EOF'
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 /etc/init.d/kaze stop >/dev/null 2>&1 || true
 /etc/init.d/kaze disable >/dev/null 2>&1 || true
+rm -f \
+  /usr/share/nftables.d/chain-pre/forward/99-mio.nft \
+  /usr/share/nftables.d/chain-pre/input/99-mio.nft \
+  /usr/share/nftables.d/table-post/99-mio-dns.nft 2>/dev/null || true
+command -v fw4 >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 || true
 exit 0
 EOF
 

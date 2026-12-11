@@ -8,6 +8,7 @@ import {
   Package,
   RefreshCw,
 } from "lucide-react";
+import { formatAssetSize, formatPublished } from "../lib/format";
 import { Modal } from "./Modal";
 import { MarkdownView } from "./MarkdownView";
 import type {
@@ -32,25 +33,6 @@ interface UpdateModalProps {
   onInstallDownloaded: (filePath: string) => void;
   onOpenExternal: (target: string) => void;
   onOpenFolder: (filePath: string) => void;
-}
-
-function formatSize(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return "";
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatPublished(iso?: string | null): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 export function UpdateModal({
@@ -275,7 +257,7 @@ export function UpdateModal({
                     {runtimeMode === "openwrt"
                       ? "已自动匹配当前路由器架构安装包（opkg install 即可覆盖升级）"
                       : "已自动匹配当前系统安装包（下载后自动执行安装）"}
-                    {info.assetSize ? ` · ${formatSize(info.assetSize)}` : ""}
+                    {info.assetSize ? ` · ${formatAssetSize(info.assetSize)}` : ""}
                   </div>
                 </div>
               </div>

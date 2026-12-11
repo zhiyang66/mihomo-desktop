@@ -40,6 +40,22 @@ start_service() {
 	procd_close_instance
 }
 
+stop_service() {
+	"$PROG" --cleanup-router >/dev/null 2>&1 || true
+	local removed=0
+	for f in \
+		/usr/share/nftables.d/chain-pre/forward/99-mio.nft \
+		/usr/share/nftables.d/chain-pre/input/99-mio.nft \
+		/usr/share/nftables.d/table-post/99-mio-dns.nft
+	do
+		if [ -f "$f" ]; then
+			rm -f "$f"
+			removed=1
+		fi
+	done
+	[ "$removed" -eq 1 ] && command -v fw4 >/dev/null 2>&1 && fw4 reload >/dev/null 2>&1 || true
+}
+
 service_triggers() {
 	procd_add_reload_trigger "kaze"
 }

@@ -1,0 +1,1757 @@
+use crate::mihomo::MihomoManager;
+use crate::models::{
+    AppConfig, AppSettings, AppStateSnapshot, AppUpdateInfo, ConnectionsSnapshot, CoreUpdateInfo,
+    CustomProxyGroup, CustomRule, DevicePolicy, DownloadedUpdateResult, LogEntry, ProxiesOverview,
+    RuleProviderItem, Subscription, SubscriptionInspection, SubscriptionYamlPayload,
+    TrafficSnapshot, TunPermissionInfo,
+};
+#[cfg(feature = "desktop-tools")]
+use crate::models::{RuleSetEntriesPage, RuleSetGlobalMatch, SystemAppProcess};
+use crate::{config_gen, models, store, sub_fetch, updater};
+#[cfg(feature = "desktop-tools")]
+use crate::{mrs, sysproc};
+use chrono::Local;
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum ServiceError {
+    BadRequest(String),
+    NotFound(String),
+    BadGateway(String),
+    Internal(String),
+}
+
+impl ServiceError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::BadRequest(msg.into())
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::NotFound(msg.into())
+    }
+
+    pub fn bad_gateway(msg: impl Into<String>) -> Self {
+        Self::BadGateway(msg.into())
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self::Internal(msg.into())
+    }
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRequest(m)
+            | Self::NotFound(m)
+            | Self::BadGateway(m)
+            | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+pub type ServiceResult<T> = Result<T, ServiceError>;
+
+pub struct SettingsApplyOutcome {
+    pub prev_cfg: AppConfig,
+    pub old: AppSettings,
+    pub new_cfg: AppConfig,
+    pub running: bool,
+    pub needs_restart: bool,
+    pub core_config_changed: bool,
+}
+
+#[derive(Clone)]
+pub struct AppService {
+    pub config: Arc<Mutex<AppConfig>>,
+    pub core: Arc<MihomoManager>,
+}
+
+impl AppService {
+    pub fn new(config: Arc<Mutex<AppConfig>>, core: Arc<MihomoManager>) -> Self {
+        Self { config, core }
+    }
+
+    pub async fn config_clone(&self) -> AppConfig {
+        self.config.lock().await.clone()
+    }
+
+    pub async fn snapshot(&self, tun_perm: TunPermissionInfo) -> AppStateSnapshot {
+        let cfg = self.config.lock().await.clone();
+        let core = self.core.status(&cfg, tun_perm).await;
+        AppStateSnapshot { config: cfg, core }
+    }
+
+    pub async fn rollback_config(&self, prev_cfg: AppConfig) {
+        {
+            let mut guard = self.config.lock().await;
+            *guard = prev_cfg.clone();
+            let _ = store::save_config(&guard);
+        }
+        let _ = config_gen::write_mihomo_config(&prev_cfg);
+    }
+
+    pub async fn clear_cache_core(&self) -> ServiceResult<AppConfig> {
+        let cfg = self.config.lock().await.clone();
+        let _ = self.core.close_all_connections(&cfg).await;
+        self.core
+            .stop()
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        store::clear_runtime_cache().map_err(|e| ServiceError::internal(e.to_string()))?;
+        #[cfg(feature = "desktop-tools")]
+        mrs::invalidate_all_cache();
+        self.core
+            .push_log("info", "已清除 Fake-IP 与规则缓存，正在重建内核会话")
+            .await;
+        self.core
+            .start(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        Ok(cfg)
+    }
+
+    pub async fn set_mode(&self, mode: &str) -> ServiceResult<AppConfig> {
+        let normalized = match mode {
+            "global" => "global",
+            "direct" => "direct",
+            _ => "rule",
+        }
+        .to_string();
+
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            guard.settings.mode = normalized.clone();
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        let _ = config_gen::write_mihomo_config(&cfg);
+        self.core
+            .patch_mode(&cfg, &normalized)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(cfg)
+    }
+
+    pub async fn update_settings_core(
+        &self,
+        mut settings: AppSettings,
+    ) -> ServiceResult<SettingsApplyOutcome> {
+        let (prev_cfg, old, new_cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            let old = guard.settings.clone();
+            if !settings.use_client_rules && settings.active_single_sub_id.is_none() {
+                settings.active_single_sub_id = guard
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.enabled)
+                    .or_else(|| guard.subscriptions.first())
+                    .map(|s| s.id.clone());
+            }
+            if settings.use_client_rules
+                && !guard.subscriptions.is_empty()
+                && guard.proxy_groups.is_empty()
+            {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            guard.settings = settings;
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, old, guard.clone())
+        };
+
+        let needs_restart = old.mixed_port != new_cfg.settings.mixed_port
+            || old.controller_port != new_cfg.settings.controller_port
+            || old.controller_secret != new_cfg.settings.controller_secret
+            || old.enable_tun != new_cfg.settings.enable_tun
+            || old.tun_stack != new_cfg.settings.tun_stack
+            || old.dns_fake_ip != new_cfg.settings.dns_fake_ip;
+
+        let core_config_changed = needs_restart
+            || old.mode != new_cfg.settings.mode
+            || old.allow_lan != new_cfg.settings.allow_lan
+            || old.ipv6 != new_cfg.settings.ipv6
+            || old.test_url != new_cfg.settings.test_url
+            || old.use_client_rules != new_cfg.settings.use_client_rules
+            || old.active_single_sub_id != new_cfg.settings.active_single_sub_id
+            || old.log_level != new_cfg.settings.log_level
+            || old.enable_sniffer != new_cfg.settings.enable_sniffer
+            || old.tcp_concurrent != new_cfg.settings.tcp_concurrent
+            || old.unified_delay != new_cfg.settings.unified_delay
+            || old.fake_ip_filter_extra != new_cfg.settings.fake_ip_filter_extra;
+
+        let route_policy_changed = old.use_client_rules != new_cfg.settings.use_client_rules
+            || old.active_single_sub_id != new_cfg.settings.active_single_sub_id
+            || old.mode != new_cfg.settings.mode;
+
+        let (running, _) = self.core.is_running().await;
+        if core_config_changed {
+            if running {
+                if needs_restart {
+                    if let Err(e) = self.core.restart(&new_cfg).await {
+                        self.rollback_config(prev_cfg.clone()).await;
+                        let _ = self.core.start(&prev_cfg).await;
+                        return Err(ServiceError::internal(format!(
+                            "应用设置失败，已自动回滚: {}",
+                            e
+                        )));
+                    }
+                } else if let Err(e) = self.core.reload_config(&new_cfg).await {
+                    self.rollback_config(prev_cfg).await;
+                    return Err(ServiceError::internal(e.to_string()));
+                } else if route_policy_changed && new_cfg.settings.auto_close_connections {
+                    let _ = self.core.close_all_connections(&new_cfg).await;
+                }
+            } else {
+                let _ = config_gen::write_mihomo_config(&new_cfg);
+            }
+        }
+
+        Ok(SettingsApplyOutcome {
+            prev_cfg,
+            old,
+            new_cfg,
+            running,
+            needs_restart,
+            core_config_changed,
+        })
+    }
+
+    // ---------- Subscriptions ----------
+
+    pub async fn import_url_subscription(
+        &self,
+        url: &str,
+        name: Option<String>,
+    ) -> ServiceResult<()> {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty()
+            || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+        {
+            return Err(ServiceError::bad_request(
+                "请输入有效的 http:// 或 https:// 订阅链接",
+            ));
+        }
+
+        let (running, _) = self.core.is_running().await;
+        let proxy_port = if running {
+            Some(self.config.lock().await.settings.mixed_port)
+        } else {
+            None
+        };
+        let meta = sub_fetch::fetch_remote_subscription_meta(&trimmed, proxy_port).await;
+
+        let derived_name = name
+            .filter(|n| !n.trim().is_empty())
+            .or(meta.name)
+            .unwrap_or_else(|| {
+                trimmed
+                    .split("//")
+                    .nth(1)
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("新订阅")
+                    .to_string()
+            });
+
+        let sub_id = format!("sub-{}", &Uuid::new_v4().to_string()[..8]);
+        if let Some(ref yaml_body) = meta.body {
+            let _ = store::write_uploaded_provider_content(&sub_id, yaml_body);
+        }
+
+        let sub = Subscription {
+            id: sub_id.clone(),
+            name: derived_name,
+            kind: "http".to_string(),
+            url: trimmed,
+            role: "primary".to_string(),
+            enabled: true,
+            interval: 86400,
+            prefix: String::new(),
+            updated_at: Some(Local::now().format("%Y-%m-%d %H:%M").to_string()),
+            traffic_info: meta.traffic_info,
+        };
+
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            if !guard.settings.use_client_rules {
+                guard.settings.active_single_sub_id = Some(sub_id.clone());
+            } else if guard.proxy_groups.is_empty() {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            guard.subscriptions.push(sub);
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn save_subscription(
+        &self,
+        mut sub: Subscription,
+        allow_local_host_copy: bool,
+    ) -> ServiceResult<()> {
+        if sub.name.trim().is_empty() || sub.url.trim().is_empty() {
+            return Err(ServiceError::bad_request("订阅名称和地址不能为空"));
+        }
+        if sub.id.trim().is_empty() {
+            sub.id = format!("sub-{}", &Uuid::new_v4().to_string()[..8]);
+        }
+        store::validate_sub_id(&sub.id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+
+        if sub.kind == "file" {
+            if allow_local_host_copy {
+                let p = Path::new(sub.url.trim());
+                let cached = store::provider_file_path(&sub.id);
+                if p.is_file() {
+                    store::copy_local_provider_file(p, &sub.id)
+                        .map_err(|e| ServiceError::internal(e.to_string()))?;
+                } else if !cached.is_file() {
+                    return Err(ServiceError::bad_request("请先选择并上传本地订阅文件"));
+                }
+            } else {
+                // Security: OpenWrt API never allows importing arbitrary host filesystem paths
+                sub.url = updater::sanitize_filename(sub.url.trim());
+                if !store::provider_file_path(&sub.id).is_file() {
+                    return Err(ServiceError::bad_request(
+                        "请通过「上传本地配置」接口上传 YAML 内容",
+                    ));
+                }
+            }
+        } else if !sub.url.trim().starts_with("http://")
+            && !sub.url.trim().starts_with("https://")
+        {
+            return Err(ServiceError::bad_request(
+                "远程订阅地址必须以 http:// 或 https:// 开头",
+            ));
+        }
+        sub.updated_at = Some(Local::now().format("%Y-%m-%d %H:%M").to_string());
+
+        let (prev_cfg, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            if let Some(existing) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
+                *existing = sub;
+            } else {
+                guard.subscriptions.push(sub);
+            }
+            if guard.settings.use_client_rules
+                && guard.subscriptions.iter().any(|s| s.enabled)
+                && guard.proxy_groups.is_empty()
+            {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_uploaded_subscription(
+        &self,
+        id: String,
+        name: String,
+        filename: String,
+        content: String,
+        role: String,
+        prefix: String,
+        enable_now: bool,
+    ) -> ServiceResult<()> {
+        if name.trim().is_empty() {
+            return Err(ServiceError::bad_request("配置显示名称不能为空"));
+        }
+        if content.trim().is_empty() {
+            return Err(ServiceError::bad_request("上传的订阅文件内容为空"));
+        }
+        serde_yaml::from_str::<serde_yaml::Value>(&content)
+            .map_err(|e| ServiceError::bad_request(format!("订阅 YAML 语法无效: {}", e)))?;
+
+        let sub_id = if id.trim().is_empty() {
+            format!("sub-{}", &Uuid::new_v4().to_string()[..8])
+        } else {
+            id
+        };
+        store::validate_sub_id(&sub_id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+
+        let prev_yaml = store::read_provider_content(&sub_id);
+        let had_prev_file = store::provider_file_path(&sub_id).is_file();
+        store::write_uploaded_provider_content(&sub_id, &content)
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+
+        let sub = Subscription {
+            id: sub_id.clone(),
+            name: name.trim().to_string(),
+            kind: "file".to_string(),
+            url: if filename.trim().is_empty() {
+                format!("{}.yaml", sub_id)
+            } else {
+                updater::sanitize_filename(filename.trim())
+            },
+            role: if role == "backup" {
+                "backup".to_string()
+            } else {
+                "primary".to_string()
+            },
+            enabled: enable_now,
+            interval: 86400,
+            prefix,
+            updated_at: Some(Local::now().format("%Y-%m-%d %H:%M").to_string()),
+            traffic_info: sub_fetch::extract_traffic_info_from_yaml(&content),
+        };
+
+        let (prev_cfg, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            if enable_now && !guard.settings.use_client_rules {
+                guard.settings.active_single_sub_id = Some(sub_id.clone());
+            } else if enable_now
+                && guard.settings.use_client_rules
+                && guard.proxy_groups.is_empty()
+            {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            if let Some(existing) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
+                *existing = sub;
+            } else {
+                guard.subscriptions.push(sub);
+            }
+            if guard.settings.use_client_rules
+                && guard.subscriptions.iter().any(|s| s.enabled)
+                && guard.proxy_groups.is_empty()
+            {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            if had_prev_file {
+                let _ = store::write_uploaded_provider_content(&sub_id, &prev_yaml);
+            } else {
+                let _ = std::fs::remove_file(store::provider_file_path(&sub_id));
+            }
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn get_subscription_yaml(&self, id: &str) -> ServiceResult<SubscriptionYamlPayload> {
+        store::validate_sub_id(id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+        let sub = {
+            let guard = self.config.lock().await;
+            guard
+                .subscriptions
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .ok_or_else(|| ServiceError::not_found("未找到该订阅"))?
+        };
+        let path = store::provider_file_path(id);
+        let content = store::read_provider_content(id);
+        let size_bytes = content.len();
+        Ok(SubscriptionYamlPayload {
+            subscription: sub,
+            file_path: path.display().to_string(),
+            content,
+            size_bytes,
+        })
+    }
+
+    pub async fn save_subscription_yaml(
+        &self,
+        id: &str,
+        name: &str,
+        url: &str,
+        interval: u64,
+        yaml_content: &str,
+        allow_local_host_copy: bool,
+    ) -> ServiceResult<()> {
+        store::validate_sub_id(id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+        if name.trim().is_empty() {
+            return Err(ServiceError::bad_request("订阅名称不能为空"));
+        }
+        if !yaml_content.trim().is_empty() {
+            serde_yaml::from_str::<serde_yaml::Value>(yaml_content)
+                .map_err(|e| ServiceError::bad_request(format!("YAML 语法校验失败: {}", e)))?;
+        }
+
+        let prev_yaml = store::read_provider_content(id);
+        let (prev_cfg, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            let Some(sub) = guard.subscriptions.iter_mut().find(|s| s.id == id) else {
+                return Err(ServiceError::not_found("未找到对应的订阅记录"));
+            };
+
+            let next_url = if sub.kind == "http" && !url.trim().is_empty() {
+                url.trim().to_string()
+            } else {
+                sub.url.clone()
+            };
+            if sub.kind == "http"
+                && !next_url.starts_with("http://")
+                && !next_url.starts_with("https://")
+            {
+                return Err(ServiceError::bad_request(
+                    "远程订阅地址必须以 http:// 或 https:// 开头",
+                ));
+            }
+            if sub.kind == "file" && !allow_local_host_copy {
+                sub.url = updater::sanitize_filename(sub.url.trim());
+                if yaml_content.trim().is_empty() && !store::provider_file_path(id).is_file() {
+                    return Err(ServiceError::bad_request(
+                        "请通过「上传本地配置」接口上传 YAML 内容",
+                    ));
+                }
+            }
+
+            if !yaml_content.trim().is_empty() {
+                store::write_uploaded_provider_content(id, yaml_content)
+                    .map_err(|e| ServiceError::internal(e.to_string()))?;
+                if let Some(parsed_info) = sub_fetch::extract_traffic_info_from_yaml(yaml_content) {
+                    sub.traffic_info = Some(parsed_info);
+                }
+            }
+            sub.name = name.trim().to_string();
+            if sub.kind == "http" {
+                sub.url = next_url;
+            }
+            sub.interval = interval;
+            sub.updated_at = Some(Local::now().format("%Y-%m-%d %H:%M").to_string());
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            if !yaml_content.trim().is_empty() {
+                let _ = store::write_uploaded_provider_content(id, &prev_yaml);
+            }
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if !yaml_content.trim().is_empty() && cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub async fn activate_single_subscription(&self, id: &str) -> ServiceResult<()> {
+        store::validate_sub_id(id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            if !guard.subscriptions.iter().any(|s| s.id == id) {
+                return Err(ServiceError::not_found("未找到对应的订阅记录"));
+            }
+            guard.settings.active_single_sub_id = Some(id.to_string());
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub fn inspect_subscription_config(id: &str) -> ServiceResult<SubscriptionInspection> {
+        store::validate_sub_id(id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+        Ok(config_gen::inspect_subscription_yaml(id))
+    }
+
+    pub async fn delete_subscription(&self, id: &str) -> ServiceResult<()> {
+        store::validate_sub_id(id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+        let (removed, cfg) = {
+            let mut guard = self.config.lock().await;
+            let before = guard.subscriptions.len();
+            guard.subscriptions.retain(|s| s.id != id);
+            let removed = guard.subscriptions.len() < before;
+            if guard.settings.active_single_sub_id.as_deref() == Some(id) {
+                guard.settings.active_single_sub_id =
+                    guard.subscriptions.first().map(|s| s.id.clone());
+            }
+            for grp in &mut guard.proxy_groups {
+                grp.subscription_ids.retain(|sid| sid != id);
+            }
+            if guard.subscriptions.is_empty()
+                && guard
+                    .proxy_groups
+                    .iter()
+                    .all(|g| models::is_builtin_group_id(&g.id))
+            {
+                guard.proxy_groups.clear();
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (removed, guard.clone())
+        };
+
+        if removed {
+            let cached = store::provider_file_path(id);
+            if cached.exists() {
+                let _ = std::fs::remove_file(cached);
+            }
+        }
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if removed && cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub async fn toggle_subscription(&self, id: &str, enabled: bool) -> ServiceResult<()> {
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            if let Some(sub) = guard.subscriptions.iter_mut().find(|s| s.id == id) {
+                sub.enabled = enabled;
+            }
+            if enabled && guard.settings.use_client_rules && guard.proxy_groups.is_empty() {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if !enabled && cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub async fn refresh_single_http_subscription(&self, sub_id: &str) -> ServiceResult<bool> {
+        store::validate_sub_id(sub_id).map_err(|e| ServiceError::bad_request(e.to_string()))?;
+        let (sub, proxy_port) = {
+            let cfg = self.config.lock().await;
+            let sub = cfg
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .cloned()
+                .ok_or_else(|| ServiceError::not_found("未找到该订阅"))?;
+            let (running, _) = self.core.is_running().await;
+            let port = if running {
+                Some(cfg.settings.mixed_port)
+            } else {
+                None
+            };
+            (sub, port)
+        };
+
+        if sub.kind != "http" {
+            return Ok(false);
+        }
+
+        let meta = sub_fetch::fetch_remote_subscription_meta(&sub.url, proxy_port).await;
+        let Some(yaml_text) = meta.body else {
+            return Err(ServiceError::bad_gateway(format!(
+                "拉取订阅「{}」失败，请检查链接或网络",
+                sub.name
+            )));
+        };
+        store::write_uploaded_provider_content(&sub.id, &yaml_text)
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+
+        let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            if let Some(item) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
+                item.updated_at = Some(now);
+                if meta.traffic_info.is_some() {
+                    item.traffic_info = meta.traffic_info;
+                }
+            }
+            let _ = store::save_config(&guard);
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if cfg.settings.use_client_rules {
+            let _ = self.core.refresh_single_provider(&cfg, &sub.id).await;
+        }
+        Ok(true)
+    }
+
+    pub async fn refresh_providers(&self) -> ServiceResult<usize> {
+        let cfg = self.config.lock().await.clone();
+
+        if !cfg.settings.use_client_rules {
+            let active_id = cfg
+                .settings
+                .active_single_sub_id
+                .clone()
+                .or_else(|| cfg.subscriptions.iter().find(|s| s.enabled).map(|s| s.id.clone()))
+                .or_else(|| cfg.subscriptions.first().map(|s| s.id.clone()));
+            if let Some(sid) = active_id {
+                if self.refresh_single_http_subscription(&sid).await? {
+                    return Ok(1);
+                }
+            }
+            return Ok(0);
+        }
+
+        let count = self
+            .core
+            .refresh_providers(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+
+        if count > 0 {
+            let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+            let live_infos = self
+                .core
+                .get_proxies(&cfg)
+                .await
+                .map(|o| o.subscription_infos)
+                .unwrap_or_default();
+            let next_cfg = {
+                let mut guard = self.config.lock().await;
+                for sub in guard.subscriptions.iter_mut().filter(|s| s.enabled) {
+                    sub.updated_at = Some(now.clone());
+                    if let Some(info) = live_infos.get(&sub.id) {
+                        sub.traffic_info = Some(info.clone());
+                    }
+                }
+                let _ = store::save_config(&guard);
+                guard.clone()
+            };
+            let _ = self.core.reload_config(&next_cfg).await;
+        }
+        Ok(count)
+    }
+
+    // ---------- Proxy Groups & Rules ----------
+
+    pub async fn save_proxy_group(&self, mut group: CustomProxyGroup) -> ServiceResult<()> {
+        if group.name.trim().is_empty() {
+            return Err(ServiceError::bad_request("分组名称不能为空"));
+        }
+        group.name = group.name.trim().to_string();
+        if group.name.contains(',') || group.name.contains('\n') || group.name.contains('\r') {
+            return Err(ServiceError::bad_request("分组名称不能包含逗号或换行符"));
+        }
+        let upper = group.name.to_uppercase();
+        if matches!(
+            upper.as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+        ) || matches!(group.name.as_str(), "主力自动" | "备用自动")
+        {
+            return Err(ServiceError::bad_request(format!(
+                "「{}」为内核保留名称，请换一个分组名",
+                group.name
+            )));
+        }
+        if group.id.trim().is_empty() {
+            group.id = format!("grp-{}", &Uuid::new_v4().to_string()[..8]);
+        }
+        let mut cleaned_nodes: Vec<String> = Vec::new();
+        let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for raw_node in &group.selected_nodes {
+            if raw_node.contains('\n') || raw_node.contains('\r') {
+                return Err(ServiceError::bad_request("指定节点名称不能包含换行符"));
+            }
+            let trimmed = raw_node.trim();
+            if !trimmed.is_empty() && seen_nodes.insert(trimmed.to_string()) {
+                cleaned_nodes.push(trimmed.to_string());
+            }
+        }
+        group.selected_nodes = cleaned_nodes;
+        if !group.selected_nodes.is_empty() {
+            group.filter.clear();
+        } else if !group.filter.trim().is_empty() {
+            regex::Regex::new(group.filter.trim()).map_err(|e| {
+                ServiceError::bad_request(format!("节点过滤正则表达式语法无效: {}", e))
+            })?;
+        }
+
+        let (prev_cfg, cfg, edited_old_name) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            if guard
+                .proxy_groups
+                .iter()
+                .any(|g| g.id != group.id && g.name == group.name)
+            {
+                return Err(ServiceError::bad_request(format!(
+                    "代理分组「{}」已存在，请使用不同名称",
+                    group.name
+                )));
+            }
+            let mut old_name_opt = None;
+            if let Some(existing) = guard.proxy_groups.iter_mut().find(|g| g.id == group.id) {
+                let old_name = existing.name.clone();
+                old_name_opt = Some(old_name.clone());
+                *existing = group.clone();
+                if old_name != group.name {
+                    for r in &mut guard.rules {
+                        if r.action == old_name {
+                            r.action = group.name.clone();
+                        }
+                    }
+                    for dp in &mut guard.device_policies {
+                        if dp.action == old_name {
+                            dp.action = group.name.clone();
+                        }
+                    }
+                }
+            } else {
+                guard.proxy_groups.push(group);
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone(), old_name_opt)
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if let Some(old_name) = edited_old_name {
+            if cfg.settings.auto_close_connections {
+                let _ = self.core.close_connections_by_group(&cfg, &old_name).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn reorder_proxy_groups(&self, ids: Vec<String>) -> ServiceResult<()> {
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            let mut reordered = Vec::with_capacity(guard.proxy_groups.len());
+            for id in &ids {
+                if let Some(pos) = guard.proxy_groups.iter().position(|g| &g.id == id) {
+                    reordered.push(guard.proxy_groups.remove(pos));
+                }
+            }
+            reordered.extend(guard.proxy_groups.drain(..));
+            guard.proxy_groups = reordered;
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn reorder_single_sub_groups(
+        &self,
+        sub_id: String,
+        names: Vec<String>,
+    ) -> ServiceResult<()> {
+        let mut guard = self.config.lock().await;
+        guard.settings.single_sub_group_orders.insert(sub_id, names);
+        store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn delete_proxy_group(&self, id: &str) -> ServiceResult<()> {
+        let (prev_cfg, cfg, removed_name) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            if guard.proxy_groups.len() <= 1 {
+                return Err(ServiceError::bad_request("至少需保留 1 个主策略分组"));
+            }
+            let removed_name = guard
+                .proxy_groups
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| g.name.clone());
+            guard.proxy_groups.retain(|g| g.id != id);
+            if let Some(ref rname) = removed_name {
+                let fallback_target = guard
+                    .proxy_groups
+                    .first()
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "DIRECT".to_string());
+                for r in &mut guard.rules {
+                    if r.action == *rname {
+                        r.action = fallback_target.clone();
+                    }
+                }
+                for dp in &mut guard.device_policies {
+                    if dp.action == *rname {
+                        dp.action = fallback_target.clone();
+                    }
+                }
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone(), removed_name)
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if let Some(rname) = removed_name {
+            if cfg.settings.auto_close_connections {
+                let _ = self.core.close_connections_by_group(&cfg, &rname).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn apply_builtin_ruleset(&self) -> ServiceResult<()> {
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            if !guard.subscriptions.is_empty() {
+                guard.proxy_groups = models::default_proxy_groups();
+            }
+            let custom_rules: Vec<CustomRule> = guard
+                .rules
+                .iter()
+                .filter(|r| !r.id.starts_with("builtin-") && r.id != "default-cloudonward")
+                .cloned()
+                .collect();
+            let mut next_rules = models::default_rules();
+            if !custom_rules.is_empty() {
+                for (offset, cr) in custom_rules.into_iter().enumerate() {
+                    next_rules.insert(1 + offset, cr);
+                }
+            }
+            guard.rules = next_rules;
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub async fn get_rule_providers(&self) -> ServiceResult<Vec<RuleProviderItem>> {
+        let cfg = self.config.lock().await.clone();
+        let live = self.core.get_rule_providers(&cfg).await.unwrap_or_default();
+        tokio::task::spawn_blocking(move || merge_builtin_rule_providers(live))
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn update_rule_provider(&self, name: &str) -> ServiceResult<Vec<RuleProviderItem>> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .update_rule_provider(&cfg, name)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        #[cfg(feature = "desktop-tools")]
+        mrs::invalidate_cache(name);
+        let live = self.core.get_rule_providers(&cfg).await.unwrap_or_default();
+        tokio::task::spawn_blocking(move || merge_builtin_rule_providers(live))
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    #[cfg(feature = "desktop-tools")]
+    pub async fn query_ruleset_entries(
+        &self,
+        name: String,
+        query: String,
+        offset: usize,
+        limit: usize,
+    ) -> ServiceResult<RuleSetEntriesPage> {
+        tokio::task::spawn_blocking(move || mrs::query_ruleset_entries(&name, &query, offset, limit))
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("未知的内置规则集") {
+                    ServiceError::not_found(msg)
+                } else {
+                    ServiceError::internal(msg)
+                }
+            })
+    }
+
+    #[cfg(feature = "desktop-tools")]
+    pub async fn search_all_rulesets(
+        &self,
+        query: String,
+        limit_per_set: usize,
+    ) -> ServiceResult<Vec<RuleSetGlobalMatch>> {
+        let cfg = self.config.lock().await.clone();
+        tokio::task::spawn_blocking(move || mrs::search_all_rulesets(&cfg, &query, limit_per_set))
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    #[cfg(feature = "desktop-tools")]
+    pub async fn get_system_processes(&self) -> ServiceResult<Vec<SystemAppProcess>> {
+        tokio::task::spawn_blocking(sysproc::list_system_processes)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn save_rule(&self, mut rule: CustomRule) -> ServiceResult<()> {
+        rule.rule_type = rule.rule_type.trim().to_ascii_uppercase();
+        if !matches!(
+            rule.rule_type.as_str(),
+            "DOMAIN"
+                | "DOMAIN-SUFFIX"
+                | "DOMAIN-KEYWORD"
+                | "IP-CIDR"
+                | "IP-CIDR6"
+                | "GEOIP"
+                | "GEOSITE"
+                | "RULE-SET"
+                | "PROCESS-NAME"
+        ) {
+            return Err(ServiceError::bad_request(format!(
+                "不支持的规则类型: {}",
+                rule.rule_type
+            )));
+        }
+
+        rule.payload = rule.payload.trim().to_string();
+        rule.action = rule.action.trim().to_string();
+        if rule.payload.is_empty() {
+            return Err(ServiceError::bad_request("匹配内容不能为空"));
+        }
+        if rule.payload.contains(',') || rule.payload.contains('\n') || rule.payload.contains('\r')
+        {
+            return Err(ServiceError::bad_request("匹配内容不能包含逗号或换行符"));
+        }
+        if rule.action.is_empty()
+            || rule.action.contains(',')
+            || rule.action.contains('\n')
+            || rule.action.contains('\r')
+        {
+            return Err(ServiceError::bad_request("目标策略名称无效"));
+        }
+
+        match rule.rule_type.as_str() {
+            "DOMAIN-SUFFIX" => {
+                let stripped = rule
+                    .payload
+                    .strip_prefix("+.")
+                    .or_else(|| rule.payload.strip_prefix('.'))
+                    .unwrap_or(&rule.payload)
+                    .trim()
+                    .to_string();
+                if stripped.is_empty() {
+                    return Err(ServiceError::bad_request("域名后缀不能为空"));
+                }
+                rule.payload = stripped;
+            }
+            "IP-CIDR" => {
+                let Some(norm) = models::normalize_ip_cidr(&rule.payload) else {
+                    return Err(ServiceError::bad_request(
+                        "请输入有效的 IPv4 地址或网段（如 10.0.0.0/8 或 1.1.1.1/32）",
+                    ));
+                };
+                if norm.contains(':') {
+                    return Err(ServiceError::bad_request(
+                        "IPv6 地址请将规则类型选择为 IP-CIDR6",
+                    ));
+                }
+                rule.payload = norm;
+            }
+            "IP-CIDR6" => {
+                let Some(norm) = models::normalize_ip_cidr(&rule.payload) else {
+                    return Err(ServiceError::bad_request(
+                        "请输入有效的 IPv6 地址或网段（如 2408:8000::/20）",
+                    ));
+                };
+                if !norm.contains(':') {
+                    return Err(ServiceError::bad_request(
+                        "IPv4 地址请将规则类型选择为 IP-CIDR",
+                    ));
+                }
+                rule.payload = norm;
+            }
+            "RULE-SET" => {
+                if config_gen::builtin_ruleset_spec(&rule.payload).is_none() {
+                    return Err(ServiceError::bad_request(format!(
+                        "未知的内置规则集: {}",
+                        rule.payload
+                    )));
+                }
+            }
+            _ => {}
+        }
+
+        if rule.id.trim().is_empty() {
+            rule.id = format!("rule-{}", &Uuid::new_v4().to_string()[..8]);
+        }
+
+        let (prev_cfg, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            if let Some(existing) = guard.rules.iter_mut().find(|r| r.id == rule.id) {
+                *existing = rule;
+            } else {
+                guard.rules.insert(0, rule);
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub async fn toggle_rule(&self, id: &str, enabled: bool) -> ServiceResult<()> {
+        let (prev_cfg, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            if let Some(r) = guard.rules.iter_mut().find(|r| r.id == id) {
+                r.enabled = enabled;
+            }
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_rule(&self, id: &str) -> ServiceResult<()> {
+        let cfg = {
+            let mut guard = self.config.lock().await;
+            guard.rules.retain(|r| r.id != id);
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            guard.clone()
+        };
+
+        self.core
+            .reload_config(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_all_connections(&cfg).await;
+        }
+        Ok(())
+    }
+
+    // ---------- LAN Device Routing Policies ----------
+
+    pub async fn save_device_policy(&self, mut policy: DevicePolicy) -> ServiceResult<()> {
+        let raw_ip = policy.ip.trim().to_string();
+        let Some(norm_cidr) = models::normalize_ip_cidr(&raw_ip) else {
+            return Err(ServiceError::bad_request(
+                "请输入有效的 IPv4/IPv6 地址或网段（如 192.168.1.50 或 192.168.1.0/24）",
+            ));
+        };
+        policy.ip = norm_cidr
+            .strip_suffix("/32")
+            .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+            .or_else(|| {
+                norm_cidr
+                    .strip_suffix("/128")
+                    .filter(|s| s.parse::<Ipv6Addr>().is_ok())
+            })
+            .unwrap_or(&norm_cidr)
+            .to_string();
+        policy.mac = policy.mac.trim().to_ascii_lowercase();
+        policy.name = policy.name.trim().to_string();
+        policy.action = policy.action.trim().to_string();
+
+        let is_follow = policy.action.is_empty() || policy.action.eq_ignore_ascii_case("FOLLOW");
+        if is_follow {
+            policy.action = "FOLLOW".to_string();
+            policy.enabled = false;
+        } else {
+            policy.enabled = true;
+        }
+
+        let target_ip = policy.ip.clone();
+        let (prev_cfg, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            let existing_idx = guard.device_policies.iter().position(|p| {
+                (!policy.id.trim().is_empty() && p.id == policy.id)
+                    || p.ip == policy.ip
+                    || (!policy.mac.is_empty()
+                        && !p.mac.is_empty()
+                        && p.mac.eq_ignore_ascii_case(&policy.mac))
+            });
+
+            if is_follow && policy.name.is_empty() {
+                if let Some(idx) = existing_idx {
+                    guard.device_policies.remove(idx);
+                }
+            } else if let Some(idx) = existing_idx {
+                let keep_id = guard.device_policies[idx].id.clone();
+                policy.id = keep_id;
+                guard.device_policies[idx] = policy;
+            } else {
+                if policy.id.trim().is_empty() {
+                    policy.id = format!("dev-{}", &Uuid::new_v4().to_string()[..8]);
+                }
+                guard.device_policies.insert(0, policy);
+            }
+
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if cfg.settings.auto_close_connections {
+            let _ = self
+                .core
+                .close_connections_by_source_ip(&cfg, &target_ip)
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_device_policy(&self, id: &str) -> ServiceResult<()> {
+        let (prev_cfg, removed_ip, cfg) = {
+            let mut guard = self.config.lock().await;
+            let prev = guard.clone();
+            let removed_ip = guard
+                .device_policies
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.ip.clone());
+            guard.device_policies.retain(|p| p.id != id);
+            store::save_config(&guard).map_err(|e| ServiceError::internal(e.to_string()))?;
+            (prev, removed_ip, guard.clone())
+        };
+
+        if let Err(e) = self.core.reload_config(&cfg).await {
+            self.rollback_config(prev_cfg).await;
+            return Err(ServiceError::internal(e.to_string()));
+        }
+        if let Some(ip) = removed_ip {
+            if cfg.settings.auto_close_connections {
+                let _ = self.core.close_connections_by_source_ip(&cfg, &ip).await;
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- Proxies, Traffic, Connections, Logs, YAML ----------
+
+    pub async fn get_proxies(&self) -> ServiceResult<ProxiesOverview> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .get_proxies(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn select_proxy(&self, group: &str, name: &str) -> ServiceResult<()> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .select_proxy(&cfg, group, name)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if cfg.settings.auto_close_connections {
+            let _ = self.core.close_connections_by_group(&cfg, group).await;
+        }
+        Ok(())
+    }
+
+    pub async fn test_group_delay(&self, group: &str) -> ServiceResult<HashMap<String, u64>> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .test_group_delay(&cfg, group)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn test_proxy_delay(&self, name: &str) -> ServiceResult<Option<u64>> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .test_proxy_delay(&cfg, name)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn get_traffic(&self) -> TrafficSnapshot {
+        let cfg = self.config.lock().await.clone();
+        self.core.get_traffic_once(&cfg).await
+    }
+
+    pub async fn get_connections(&self) -> ServiceResult<ConnectionsSnapshot> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .get_connections(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn close_connection(&self, id: &str) -> ServiceResult<()> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .close_connection(&cfg, id)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn close_all_connections(&self) -> ServiceResult<()> {
+        let cfg = self.config.lock().await.clone();
+        self.core
+            .close_all_connections(&cfg)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn get_logs(&self) -> Vec<LogEntry> {
+        self.core.get_logs().await
+    }
+
+    pub async fn clear_logs(&self) {
+        self.core.clear_logs().await;
+    }
+
+    pub async fn get_generated_yaml(&self) -> ServiceResult<String> {
+        let cfg = self.config.lock().await.clone();
+        config_gen::generate_mihomo_yaml(&cfg, &store::runtime_dir())
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    // ---------- Updates ----------
+
+    pub async fn check_app_update(
+        &self,
+        platform_override: Option<&str>,
+    ) -> ServiceResult<AppUpdateInfo> {
+        let cfg = self.config.lock().await.clone();
+        let (running, _) = self.core.is_running().await;
+        updater::check_app_update_for_target(&cfg, running, platform_override)
+            .await
+            .map_err(|e| ServiceError::bad_gateway(e.to_string()))
+    }
+
+    pub async fn download_app_update(
+        &self,
+        download_url: &str,
+        asset_name: &str,
+    ) -> ServiceResult<DownloadedUpdateResult> {
+        let cfg = self.config.lock().await.clone();
+        let (running, _) = self.core.is_running().await;
+        updater::download_app_update(&cfg, running, download_url, asset_name)
+            .await
+            .map_err(|e| ServiceError::internal(e.to_string()))
+    }
+
+    pub async fn check_core_update(
+        &self,
+        tun_perm: TunPermissionInfo,
+    ) -> ServiceResult<CoreUpdateInfo> {
+        let cfg = self.config.lock().await.clone();
+        let status = self.core.status(&cfg, tun_perm).await;
+        let cur_ver = status.version.unwrap_or_else(|| {
+            MihomoManager::find_binary()
+                .and_then(|bin| {
+                    let mut cmd = Command::new(bin);
+                    cmd.arg("-v");
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x08000000);
+                    }
+                    cmd.output().ok()
+                })
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "v0.0.0".to_string())
+        });
+        updater::check_core_update(&cfg, status.running, &cur_ver)
+            .await
+            .map_err(|e| ServiceError::bad_gateway(e.to_string()))
+    }
+
+    pub async fn upgrade_mihomo_core<F>(
+        &self,
+        check_tun_ready: F,
+        restart_after: bool,
+    ) -> ServiceResult<(AppConfig, String, bool)>
+    where
+        F: Fn(&Path) -> bool,
+    {
+        let cfg = self.config.lock().await.clone();
+        let (new_version, tun_needs_regrant) =
+            updater::upgrade_mihomo_core(&cfg, &self.core, check_tun_ready, restart_after)
+                .await
+                .map_err(|e| ServiceError::internal(e.to_string()))?;
+        if tun_needs_regrant {
+            let mut guard = self.config.lock().await;
+            guard.settings.enable_tun = false;
+            let _ = store::save_config(&guard);
+        }
+        Ok((cfg, new_version, tun_needs_regrant))
+    }
+}
+
+fn merge_builtin_rule_providers(live: Vec<RuleProviderItem>) -> Vec<RuleProviderItem> {
+    let mut live_map: HashMap<String, RuleProviderItem> = live
+        .into_iter()
+        .map(|item| (item.name.clone(), item))
+        .collect();
+
+    let mut merged =
+        Vec::with_capacity(config_gen::all_builtin_ruleset_specs().len() + live_map.len());
+    for spec in config_gen::all_builtin_ruleset_specs() {
+        if let Some(mut item) = live_map.remove(spec.name) {
+            #[cfg(feature = "desktop-tools")]
+            if item.rule_count == 0 {
+                let (cnt, upd) = mrs::peek_ruleset_header(spec);
+                item.rule_count = cnt;
+                if item.updated_at.is_none() {
+                    item.updated_at = upd;
+                }
+            }
+            #[cfg(not(feature = "desktop-tools"))]
+            let _ = &mut item;
+            merged.push(item);
+        } else {
+            #[cfg(feature = "desktop-tools")]
+            let (cnt, upd) = mrs::peek_ruleset_header(spec);
+            #[cfg(not(feature = "desktop-tools"))]
+            let (cnt, upd): (usize, Option<String>) = (0, None);
+            merged.push(RuleProviderItem {
+                name: spec.name.to_string(),
+                behavior: spec.behavior.to_string(),
+                rule_count: cnt,
+                updated_at: upd,
+                vehicle_type: "Builtin".to_string(),
+            });
+        }
+    }
+
+    let mut extras: Vec<RuleProviderItem> = live_map.into_values().collect();
+    extras.sort_by(|a, b| a.name.cmp(&b.name));
+    merged.extend(extras);
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    fn make_test_service() -> (AppService, std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("kaze-service-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("KAZE_DATA_DIR", &tmp);
+        let cfg = AppConfig::default();
+        store::save_config(&cfg).unwrap();
+        let svc = AppService::new(
+            Arc::new(Mutex::new(cfg)),
+            Arc::new(MihomoManager::new()),
+        );
+        (svc, tmp, guard)
+    }
+
+    #[tokio::test]
+    async fn save_toggle_delete_rule_and_validation() {
+        let (svc, tmp, _lock) = make_test_service();
+
+        let bad = svc
+            .save_rule(CustomRule {
+                id: String::new(),
+                rule_type: "DOMAIN".to_string(),
+                payload: "bad,comma.com".to_string(),
+                action: "DIRECT".to_string(),
+                enabled: true,
+                comment: String::new(),
+                no_resolve: false,
+            })
+            .await;
+        assert!(matches!(bad, Err(ServiceError::BadRequest(_))));
+
+        svc.save_rule(CustomRule {
+            id: "rule-test1".to_string(),
+            rule_type: "PROCESS-NAME".to_string(),
+            payload: "curl".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: "curl direct".to_string(),
+            no_resolve: false,
+        })
+        .await
+        .unwrap();
+
+        // Bare IPv4 / IPv6 normalization & type mismatch rejection
+        svc.save_rule(CustomRule {
+            id: "rule-v4".to_string(),
+            rule_type: "IP-CIDR".to_string(),
+            payload: "1.1.1.1".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: String::new(),
+            no_resolve: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.config_clone()
+                .await
+                .rules
+                .iter()
+                .find(|r| r.id == "rule-v4")
+                .unwrap()
+                .payload,
+            "1.1.1.1/32"
+        );
+
+        let bad_v6_in_v4 = svc
+            .save_rule(CustomRule {
+                id: String::new(),
+                rule_type: "IP-CIDR".to_string(),
+                payload: "2408:8000::/20".to_string(),
+                action: "DIRECT".to_string(),
+                enabled: true,
+                comment: String::new(),
+                no_resolve: true,
+            })
+            .await;
+        assert!(matches!(bad_v6_in_v4, Err(ServiceError::BadRequest(_))));
+
+        svc.save_rule(CustomRule {
+            id: "rule-v6".to_string(),
+            rule_type: "IP-CIDR6".to_string(),
+            payload: "2408:8000::1".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+            comment: String::new(),
+            no_resolve: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.config_clone()
+                .await
+                .rules
+                .iter()
+                .find(|r| r.id == "rule-v6")
+                .unwrap()
+                .payload,
+            "2408:8000::1/128"
+        );
+
+        let cfg = svc.config_clone().await;
+        assert!(cfg.rules.iter().any(|r| r.id == "rule-test1" && r.enabled));
+
+        svc.toggle_rule("rule-test1", false).await.unwrap();
+        assert!(
+            !svc.config_clone()
+                .await
+                .rules
+                .iter()
+                .find(|r| r.id == "rule-test1")
+                .unwrap()
+                .enabled
+        );
+
+        svc.delete_rule("rule-test1").await.unwrap();
+        assert!(!svc.config_clone().await.rules.iter().any(|r| r.id == "rule-test1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn proxy_group_rename_cascades_and_rejects_reserved_names() {
+        let (svc, tmp, _lock) = make_test_service();
+        {
+            let mut g = svc.config.lock().await;
+            g.proxy_groups = models::default_proxy_groups();
+        }
+
+        let reserved = svc
+            .save_proxy_group(CustomProxyGroup {
+                id: String::new(),
+                name: "DIRECT".to_string(),
+                group_type: "select".to_string(),
+                test_url: String::new(),
+                interval: 300,
+                subscription_ids: vec![],
+                selected_nodes: vec![],
+                filter: String::new(),
+                comment: String::new(),
+            })
+            .await;
+        assert!(matches!(reserved, Err(ServiceError::BadRequest(_))));
+
+        let bad_node = svc
+            .save_proxy_group(CustomProxyGroup {
+                id: String::new(),
+                name: "非法节点名分组".to_string(),
+                group_type: "select".to_string(),
+                test_url: String::new(),
+                interval: 300,
+                subscription_ids: vec![],
+                selected_nodes: vec!["HK-01\ninjected".to_string()],
+                filter: String::new(),
+                comment: String::new(),
+            })
+            .await;
+        assert!(matches!(bad_node, Err(ServiceError::BadRequest(_))));
+
+        svc.save_proxy_group(CustomProxyGroup {
+            id: "grp-custom".to_string(),
+            name: "原分组".to_string(),
+            group_type: "select".to_string(),
+            test_url: String::new(),
+            interval: 300,
+            subscription_ids: vec![],
+            selected_nodes: vec![
+                " HK-01 ".to_string(),
+                "JP-01".to_string(),
+                "HK-01".to_string(),
+            ],
+            filter: "should-be-cleared".to_string(),
+            comment: String::new(),
+        })
+        .await
+        .unwrap();
+        {
+            let cfg = svc.config_clone().await;
+            let saved = cfg.proxy_groups.iter().find(|g| g.id == "grp-custom").unwrap();
+            assert_eq!(saved.selected_nodes, vec!["HK-01", "JP-01"]);
+            assert!(saved.filter.is_empty());
+        }
+        svc.save_rule(CustomRule {
+            id: "rule-cascade".to_string(),
+            rule_type: "DOMAIN".to_string(),
+            payload: "example.org".to_string(),
+            action: "原分组".to_string(),
+            enabled: true,
+            comment: String::new(),
+            no_resolve: false,
+        })
+        .await
+        .unwrap();
+
+        // Rename cascades to referencing rules
+        svc.save_proxy_group(CustomProxyGroup {
+            id: "grp-custom".to_string(),
+            name: "新分组".to_string(),
+            group_type: "select".to_string(),
+            test_url: String::new(),
+            interval: 300,
+            subscription_ids: vec![],
+            selected_nodes: vec![],
+            filter: String::new(),
+            comment: String::new(),
+        })
+        .await
+        .unwrap();
+
+        let cfg = svc.config_clone().await;
+        let rule = cfg.rules.iter().find(|r| r.id == "rule-cascade").unwrap();
+        assert_eq!(rule.action, "新分组");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn device_policy_normalization_and_openwrt_file_security() {
+        let (svc, tmp, _lock) = make_test_service();
+
+        let bad_ip = svc
+            .save_device_policy(DevicePolicy {
+                id: String::new(),
+                ip: "not-an-ip".to_string(),
+                mac: String::new(),
+                name: "bad".to_string(),
+                action: "DIRECT".to_string(),
+                enabled: true,
+            })
+            .await;
+        assert!(matches!(bad_ip, Err(ServiceError::BadRequest(_))));
+
+        svc.save_device_policy(DevicePolicy {
+            id: String::new(),
+            ip: "192.168.1.50/32".to_string(),
+            mac: "AA:BB:CC:DD:EE:FF".to_string(),
+            name: "NAS".to_string(),
+            action: "DIRECT".to_string(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+        let cfg = svc.config_clone().await;
+        assert_eq!(cfg.device_policies.len(), 1);
+        assert_eq!(cfg.device_policies[0].ip, "192.168.1.50");
+        assert_eq!(cfg.device_policies[0].mac, "aa:bb:cc:dd:ee:ff");
+
+        // OpenWrt security: disallow arbitrary local path copy
+        let host_copy = svc
+            .save_subscription(
+                Subscription {
+                    id: "sub-sec".to_string(),
+                    name: "etc".to_string(),
+                    kind: "file".to_string(),
+                    url: "/etc/passwd".to_string(),
+                    role: "primary".to_string(),
+                    enabled: true,
+                    interval: 86400,
+                    prefix: String::new(),
+                    updated_at: None,
+                    traffic_info: None,
+                },
+                false,
+            )
+            .await;
+        assert!(matches!(host_copy, Err(ServiceError::BadRequest(_))));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

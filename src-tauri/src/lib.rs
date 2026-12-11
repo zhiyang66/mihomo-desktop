@@ -2,17 +2,16 @@ mod autostart;
 mod desktop_updater;
 mod sysproxy;
 
-use chrono::Local;
 use kaze_core::mihomo::MihomoManager;
 use kaze_core::models::{
     AppConfig, AppSettings, AppStateSnapshot, AppUpdateInfo, ConnectionsSnapshot, CoreUpdateInfo,
     CoreUpgradeResult, CustomProxyGroup, CustomRule, DownloadedUpdateResult, LogEntry,
-    ProxiesOverview, Subscription, SubscriptionInspection, SubscriptionYamlPayload,
-    TrafficSnapshot,
+    ProxiesOverview, RuleProviderItem, RuleSetEntriesPage, RuleSetGlobalMatch, Subscription,
+    SubscriptionInspection, SubscriptionYamlPayload, SystemAppProcess, TrafficSnapshot,
 };
-use kaze_core::{config_gen, models, store, sub_fetch, updater};
+use kaze_core::service::AppService;
+use kaze_core::{config_gen, store};
 use std::collections::HashMap;
-use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,7 +19,6 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent, State, WindowEvent, Wry};
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 pub struct TrayControls {
     pub tray: TrayIcon<Wry>,
@@ -32,8 +30,7 @@ pub struct TrayControls {
 }
 
 pub struct AppState {
-    pub config: Arc<Mutex<AppConfig>>,
-    pub core: Arc<MihomoManager>,
+    pub service: AppService,
     pub tray: Arc<Mutex<Option<TrayControls>>>,
     pub skip_exit_cleanup: Arc<AtomicBool>,
 }
@@ -70,12 +67,11 @@ async fn sync_tray_menu(state: &AppState, cfg: &AppConfig) {
 }
 
 async fn snapshot(state: &AppState) -> AppStateSnapshot {
-    let cfg = state.config.lock().await.clone();
-    sync_tray_menu(state, &cfg).await;
     let bin = MihomoManager::find_binary();
     let tun_perm = sysproxy::check_tun_permission(bin.as_deref());
-    let core = state.core.status(&cfg, tun_perm).await;
-    AppStateSnapshot { config: cfg, core }
+    let snap = state.service.snapshot(tun_perm).await;
+    sync_tray_menu(state, &snap.config).await;
+    snap
 }
 
 #[tauri::command]
@@ -85,8 +81,8 @@ async fn get_app_state(state: State<'_, AppState>) -> Result<AppStateSnapshot, S
 
 #[tauri::command]
 async fn start_core(state: State<'_, AppState>) -> Result<AppStateSnapshot, String> {
-    let cfg = state.config.lock().await.clone();
-    state.core.start(&cfg).await.map_err(|e| e.to_string())?;
+    let cfg = state.service.config_clone().await;
+    state.service.core.start(&cfg).await.map_err(|e| e.to_string())?;
     if cfg.settings.system_proxy {
         let _ = sysproxy::apply_system_proxy(
             true,
@@ -99,29 +95,33 @@ async fn start_core(state: State<'_, AppState>) -> Result<AppStateSnapshot, Stri
 
 #[tauri::command]
 async fn stop_core(state: State<'_, AppState>) -> Result<AppStateSnapshot, String> {
-    let cfg = state.config.lock().await.clone();
+    let cfg = state.service.config_clone().await;
     if cfg.settings.system_proxy {
         let _ = sysproxy::apply_system_proxy(false, cfg.settings.mixed_port, &[]);
     }
-    state.core.stop().await.map_err(|e| e.to_string())?;
+    state.service.core.stop().await.map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
 #[tauri::command]
 async fn restart_core(state: State<'_, AppState>) -> Result<AppStateSnapshot, String> {
-    let cfg = state.config.lock().await.clone();
-    state.core.restart(&cfg).await.map_err(|e| e.to_string())?;
+    let cfg = state.service.config_clone().await;
+    state
+        .service
+        .core
+        .restart(&cfg)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
 #[tauri::command]
 async fn clear_cache(state: State<'_, AppState>) -> Result<AppStateSnapshot, String> {
-    let cfg = state.config.lock().await.clone();
-    let _ = state.core.close_all_connections(&cfg).await;
-    state.core.stop().await.map_err(|e| e.to_string())?;
-    store::clear_runtime_cache().map_err(|e| e.to_string())?;
-    state.core.push_log("info", "已清除 Fake-IP 与规则缓存，正在重建内核会话").await;
-    state.core.start(&cfg).await.map_err(|e| e.to_string())?;
+    state
+        .service
+        .clear_cache_core()
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
@@ -134,29 +134,11 @@ async fn open_config_dir() -> Result<(), String> {
 
 #[tauri::command]
 async fn set_mode(state: State<'_, AppState>, mode: String) -> Result<AppStateSnapshot, String> {
-    let normalized = match mode.as_str() {
-        "global" => "global",
-        "direct" => "direct",
-        _ => "rule",
-    }
-    .to_string();
-
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        guard.settings.mode = normalized.clone();
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
-    let _ = config_gen::write_mihomo_config(&cfg);
     state
-        .core
-        .patch_mode(&cfg, &normalized)
+        .service
+        .set_mode(&mode)
         .await
         .map_err(|e| e.to_string())?;
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
 }
 
@@ -166,7 +148,7 @@ async fn toggle_system_proxy(
     enable: bool,
 ) -> Result<AppStateSnapshot, String> {
     let cfg = {
-        let mut guard = state.config.lock().await;
+        let mut guard = state.service.config.lock().await;
         guard.settings.system_proxy = enable;
         store::save_config(&guard).map_err(|e| e.to_string())?;
         guard.clone()
@@ -175,16 +157,18 @@ async fn toggle_system_proxy(
     if let Err(err) =
         sysproxy::apply_system_proxy(enable, cfg.settings.mixed_port, &cfg.settings.bypass_domains)
     {
-        let mut guard = state.config.lock().await;
-        guard.settings.system_proxy = !enable;
-        let _ = store::save_config(&guard);
-        let rollback = guard.clone();
-        drop(guard);
+        let rollback = {
+            let mut guard = state.service.config.lock().await;
+            guard.settings.system_proxy = !enable;
+            let _ = store::save_config(&guard);
+            guard.clone()
+        };
         sync_tray_menu(&state, &rollback).await;
         return Err(err.to_string());
     }
 
     state
+        .service
         .core
         .push_log(
             "info",
@@ -207,7 +191,7 @@ async fn windows_uac_handoff(
     persist_enable_tun: bool,
 ) -> Result<(), String> {
     let prev_tun = {
-        let mut guard = state.config.lock().await;
+        let mut guard = state.service.config.lock().await;
         let prev = guard.settings.enable_tun;
         if persist_enable_tun {
             guard.settings.enable_tun = true;
@@ -216,7 +200,7 @@ async fn windows_uac_handoff(
         prev
     };
 
-    let _ = state.core.stop().await;
+    let _ = state.service.core.stop().await;
     state.skip_exit_cleanup.store(true, Ordering::SeqCst);
 
     let grant_res = tokio::task::spawn_blocking(move || sysproxy::grant_tun_permission(&bin))
@@ -226,12 +210,12 @@ async fn windows_uac_handoff(
     if let Err(err) = grant_res {
         state.skip_exit_cleanup.store(false, Ordering::SeqCst);
         let rollback_cfg = {
-            let mut guard = state.config.lock().await;
+            let mut guard = state.service.config.lock().await;
             guard.settings.enable_tun = prev_tun;
             let _ = store::save_config(&guard);
             guard.clone()
         };
-        let _ = state.core.start(&rollback_cfg).await;
+        let _ = state.service.core.start(&rollback_cfg).await;
         sync_tray_menu(state, &rollback_cfg).await;
         return Err(err.to_string());
     }
@@ -252,6 +236,7 @@ async fn toggle_tun(
         let perm = sysproxy::check_tun_permission(Some(&bin));
         if !perm.ready {
             state
+                .service
                 .core
                 .push_log("info", "请求系统管理员弹窗自动授予 TUN 权限...")
                 .await;
@@ -271,6 +256,7 @@ async fn toggle_tun(
                     .map_err(|e| format!("权限授权任务异常: {}", e))?
                     .map_err(|e| e.to_string())?;
                 state
+                    .service
                     .core
                     .push_log("info", "TUN 网络权限授权成功，正在启用 TUN 模式")
                     .await;
@@ -279,22 +265,22 @@ async fn toggle_tun(
     }
 
     let cfg = {
-        let mut guard = state.config.lock().await;
+        let mut guard = state.service.config.lock().await;
         guard.settings.enable_tun = enable;
         store::save_config(&guard).map_err(|e| e.to_string())?;
         guard.clone()
     };
 
-    let (running, _) = state.core.is_running().await;
+    let (running, _) = state.service.core.is_running().await;
     if running {
-        if let Err(err) = state.core.restart(&cfg).await {
+        if let Err(err) = state.service.core.restart(&cfg).await {
             let rollback = {
-                let mut guard = state.config.lock().await;
+                let mut guard = state.service.config.lock().await;
                 guard.settings.enable_tun = !enable;
                 let _ = store::save_config(&guard);
                 guard.clone()
             };
-            let _ = state.core.start(&rollback).await;
+            let _ = state.service.core.start(&rollback).await;
             sync_tray_menu(&state, &rollback).await;
             return Err(format!("切换 TUN 失败，已自动回滚: {}", err));
         }
@@ -326,7 +312,11 @@ async fn grant_tun_permission(
             .await
             .map_err(|e| format!("权限授权任务异常: {}", e))?
             .map_err(|e| e.to_string())?;
-        state.core.push_log("info", "已完成 TUN 权限授权").await;
+        state
+            .service
+            .core
+            .push_log("info", "已完成 TUN 权限授权")
+            .await;
         Ok(snapshot(&state).await)
     }
 }
@@ -342,7 +332,7 @@ async fn toggle_autostart(
         .map_err(|e| e.to_string())?;
 
     {
-        let mut guard = state.config.lock().await;
+        let mut guard = state.service.config.lock().await;
         guard.settings.launch_at_login = enable;
         store::save_config(&guard).map_err(|e| e.to_string())?;
     }
@@ -352,88 +342,32 @@ async fn toggle_autostart(
 #[tauri::command]
 async fn update_settings(
     state: State<'_, AppState>,
-    mut settings: AppSettings,
+    settings: AppSettings,
 ) -> Result<AppStateSnapshot, String> {
-    let (old, new_cfg) = {
-        let mut guard = state.config.lock().await;
-        let old = guard.settings.clone();
-        // When switching to single-subscription mode, ensure one active_single_sub_id is selected
-        if !settings.use_client_rules && settings.active_single_sub_id.is_none() {
-            settings.active_single_sub_id = guard
-                .subscriptions
-                .iter()
-                .find(|s| s.enabled)
-                .or_else(|| guard.subscriptions.first())
-                .map(|s| s.id.clone());
-        }
-        if settings.use_client_rules
-            && !guard.subscriptions.is_empty()
-            && guard.proxy_groups.is_empty()
-        {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        guard.settings = settings;
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (old, guard.clone())
-    };
+    let outcome = state
+        .service
+        .update_settings_core(settings)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let needs_restart = old.mixed_port != new_cfg.settings.mixed_port
-        || old.controller_port != new_cfg.settings.controller_port
-        || old.controller_secret != new_cfg.settings.controller_secret
-        || old.enable_tun != new_cfg.settings.enable_tun
-        || old.tun_stack != new_cfg.settings.tun_stack
-        || old.dns_fake_ip != new_cfg.settings.dns_fake_ip;
+    let proxy_changed = outcome.old.system_proxy != outcome.new_cfg.settings.system_proxy
+        || outcome.old.mixed_port != outcome.new_cfg.settings.mixed_port
+        || outcome.old.bypass_domains != outcome.new_cfg.settings.bypass_domains;
 
-    let core_config_changed = needs_restart
-        || old.mode != new_cfg.settings.mode
-        || old.allow_lan != new_cfg.settings.allow_lan
-        || old.ipv6 != new_cfg.settings.ipv6
-        || old.test_url != new_cfg.settings.test_url
-        || old.use_client_rules != new_cfg.settings.use_client_rules
-        || old.active_single_sub_id != new_cfg.settings.active_single_sub_id
-        || old.log_level != new_cfg.settings.log_level
-        || old.bypass_domains != new_cfg.settings.bypass_domains;
-
-    let route_policy_changed = old.use_client_rules != new_cfg.settings.use_client_rules
-        || old.active_single_sub_id != new_cfg.settings.active_single_sub_id
-        || old.mode != new_cfg.settings.mode;
-
-    let (running, _) = state.core.is_running().await;
-    if core_config_changed {
-        if running {
-            if needs_restart {
-                state
-                    .core
-                    .restart(&new_cfg)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            } else {
-                state
-                    .core
-                    .reload_config(&new_cfg)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if route_policy_changed && new_cfg.settings.auto_close_connections {
-                    let _ = state.core.close_all_connections(&new_cfg).await;
-                }
-            }
-        } else {
-            let _ = config_gen::write_mihomo_config(&new_cfg);
-        }
-    }
-
-    if new_cfg.settings.system_proxy {
+    if outcome.new_cfg.settings.system_proxy && proxy_changed {
         let _ = sysproxy::apply_system_proxy(
             true,
-            new_cfg.settings.mixed_port,
-            &new_cfg.settings.bypass_domains,
+            outcome.new_cfg.settings.mixed_port,
+            &outcome.new_cfg.settings.bypass_domains,
         );
-    } else if old.system_proxy && !new_cfg.settings.system_proxy {
-        let _ = sysproxy::apply_system_proxy(false, old.mixed_port, &[]);
+    } else if outcome.old.system_proxy && !outcome.new_cfg.settings.system_proxy {
+        let _ = sysproxy::apply_system_proxy(false, outcome.old.mixed_port, &[]);
     }
 
     Ok(snapshot(&state).await)
 }
+
+// ---------- Subscriptions (delegated to kaze_core::service::AppService) ----------
 
 #[tauri::command]
 async fn import_url_subscription(
@@ -441,125 +375,24 @@ async fn import_url_subscription(
     url: String,
     name: Option<String>,
 ) -> Result<AppStateSnapshot, String> {
-    let trimmed = url.trim().to_string();
-    if trimmed.is_empty() || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://")) {
-        return Err("请输入有效的 http:// 或 https:// 订阅链接".to_string());
-    }
-
-    let (running, _) = state.core.is_running().await;
-    let proxy_port = if running {
-        Some(state.config.lock().await.settings.mixed_port)
-    } else {
-        None
-    };
-    let meta = sub_fetch::fetch_remote_subscription_meta(&trimmed, proxy_port).await;
-
-    let derived_name = name
-        .filter(|n| !n.trim().is_empty())
-        .or(meta.name)
-        .unwrap_or_else(|| {
-            trimmed
-                .split("//")
-                .nth(1)
-                .and_then(|s| s.split('/').next())
-                .unwrap_or("新订阅")
-                .to_string()
-        });
-
-    let sub_id = format!("sub-{}", &Uuid::new_v4().to_string()[..8]);
-    if let Some(ref yaml_body) = meta.body {
-        let _ = store::write_uploaded_provider_content(&sub_id, yaml_body);
-    }
-
-    let sub = Subscription {
-        id: sub_id.clone(),
-        name: derived_name,
-        kind: "http".to_string(),
-        url: trimmed,
-        role: "primary".to_string(),
-        enabled: true,
-        interval: 86400,
-        prefix: String::new(),
-        updated_at: Some(Local::now().format("%Y-%m-%d %H:%M").to_string()),
-        traffic_info: meta.traffic_info,
-    };
-
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        if !guard.settings.use_client_rules {
-            guard.settings.active_single_sub_id = Some(sub_id.clone());
-        } else if guard.proxy_groups.is_empty() {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        guard.subscriptions.push(sub);
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .import_url_subscription(&url, name)
         .await
         .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
-async fn rollback_app_config(state: &AppState, prev_cfg: AppConfig) {
-    {
-        let mut guard = state.config.lock().await;
-        *guard = prev_cfg.clone();
-        let _ = store::save_config(&guard);
-    }
-    let _ = config_gen::write_mihomo_config(&prev_cfg);
-}
-
 #[tauri::command]
 async fn save_subscription(
     state: State<'_, AppState>,
-    mut sub: Subscription,
+    sub: Subscription,
 ) -> Result<AppStateSnapshot, String> {
-    if sub.name.trim().is_empty() || sub.url.trim().is_empty() {
-        return Err("订阅名称和地址不能为空".to_string());
-    }
-
-    if sub.id.trim().is_empty() {
-        sub.id = format!("sub-{}", &Uuid::new_v4().to_string()[..8]);
-    }
-    store::validate_sub_id(&sub.id).map_err(|e| e.to_string())?;
-    sub.updated_at = Some(Local::now().format("%Y-%m-%d %H:%M").to_string());
-
-    if sub.kind == "file" {
-        let p = Path::new(sub.url.trim());
-        let cached = store::provider_file_path(&sub.id);
-        if p.is_file() {
-            store::copy_local_provider_file(p, &sub.id).map_err(|e| e.to_string())?;
-        } else if !cached.is_file() {
-            return Err("请先选择并上传本地订阅文件".to_string());
-        }
-    }
-
-    let (prev_cfg, cfg) = {
-        let mut guard = state.config.lock().await;
-        let prev = guard.clone();
-        if let Some(existing) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
-            *existing = sub;
-        } else {
-            guard.subscriptions.push(sub);
-        }
-        if guard.settings.use_client_rules
-            && guard.subscriptions.iter().any(|s| s.enabled)
-            && guard.proxy_groups.is_empty()
-        {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (prev, guard.clone())
-    };
-
-    if let Err(e) = state.core.reload_config(&cfg).await {
-        rollback_app_config(&state, prev_cfg).await;
-        return Err(e.to_string());
-    }
+    state
+        .service
+        .save_subscription(sub, true)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
@@ -574,79 +407,11 @@ async fn save_uploaded_subscription(
     prefix: String,
     enable_now: bool,
 ) -> Result<AppStateSnapshot, String> {
-    if name.trim().is_empty() {
-        return Err("配置显示名称不能为空".to_string());
-    }
-    if content.trim().is_empty() {
-        return Err("上传的订阅文件内容为空".to_string());
-    }
-    serde_yaml::from_str::<serde_yaml::Value>(&content)
-        .map_err(|e| format!("订阅 YAML 语法无效: {}", e))?;
-
-    let sub_id = if id.trim().is_empty() {
-        format!("sub-{}", &Uuid::new_v4().to_string()[..8])
-    } else {
-        id
-    };
-    store::validate_sub_id(&sub_id).map_err(|e| e.to_string())?;
-
-    let prev_yaml = store::read_provider_content(&sub_id);
-    let had_prev_file = store::provider_file_path(&sub_id).is_file();
-    store::write_uploaded_provider_content(&sub_id, &content).map_err(|e| e.to_string())?;
-
-    let sub = Subscription {
-        id: sub_id.clone(),
-        name: name.trim().to_string(),
-        kind: "file".to_string(),
-        url: if filename.trim().is_empty() {
-            format!("{}.yaml", sub_id)
-        } else {
-            updater::sanitize_filename(filename.trim())
-        },
-        role: if role == "backup" {
-            "backup".to_string()
-        } else {
-            "primary".to_string()
-        },
-        enabled: enable_now,
-        interval: 86400,
-        prefix,
-        updated_at: Some(Local::now().format("%Y-%m-%d %H:%M").to_string()),
-        traffic_info: sub_fetch::extract_traffic_info_from_yaml(&content),
-    };
-
-    let (prev_cfg, cfg) = {
-        let mut guard = state.config.lock().await;
-        let prev = guard.clone();
-        if enable_now && !guard.settings.use_client_rules {
-            guard.settings.active_single_sub_id = Some(sub_id.clone());
-        } else if enable_now && guard.settings.use_client_rules && guard.proxy_groups.is_empty() {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        if let Some(existing) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
-            *existing = sub;
-        } else {
-            guard.subscriptions.push(sub);
-        }
-        if guard.settings.use_client_rules
-            && guard.subscriptions.iter().any(|s| s.enabled)
-            && guard.proxy_groups.is_empty()
-        {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (prev, guard.clone())
-    };
-
-    if let Err(e) = state.core.reload_config(&cfg).await {
-        if had_prev_file {
-            let _ = store::write_uploaded_provider_content(&sub_id, &prev_yaml);
-        } else {
-            let _ = std::fs::remove_file(store::provider_file_path(&sub_id));
-        }
-        rollback_app_config(&state, prev_cfg).await;
-        return Err(e.to_string());
-    }
+    state
+        .service
+        .save_uploaded_subscription(id, name, filename, content, role, prefix, enable_now)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
@@ -655,24 +420,11 @@ async fn get_subscription_yaml(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<SubscriptionYamlPayload, String> {
-    let sub = {
-        let guard = state.config.lock().await;
-        guard
-            .subscriptions
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .ok_or_else(|| "未找到该订阅".to_string())?
-    };
-    let path = store::provider_file_path(&id);
-    let content = store::read_provider_content(&id);
-    let size_bytes = content.len();
-    Ok(SubscriptionYamlPayload {
-        subscription: sub,
-        file_path: path.display().to_string(),
-        content,
-        size_bytes,
-    })
+    state
+        .service
+        .get_subscription_yaml(&id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -684,49 +436,11 @@ async fn save_subscription_yaml(
     interval: u64,
     yaml_content: String,
 ) -> Result<AppStateSnapshot, String> {
-    store::validate_sub_id(&id).map_err(|e| e.to_string())?;
-    if name.trim().is_empty() {
-        return Err("订阅名称不能为空".to_string());
-    }
-    if !yaml_content.trim().is_empty() {
-        serde_yaml::from_str::<serde_yaml::Value>(&yaml_content)
-            .map_err(|e| format!("YAML 语法校验失败: {}", e))?;
-    }
-
-    let prev_yaml = store::read_provider_content(&id);
-    let (prev_cfg, cfg) = {
-        let mut guard = state.config.lock().await;
-        let prev = guard.clone();
-        let Some(sub) = guard.subscriptions.iter_mut().find(|s| s.id == id) else {
-            return Err("未找到对应的订阅记录".to_string());
-        };
-        if !yaml_content.trim().is_empty() {
-            store::write_uploaded_provider_content(&id, &yaml_content)
-                .map_err(|e| e.to_string())?;
-            if let Some(parsed_info) = sub_fetch::extract_traffic_info_from_yaml(&yaml_content) {
-                sub.traffic_info = Some(parsed_info);
-            }
-        }
-        sub.name = name.trim().to_string();
-        if sub.kind == "http" && !url.trim().is_empty() {
-            sub.url = url.trim().to_string();
-        }
-        sub.interval = interval;
-        sub.updated_at = Some(Local::now().format("%Y-%m-%d %H:%M").to_string());
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (prev, guard.clone())
-    };
-
-    if let Err(e) = state.core.reload_config(&cfg).await {
-        if !yaml_content.trim().is_empty() {
-            let _ = store::write_uploaded_provider_content(&id, &prev_yaml);
-        }
-        rollback_app_config(&state, prev_cfg).await;
-        return Err(e.to_string());
-    }
-    if !yaml_content.trim().is_empty() && cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
+    state
+        .service
+        .save_subscription_yaml(&id, &name, &url, interval, &yaml_content, true)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
@@ -735,32 +449,17 @@ async fn activate_single_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<AppStateSnapshot, String> {
-    store::validate_sub_id(&id).map_err(|e| e.to_string())?;
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        if !guard.subscriptions.iter().any(|s| s.id == id) {
-            return Err("未找到对应的订阅记录".to_string());
-        }
-        guard.settings.active_single_sub_id = Some(id);
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .activate_single_subscription(&id)
         .await
         .map_err(|e| e.to_string())?;
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
 }
 
 #[tauri::command]
 async fn inspect_subscription_config(id: String) -> Result<SubscriptionInspection, String> {
-    store::validate_sub_id(&id).map_err(|e| e.to_string())?;
-    Ok(config_gen::inspect_subscription_yaml(&id))
+    AppService::inspect_subscription_config(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -768,46 +467,11 @@ async fn delete_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<AppStateSnapshot, String> {
-    store::validate_sub_id(&id).map_err(|e| e.to_string())?;
-    let (removed, cfg) = {
-        let mut guard = state.config.lock().await;
-        let before = guard.subscriptions.len();
-        guard.subscriptions.retain(|s| s.id != id);
-        let removed = guard.subscriptions.len() < before;
-        if guard.settings.active_single_sub_id.as_deref() == Some(id.as_str()) {
-            guard.settings.active_single_sub_id =
-                guard.subscriptions.first().map(|s| s.id.clone());
-        }
-        for grp in &mut guard.proxy_groups {
-            grp.subscription_ids.retain(|sid| sid != &id);
-        }
-        if guard.subscriptions.is_empty()
-            && guard
-                .proxy_groups
-                .iter()
-                .all(|g| models::is_builtin_group_id(&g.id))
-        {
-            guard.proxy_groups.clear();
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (removed, guard.clone())
-    };
-
-    if removed {
-        let cached = store::provider_file_path(&id);
-        if cached.exists() {
-            let _ = std::fs::remove_file(cached);
-        }
-    }
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .delete_subscription(&id)
         .await
         .map_err(|e| e.to_string())?;
-    if removed && cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
 }
 
@@ -817,83 +481,12 @@ async fn toggle_subscription(
     id: String,
     enabled: bool,
 ) -> Result<AppStateSnapshot, String> {
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        if let Some(sub) = guard.subscriptions.iter_mut().find(|s| s.id == id) {
-            sub.enabled = enabled;
-        }
-        if enabled
-            && guard.settings.use_client_rules
-            && guard.proxy_groups.is_empty()
-        {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .toggle_subscription(&id, enabled)
         .await
         .map_err(|e| e.to_string())?;
-    if !enabled && cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
-}
-
-async fn refresh_single_http_sub_inner(state: &AppState, sub_id: &str) -> Result<bool, String> {
-    store::validate_sub_id(sub_id).map_err(|e| e.to_string())?;
-    let (sub, proxy_port) = {
-        let cfg = state.config.lock().await;
-        let sub = cfg
-            .subscriptions
-            .iter()
-            .find(|s| s.id == sub_id)
-            .cloned()
-            .ok_or_else(|| "未找到该订阅".to_string())?;
-        let (running, _) = state.core.is_running().await;
-        let port = if running {
-            Some(cfg.settings.mixed_port)
-        } else {
-            None
-        };
-        (sub, port)
-    };
-
-    if sub.kind != "http" {
-        return Ok(false);
-    }
-
-    let meta = sub_fetch::fetch_remote_subscription_meta(&sub.url, proxy_port).await;
-    let Some(yaml_text) = meta.body else {
-        return Err(format!("拉取订阅「{}」失败，请检查链接或网络", sub.name));
-    };
-    store::write_uploaded_provider_content(&sub.id, &yaml_text).map_err(|e| e.to_string())?;
-
-    let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        if let Some(item) = guard.subscriptions.iter_mut().find(|s| s.id == sub.id) {
-            item.updated_at = Some(now);
-            if meta.traffic_info.is_some() {
-                item.traffic_info = meta.traffic_info;
-            }
-        }
-        let _ = store::save_config(&guard);
-        guard.clone()
-    };
-
-    state
-        .core
-        .reload_config(&cfg)
-        .await
-        .map_err(|e| e.to_string())?;
-    if cfg.settings.use_client_rules {
-        let _ = state.core.refresh_single_provider(&cfg, &sub.id).await;
-    }
-    Ok(true)
 }
 
 #[tauri::command]
@@ -901,124 +494,35 @@ async fn refresh_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<AppStateSnapshot, String> {
-    refresh_single_http_sub_inner(&state, &id).await?;
+    state
+        .service
+        .refresh_single_http_subscription(&id)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
 #[tauri::command]
 async fn refresh_providers(state: State<'_, AppState>) -> Result<usize, String> {
-    let cfg = state.config.lock().await.clone();
-
-    if !cfg.settings.use_client_rules {
-        // Mode B (single-sub): re-fetch active HTTP subscription directly and reload core
-        let active_id = cfg
-            .settings
-            .active_single_sub_id
-            .clone()
-            .or_else(|| cfg.subscriptions.iter().find(|s| s.enabled).map(|s| s.id.clone()))
-            .or_else(|| cfg.subscriptions.first().map(|s| s.id.clone()));
-        if let Some(sid) = active_id {
-            if refresh_single_http_sub_inner(&state, &sid).await? {
-                return Ok(1);
-            }
-        }
-        return Ok(0);
-    }
-
-    let count = state
-        .core
-        .refresh_providers(&cfg)
+    state
+        .service
+        .refresh_providers()
         .await
-        .map_err(|e| e.to_string())?;
-
-    if count > 0 {
-        let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let live_infos = state
-            .core
-            .get_proxies(&cfg)
-            .await
-            .map(|o| o.subscription_infos)
-            .unwrap_or_default();
-        let next_cfg = {
-            let mut guard = state.config.lock().await;
-            for sub in guard.subscriptions.iter_mut().filter(|s| s.enabled) {
-                sub.updated_at = Some(now.clone());
-                if let Some(info) = live_infos.get(&sub.id) {
-                    sub.traffic_info = Some(info.clone());
-                }
-            }
-            let _ = store::save_config(&guard);
-            guard.clone()
-        };
-        // Regenerate & hot-reload so updated subscription `hosts:` or newly matched regional filters apply
-        let _ = state.core.reload_config(&next_cfg).await;
-    }
-    Ok(count)
+        .map_err(|e| e.to_string())
 }
+
+// ---------- Proxy Groups & Rules ----------
 
 #[tauri::command]
 async fn save_proxy_group(
     state: State<'_, AppState>,
-    mut group: CustomProxyGroup,
+    group: CustomProxyGroup,
 ) -> Result<AppStateSnapshot, String> {
-    if group.name.trim().is_empty() {
-        return Err("分组名称不能为空".to_string());
-    }
-    group.name = group.name.trim().to_string();
-    let upper = group.name.to_uppercase();
-    if matches!(
-        upper.as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
-    ) || matches!(group.name.as_str(), "主力自动" | "备用自动")
-    {
-        return Err(format!("「{}」为内核保留名称，请换一个分组名", group.name));
-    }
-    if group.id.trim().is_empty() {
-        group.id = format!("grp-{}", &Uuid::new_v4().to_string()[..8]);
-    }
-    if !group.filter.trim().is_empty() {
-        regex::Regex::new(group.filter.trim())
-            .map_err(|e| format!("节点过滤正则表达式语法无效: {}", e))?;
-    }
-
-    let (prev_cfg, cfg, edited_old_name) = {
-        let mut guard = state.config.lock().await;
-        let prev = guard.clone();
-        if guard
-            .proxy_groups
-            .iter()
-            .any(|g| g.id != group.id && g.name == group.name)
-        {
-            return Err(format!("代理分组「{}」已存在，请使用不同名称", group.name));
-        }
-        let mut old_name_opt = None;
-        if let Some(existing) = guard.proxy_groups.iter_mut().find(|g| g.id == group.id) {
-            let old_name = existing.name.clone();
-            old_name_opt = Some(old_name.clone());
-            *existing = group.clone();
-            if old_name != group.name {
-                for r in &mut guard.rules {
-                    if r.action == old_name {
-                        r.action = group.name.clone();
-                    }
-                }
-            }
-        } else {
-            guard.proxy_groups.push(group);
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (prev, guard.clone(), old_name_opt)
-    };
-
-    if let Err(e) = state.core.reload_config(&cfg).await {
-        rollback_app_config(&state, prev_cfg).await;
-        return Err(e.to_string());
-    }
-    if let Some(old_name) = edited_old_name {
-        if cfg.settings.auto_close_connections {
-            let _ = state.core.close_connections_by_group(&cfg, &old_name).await;
-        }
-    }
+    state
+        .service
+        .save_proxy_group(group)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
@@ -1027,23 +531,9 @@ async fn reorder_proxy_groups(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<AppStateSnapshot, String> {
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        let mut reordered = Vec::with_capacity(guard.proxy_groups.len());
-        for id in &ids {
-            if let Some(pos) = guard.proxy_groups.iter().position(|g| &g.id == id) {
-                reordered.push(guard.proxy_groups.remove(pos));
-            }
-        }
-        reordered.extend(guard.proxy_groups.drain(..));
-        guard.proxy_groups = reordered;
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .reorder_proxy_groups(ids)
         .await
         .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
@@ -1055,62 +545,44 @@ async fn reorder_single_sub_groups(
     sub_id: String,
     names: Vec<String>,
 ) -> Result<AppStateSnapshot, String> {
-    {
-        let mut guard = state.config.lock().await;
-        guard
-            .settings
-            .single_sub_group_orders
-            .insert(sub_id, names);
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-    }
+    state
+        .service
+        .reorder_single_sub_groups(sub_id, names)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn delete_proxy_group(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppStateSnapshot, String> {
+    state
+        .service
+        .delete_proxy_group(&id)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
 #[tauri::command]
 async fn apply_builtin_ruleset(state: State<'_, AppState>) -> Result<AppStateSnapshot, String> {
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        if !guard.subscriptions.is_empty() {
-            guard.proxy_groups = models::default_proxy_groups();
-        }
-        // Keep user's custom non-builtin rules on top, followed by curated builtin rules
-        let custom_rules: Vec<CustomRule> = guard
-            .rules
-            .iter()
-            .filter(|r| !r.id.starts_with("builtin-") && r.id != "default-cloudonward")
-            .cloned()
-            .collect();
-        let mut next_rules = models::default_rules();
-        if !custom_rules.is_empty() {
-            // Insert custom rules right after cloudonward.net direct rule
-            for (offset, cr) in custom_rules.into_iter().enumerate() {
-                next_rules.insert(1 + offset, cr);
-            }
-        }
-        guard.rules = next_rules;
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .apply_builtin_ruleset()
         .await
         .map_err(|e| e.to_string())?;
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
 }
 
 #[tauri::command]
 async fn get_rule_providers(
     state: State<'_, AppState>,
-) -> Result<Vec<models::RuleProviderItem>, String> {
-    let cfg = state.config.lock().await.clone();
+) -> Result<Vec<RuleProviderItem>, String> {
     state
-        .core
-        .get_rule_providers(&cfg)
+        .service
+        .get_rule_providers()
         .await
         .map_err(|e| e.to_string())
 }
@@ -1119,100 +591,24 @@ async fn get_rule_providers(
 async fn update_rule_provider(
     state: State<'_, AppState>,
     name: String,
-) -> Result<Vec<models::RuleProviderItem>, String> {
-    let cfg = state.config.lock().await.clone();
+) -> Result<Vec<RuleProviderItem>, String> {
     state
-        .core
-        .update_rule_provider(&cfg, &name)
-        .await
-        .map_err(|e| e.to_string())?;
-    state
-        .core
-        .get_rule_providers(&cfg)
+        .service
+        .update_rule_provider(&name)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn delete_proxy_group(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<AppStateSnapshot, String> {
-    let (cfg, removed_name) = {
-        let mut guard = state.config.lock().await;
-        if guard.proxy_groups.len() <= 1 {
-            return Err("至少需保留 1 个主策略分组".to_string());
-        }
-        let removed_name = guard
-            .proxy_groups
-            .iter()
-            .find(|g| g.id == id)
-            .map(|g| g.name.clone());
-        guard.proxy_groups.retain(|g| g.id != id);
-        if let Some(ref rname) = removed_name {
-            let fallback_target = guard
-                .proxy_groups
-                .first()
-                .map(|g| g.name.clone())
-                .unwrap_or_else(|| "DIRECT".to_string());
-            for r in &mut guard.rules {
-                if r.action == *rname {
-                    r.action = fallback_target.clone();
-                }
-            }
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (guard.clone(), removed_name)
-    };
-
-    state
-        .core
-        .reload_config(&cfg)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(rname) = removed_name {
-        if cfg.settings.auto_close_connections {
-            let _ = state.core.close_connections_by_group(&cfg, &rname).await;
-        }
-    }
-    Ok(snapshot(&state).await)
-}
-
-#[tauri::command]
 async fn save_rule(
     state: State<'_, AppState>,
-    mut rule: CustomRule,
+    rule: CustomRule,
 ) -> Result<AppStateSnapshot, String> {
-    rule.payload = rule.payload.trim().to_string();
-    if rule.payload.is_empty() {
-        return Err("匹配内容不能为空".to_string());
-    }
-    if rule.payload.contains(',') || rule.payload.contains('\n') || rule.payload.contains('\r') {
-        return Err("匹配内容不能包含逗号或换行符".to_string());
-    }
-    if rule.id.trim().is_empty() {
-        rule.id = format!("rule-{}", &Uuid::new_v4().to_string()[..8]);
-    }
-
-    let (prev_cfg, cfg) = {
-        let mut guard = state.config.lock().await;
-        let prev = guard.clone();
-        if let Some(existing) = guard.rules.iter_mut().find(|r| r.id == rule.id) {
-            *existing = rule;
-        } else {
-            guard.rules.insert(0, rule);
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        (prev, guard.clone())
-    };
-
-    if let Err(e) = state.core.reload_config(&cfg).await {
-        rollback_app_config(&state, prev_cfg).await;
-        return Err(e.to_string());
-    }
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
+    state
+        .service
+        .save_rule(rule)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(snapshot(&state).await)
 }
 
@@ -1222,23 +618,11 @@ async fn toggle_rule(
     id: String,
     enabled: bool,
 ) -> Result<AppStateSnapshot, String> {
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        if let Some(r) = guard.rules.iter_mut().find(|r| r.id == id) {
-            r.enabled = enabled;
-        }
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .toggle_rule(&id, enabled)
         .await
         .map_err(|e| e.to_string())?;
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
 }
 
@@ -1247,32 +631,19 @@ async fn delete_rule(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<AppStateSnapshot, String> {
-    let cfg = {
-        let mut guard = state.config.lock().await;
-        guard.rules.retain(|r| r.id != id);
-        store::save_config(&guard).map_err(|e| e.to_string())?;
-        guard.clone()
-    };
-
     state
-        .core
-        .reload_config(&cfg)
+        .service
+        .delete_rule(&id)
         .await
         .map_err(|e| e.to_string())?;
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_all_connections(&cfg).await;
-    }
     Ok(snapshot(&state).await)
 }
 
+// ---------- Proxies, Traffic, Connections, Logs, YAML ----------
+
 #[tauri::command]
 async fn get_proxies(state: State<'_, AppState>) -> Result<ProxiesOverview, String> {
-    let cfg = state.config.lock().await.clone();
-    state
-        .core
-        .get_proxies(&cfg)
-        .await
-        .map_err(|e| e.to_string())
+    state.service.get_proxies().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1281,16 +652,11 @@ async fn select_proxy(
     group: String,
     name: String,
 ) -> Result<(), String> {
-    let cfg = state.config.lock().await.clone();
     state
-        .core
-        .select_proxy(&cfg, &group, &name)
+        .service
+        .select_proxy(&group, &name)
         .await
-        .map_err(|e| e.to_string())?;
-    if cfg.settings.auto_close_connections {
-        let _ = state.core.close_connections_by_group(&cfg, &group).await;
-    }
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1298,10 +664,9 @@ async fn test_group_delay(
     state: State<'_, AppState>,
     group: String,
 ) -> Result<HashMap<String, u64>, String> {
-    let cfg = state.config.lock().await.clone();
     state
-        .core
-        .test_group_delay(&cfg, &group)
+        .service
+        .test_group_delay(&group)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1311,72 +676,114 @@ async fn test_proxy_delay(
     state: State<'_, AppState>,
     name: String,
 ) -> Result<Option<u64>, String> {
-    let cfg = state.config.lock().await.clone();
     state
-        .core
-        .test_proxy_delay(&cfg, &name)
+        .service
+        .test_proxy_delay(&name)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn get_traffic(state: State<'_, AppState>) -> Result<TrafficSnapshot, String> {
-    let cfg = state.config.lock().await.clone();
-    Ok(state.core.get_traffic_once(&cfg).await)
+    Ok(state.service.get_traffic().await)
 }
 
 #[tauri::command]
 async fn get_connections(state: State<'_, AppState>) -> Result<ConnectionsSnapshot, String> {
-    let cfg = state.config.lock().await.clone();
     state
-        .core
-        .get_connections(&cfg)
+        .service
+        .get_connections()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_system_processes(state: State<'_, AppState>) -> Result<Vec<SystemAppProcess>, String> {
+    state
+        .service
+        .get_system_processes()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn query_ruleset_entries(
+    state: State<'_, AppState>,
+    name: String,
+    query: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<RuleSetEntriesPage, String> {
+    state
+        .service
+        .query_ruleset_entries(
+            name,
+            query.unwrap_or_default(),
+            offset.unwrap_or(0),
+            limit.unwrap_or(100),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_all_rulesets(
+    state: State<'_, AppState>,
+    query: String,
+    limit_per_set: Option<usize>,
+) -> Result<Vec<RuleSetGlobalMatch>, String> {
+    state
+        .service
+        .search_all_rulesets(query, limit_per_set.unwrap_or(5))
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn close_connection(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let cfg = state.config.lock().await.clone();
     state
-        .core
-        .close_connection(&cfg, &id)
+        .service
+        .close_connection(&id)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn close_all_connections(state: State<'_, AppState>) -> Result<(), String> {
-    let cfg = state.config.lock().await.clone();
     state
-        .core
-        .close_all_connections(&cfg)
+        .service
+        .close_all_connections()
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn get_logs(state: State<'_, AppState>) -> Result<Vec<LogEntry>, String> {
-    Ok(state.core.get_logs().await)
+    Ok(state.service.get_logs().await)
 }
 
 #[tauri::command]
 async fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
-    state.core.clear_logs().await;
+    state.service.clear_logs().await;
     Ok(())
 }
 
 #[tauri::command]
 async fn get_generated_yaml(state: State<'_, AppState>) -> Result<String, String> {
-    let cfg = state.config.lock().await.clone();
-    config_gen::generate_mihomo_yaml(&cfg, &store::runtime_dir()).map_err(|e| e.to_string())
+    state
+        .service
+        .get_generated_yaml()
+        .await
+        .map_err(|e| e.to_string())
 }
+
+// ---------- Updates & Desktop Shell Helpers ----------
 
 #[tauri::command]
 async fn check_app_update(state: State<'_, AppState>) -> Result<AppUpdateInfo, String> {
-    let cfg = state.config.lock().await.clone();
-    let (running, _) = state.core.is_running().await;
-    updater::check_app_update(&cfg, running)
+    state
+        .service
+        .check_app_update(None)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1387,9 +794,9 @@ async fn download_app_update(
     download_url: String,
     asset_name: String,
 ) -> Result<DownloadedUpdateResult, String> {
-    let cfg = state.config.lock().await.clone();
-    let (running, _) = state.core.is_running().await;
-    updater::download_app_update(&cfg, running, &download_url, &asset_name)
+    state
+        .service
+        .download_app_update(&download_url, &asset_name)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1407,7 +814,7 @@ async fn install_app_update(
 
     match plan {
         desktop_updater::InstallPlan::Relaunch { program, args } => {
-            let _ = state.core.stop().await;
+            let _ = state.service.core.stop().await;
             let mut cmd = Command::new(&program);
             cmd.args(&args)
                 .stdin(std::process::Stdio::null())
@@ -1424,11 +831,11 @@ async fn install_app_update(
             Ok("更新安装完成，正在自动重启客户端...".to_string())
         }
         desktop_updater::InstallPlan::ExitForInstaller => {
-            let cfg = state.config.lock().await.clone();
+            let cfg = state.service.config_clone().await;
             if cfg.settings.system_proxy {
                 let _ = sysproxy::apply_system_proxy(false, cfg.settings.mixed_port, &[]);
             }
-            let _ = state.core.stop().await;
+            let _ = state.service.core.stop().await;
             state.skip_exit_cleanup.store(true, Ordering::SeqCst);
             let app_exit = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -1443,51 +850,22 @@ async fn install_app_update(
 
 #[tauri::command]
 async fn check_core_update(state: State<'_, AppState>) -> Result<CoreUpdateInfo, String> {
-    let cfg = state.config.lock().await.clone();
     let bin = MihomoManager::find_binary();
-    let status = state
-        .core
-        .status(&cfg, sysproxy::check_tun_permission(bin.as_deref()))
-        .await;
-    let cur_ver = status.version.unwrap_or_else(|| {
-        MihomoManager::find_binary()
-            .and_then(|bin| {
-                let mut cmd = Command::new(bin);
-                cmd.arg("-v");
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x08000000);
-                }
-                cmd.output().ok()
-            })
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v0.0.0".to_string())
-    });
-    updater::check_core_update(&cfg, status.running, &cur_ver)
+    let tun_perm = sysproxy::check_tun_permission(bin.as_deref());
+    state
+        .service
+        .check_core_update(tun_perm)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn upgrade_mihomo_core(state: State<'_, AppState>) -> Result<CoreUpgradeResult, String> {
-    let cfg = state.config.lock().await.clone();
-    let (new_version, tun_needs_regrant) = updater::upgrade_mihomo_core(
-        &cfg,
-        &state.core,
-        |p| sysproxy::check_tun_permission(Some(p)).ready,
-        true,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if tun_needs_regrant {
-        let mut guard = state.config.lock().await;
-        guard.settings.enable_tun = false;
-        let _ = store::save_config(&guard);
-    }
+    let (_cfg, new_version, tun_needs_regrant) = state
+        .service
+        .upgrade_mihomo_core(|p| sysproxy::check_tun_permission(Some(p)).ready, true)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(CoreUpgradeResult {
         snapshot: snapshot(&state).await,
         new_version,
@@ -1508,14 +886,13 @@ async fn open_downloaded_folder(file_path: String) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn ensure_linux_desktop_icon() {
     use std::fs;
+    use std::path::Path;
     let Ok(exe_path) = std::env::current_exe() else {
         return;
     };
     let exe_str = exe_path.to_string_lossy();
     let is_dev_build = exe_str.contains("/target/");
 
-    // Under AppImage, current_exe() points to ephemeral /tmp/.mount_*/usr/bin/kaze.
-    // Prefer the persistent APPIMAGE path, or skip writing broken ephemeral .desktop entries.
     let exec_target = if let Ok(appimage) = std::env::var("APPIMAGE") {
         if appimage.trim().is_empty() {
             return;
@@ -1527,8 +904,6 @@ fn ensure_linux_desktop_icon() {
         exe_path.clone()
     };
 
-    // If a system-wide package (.deb/.rpm) is installed and we're running the installed binary,
-    // remove any leftover dev-mode user .desktop files so they don't shadow the system entry.
     if !is_dev_build
         && std::env::var("APPIMAGE").is_err()
         && (Path::new("/usr/share/applications/Mio.desktop").exists()
@@ -1587,12 +962,12 @@ pub fn run() {
     initial_cfg.settings.launch_at_login = autostart::is_enabled();
     let config_arc = Arc::new(Mutex::new(initial_cfg.clone()));
     let core_arc = Arc::new(MihomoManager::new());
+    let service = AppService::new(config_arc.clone(), core_arc.clone());
     let tray_arc = Arc::new(Mutex::new(None));
     let skip_exit_arc = Arc::new(AtomicBool::new(false));
 
     let app_state = AppState {
-        config: config_arc.clone(),
-        core: core_arc.clone(),
+        service,
         tray: tray_arc.clone(),
         skip_exit_cleanup: skip_exit_arc.clone(),
     };
@@ -1700,18 +1075,9 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = handle.state::<AppState>();
-                            let cfg = {
-                                let mut g = st.config.lock().await;
-                                g.settings.mode = target_mode.clone();
-                                let _ = store::save_config(&g);
-                                g.clone()
-                            };
-                            let _ = config_gen::write_mihomo_config(&cfg);
-                            let _ = st.core.patch_mode(&cfg, &target_mode).await;
-                            if cfg.settings.auto_close_connections {
-                                let _ = st.core.close_all_connections(&cfg).await;
+                            if let Ok(cfg) = st.service.set_mode(&target_mode).await {
+                                sync_tray_menu(&st, &cfg).await;
                             }
-                            sync_tray_menu(&st, &cfg).await;
                             let _ = handle.emit("tray-state-updated", ());
                         });
                     }
@@ -1720,7 +1086,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let st = handle.state::<AppState>();
                             let (enable, cfg) = {
-                                let mut g = st.config.lock().await;
+                                let mut g = st.service.config.lock().await;
                                 let next = !g.settings.system_proxy;
                                 g.settings.system_proxy = next;
                                 let _ = store::save_config(&g);
@@ -1731,14 +1097,16 @@ pub fn run() {
                                 cfg.settings.mixed_port,
                                 &cfg.settings.bypass_domains,
                             ) {
-                                st.core
+                                st.service
+                                    .core
                                     .push_log("error", format!("托盘切换系统代理失败: {}", err))
                                     .await;
-                                let mut g = st.config.lock().await;
-                                g.settings.system_proxy = !enable;
-                                let _ = store::save_config(&g);
-                                let rollback = g.clone();
-                                drop(g);
+                                let rollback = {
+                                    let mut g = st.service.config.lock().await;
+                                    g.settings.system_proxy = !enable;
+                                    let _ = store::save_config(&g);
+                                    g.clone()
+                                };
                                 sync_tray_menu(&st, &rollback).await;
                             } else {
                                 sync_tray_menu(&st, &cfg).await;
@@ -1750,7 +1118,7 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = handle.state::<AppState>();
-                            let target = !st.config.lock().await.settings.enable_tun;
+                            let target = !st.service.config.lock().await.settings.enable_tun;
                             if target {
                                 if let Some(bin) = MihomoManager::find_binary() {
                                     let perm = sysproxy::check_tun_permission(Some(&bin));
@@ -1769,7 +1137,7 @@ pub fn run() {
                                             })
                                             .await;
                                             if !matches!(granted, Ok(Ok(()))) {
-                                                let cur = st.config.lock().await.clone();
+                                                let cur = st.service.config_clone().await;
                                                 sync_tray_menu(&st, &cur).await;
                                                 let _ = handle.emit("tray-state-updated", ());
                                                 return;
@@ -1779,24 +1147,25 @@ pub fn run() {
                                 }
                             }
                             let cfg = {
-                                let mut g = st.config.lock().await;
+                                let mut g = st.service.config.lock().await;
                                 g.settings.enable_tun = target;
                                 let _ = store::save_config(&g);
                                 g.clone()
                             };
-                            let (running, _) = st.core.is_running().await;
+                            let (running, _) = st.service.core.is_running().await;
                             if running {
-                                if let Err(err) = st.core.restart(&cfg).await {
-                                    st.core
+                                if let Err(err) = st.service.core.restart(&cfg).await {
+                                    st.service
+                                        .core
                                         .push_log("error", format!("托盘切换 TUN 失败，已回滚: {}", err))
                                         .await;
                                     let rollback = {
-                                        let mut g = st.config.lock().await;
+                                        let mut g = st.service.config.lock().await;
                                         g.settings.enable_tun = !target;
                                         let _ = store::save_config(&g);
                                         g.clone()
                                     };
-                                    let _ = st.core.start(&rollback).await;
+                                    let _ = st.service.core.start(&rollback).await;
                                     sync_tray_menu(&st, &rollback).await;
                                     let _ = handle.emit("tray-state-updated", ());
                                     return;
@@ -1812,25 +1181,7 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = handle.state::<AppState>();
-                            let cfg = st.config.lock().await.clone();
-                            if !cfg.settings.use_client_rules {
-                                if let Some(sid) = cfg
-                                    .settings
-                                    .active_single_sub_id
-                                    .clone()
-                                    .or_else(|| {
-                                        cfg.subscriptions
-                                            .iter()
-                                            .find(|s| s.enabled)
-                                            .map(|s| s.id.clone())
-                                    })
-                                    .or_else(|| cfg.subscriptions.first().map(|s| s.id.clone()))
-                                {
-                                    let _ = refresh_single_http_sub_inner(&st, &sid).await;
-                                }
-                            } else {
-                                let _ = st.core.refresh_providers(&cfg).await;
-                            }
+                            let _ = st.service.refresh_providers().await;
                             let _ = handle.emit("tray-state-updated", ());
                         });
                     }
@@ -1838,8 +1189,8 @@ pub fn run() {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = handle.state::<AppState>();
-                            let cfg = st.config.lock().await.clone();
-                            let _ = st.core.restart(&cfg).await;
+                            let cfg = st.service.config_clone().await;
+                            let _ = st.service.core.restart(&cfg).await;
                             let _ = handle.emit("tray-state-updated", ());
                         });
                     }
@@ -1852,7 +1203,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let st = handle.state::<AppState>();
                             st.skip_exit_cleanup.store(true, Ordering::SeqCst);
-                            let cfg = st.config.lock().await.clone();
+                            let cfg = st.service.config_clone().await;
                             if cfg.settings.system_proxy {
                                 let _ = sysproxy::apply_system_proxy(
                                     false,
@@ -1860,7 +1211,7 @@ pub fn run() {
                                     &[],
                                 );
                             }
-                            let _ = st.core.stop().await;
+                            let _ = st.service.core.stop().await;
                             handle.exit(0);
                         });
                     }
@@ -1898,8 +1249,6 @@ pub fn run() {
                     sync_tray_menu(&st, &init_cfg_for_tray).await;
                 }
 
-                // Always auto-start Mihomo core on launch; if TUN permission was lost (e.g. after reboot
-                // or binary upgrade), gracefully fall back to enable_tun=false instead of failing startup.
                 let mut boot_cfg = init_cfg_for_tray;
                 if boot_cfg.settings.enable_tun {
                     let bin = MihomoManager::find_binary();
@@ -1973,6 +1322,8 @@ pub fn run() {
             apply_builtin_ruleset,
             get_rule_providers,
             update_rule_provider,
+            query_ruleset_entries,
+            search_all_rulesets,
             delete_proxy_group,
             save_rule,
             toggle_rule,
@@ -1983,6 +1334,7 @@ pub fn run() {
             test_proxy_delay,
             get_traffic,
             get_connections,
+            get_system_processes,
             close_connection,
             close_all_connections,
             get_logs,
@@ -1999,8 +1351,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Mihomo Desktop application");
 
-    let cleanup_core = app.state::<AppState>().core.clone();
-    let cleanup_cfg = app.state::<AppState>().config.clone();
+    let cleanup_core = app.state::<AppState>().service.core.clone();
+    let cleanup_cfg = app.state::<AppState>().service.config.clone();
     let cleanup_skip = app.state::<AppState>().skip_exit_cleanup.clone();
 
     app.run(move |app_handle, event| {

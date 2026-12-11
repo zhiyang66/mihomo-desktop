@@ -1,26 +1,30 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
+  Check,
   Cpu,
-  Gauge,
   LogOut,
   Minus,
-  Moon,
+  Palette,
   Router,
   Search,
   Square,
-  Sun,
   X,
 } from "lucide-react";
+import { formatCoreVersion, formatMemory } from "../lib/format";
+import { getThemeOption, THEME_OPTIONS } from "../lib/themes";
 import type { NavTab, RuntimeMode, ThemeMode } from "../types";
 import type { DesktopPlatform } from "./Sidebar";
 
+export { formatCoreVersion };
+
 const SEARCH_PLACEHOLDERS: Record<NavTab, string> = {
-  home: "搜索常用节点...",
-  proxies: "搜索代理分组或节点...",
-  health: "搜索节点、地区或协议...",
+  home: "搜索快捷节点...",
+  proxies: "搜索策略组、节点、地区或协议...",
   subscriptions: "搜索订阅名称或链接...",
   connections: "搜索主机、进程、规则或节点...",
-  rules: "搜索规则类型、域名或备注...",
+  devices: "搜索设备备注、主机名或 IP...",
+  rules: "搜索规则说明、域名或进程...",
   settings: "",
 };
 
@@ -33,11 +37,8 @@ interface TitlebarProps {
   memoryBytes: number;
   searchQuery: string;
   onSearchChange: (q: string) => void;
-  testingDelay: boolean;
-  canDelayTest: boolean;
-  onRunDelayTest: () => void;
   theme: ThemeMode;
-  onToggleTheme: () => void;
+  onSelectTheme: (theme: ThemeMode) => void;
   platform: DesktopPlatform;
   runtimeMode?: RuntimeMode;
   authRequired?: boolean;
@@ -46,17 +47,6 @@ interface TitlebarProps {
   onToggleMaximize: () => void;
   onClose: () => void;
   onStartDrag: (e: React.MouseEvent) => void;
-}
-
-function formatMem(bytes: number): string {
-  if (!bytes || bytes <= 0) return "—";
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export function formatCoreVersion(raw?: string | null): string {
-  if (!raw || !raw.trim()) return "未运行";
-  const cleaned = raw.trim().replace(/^meta\s+/i, "");
-  return cleaned.startsWith("v") || cleaned.startsWith("V") ? cleaned : `v${cleaned}`;
 }
 
 export function Titlebar({
@@ -68,11 +58,8 @@ export function Titlebar({
   memoryBytes,
   searchQuery,
   onSearchChange,
-  testingDelay,
-  canDelayTest,
-  onRunDelayTest,
   theme,
-  onToggleTheme,
+  onSelectTheme,
   platform,
   runtimeMode = "desktop",
   authRequired = false,
@@ -82,10 +69,16 @@ export function Titlebar({
   onClose,
   onStartDrag,
 }: TitlebarProps) {
-  const showDelayBtn = activeTab === "home" || activeTab === "proxies";
   const showSearch = activeTab !== "settings";
   const [bootTimedOut, setBootTimedOut] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [themeMenuPos, setThemeMenuPos] = useState<{ top: number; left: number }>({
+    top: 52,
+    left: 0,
+  });
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const themeBtnRef = useRef<HTMLButtonElement>(null);
+  const themePopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (running || !hasBinary || lastError) {
@@ -110,8 +103,12 @@ export function Titlebar({
     if (!showSearch) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
-        // Never hijack Ctrl+K while a modal dialog is open or user is typing in another editor/input
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "k"
+      ) {
         if (document.querySelector('[aria-modal="true"]')) return;
         const active = document.activeElement as HTMLElement | null;
         if (
@@ -132,8 +129,92 @@ export function Titlebar({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showSearch]);
 
+  // Focus active theme item on open + dismiss on outside click, Escape, or window resize
+  useEffect(() => {
+    if (!themeMenuOpen) return;
+    const focusTimer = window.setTimeout(() => {
+      const pop = themePopoverRef.current;
+      if (!pop) return;
+      const target =
+        pop.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]') ||
+        pop.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
+      target?.focus();
+    }, 0);
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        themePopoverRef.current?.contains(target) ||
+        themeBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setThemeMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setThemeMenuOpen(false);
+        themeBtnRef.current?.focus();
+      }
+    };
+    const onResize = () => setThemeMenuOpen(false);
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [themeMenuOpen]);
+
+  const handleThemePopoverKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const items = Array.from(
+      themePopoverRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitemradio"]'
+      ) || []
+    );
+    if (items.length === 0) return;
+    const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next = -1;
+    if (e.key === "ArrowRight") next = (cur + 1 + items.length) % items.length;
+    else if (e.key === "ArrowLeft") next = (cur - 1 + items.length) % items.length;
+    else if (e.key === "ArrowDown") next = (cur + 2) % items.length;
+    else if (e.key === "ArrowUp") next = (cur - 2 + items.length) % items.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = items.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      items[next]?.focus();
+    }
+  };
+
+  const toggleThemeMenu = () => {
+    if (themeMenuOpen) {
+      setThemeMenuOpen(false);
+      return;
+    }
+    const rect = themeBtnRef.current?.getBoundingClientRect();
+    if (rect) {
+      const popWidth = 316;
+      const left = Math.max(
+        12,
+        Math.min(window.innerWidth - popWidth - 12, rect.right - popWidth)
+      );
+      setThemeMenuPos({ top: rect.bottom + 8, left });
+    }
+    setThemeMenuOpen(true);
+  };
+
+  const activeThemeMeta = getThemeOption(theme);
+
   return (
-    <header className="topbar" onMouseDown={onStartDrag}>
+    <>
+      <header className="topbar" onMouseDown={onStartDrag}>
       <div className="topbar-left">
         <div
           style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}
@@ -154,7 +235,7 @@ export function Titlebar({
         <span className="topbar-ver">内核 {formatCoreVersion(version)}</span>
         <span className="topbar-ram-pill">
           <Cpu size={13} />
-          <span>RAM {formatMem(memoryBytes)}</span>
+          <span>RAM {formatMemory(memoryBytes)}</span>
         </span>
         {runtimeMode === "openwrt" && (
           <span className="topbar-openwrt-pill" title="运行在 OpenWrt 路由器 Web 管理模式">
@@ -208,37 +289,17 @@ export function Titlebar({
           </label>
         )}
 
-        {showDelayBtn && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!running || !canDelayTest || testingDelay}
-            onClick={onRunDelayTest}
-            title={
-              !running
-                ? "内核尚未就绪"
-                : !canDelayTest
-                  ? "请先导入并启用订阅"
-                  : "测试主策略组全部节点延迟"
-            }
-          >
-            <Gauge
-              size={15}
-              className={testingDelay ? "is-spinning" : ""}
-              style={{ color: "var(--primary)" }}
-            />
-            <span>延迟测试</span>
-          </button>
-        )}
-
         <button
+          ref={themeBtnRef}
           type="button"
-          className="win-btn"
-          onClick={onToggleTheme}
-          title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-          aria-label="切换主题"
+          className={`win-btn ${themeMenuOpen ? "active" : ""}`}
+          onClick={toggleThemeMenu}
+          title={`切换外观主题（当前：${activeThemeMeta.label}）`}
+          aria-label="切换外观主题"
+          aria-expanded={themeMenuOpen}
+          aria-haspopup="menu"
         >
-          {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+          <Palette size={15} />
         </button>
 
         {runtimeMode === "openwrt" && authRequired && onLogout && (
@@ -285,6 +346,66 @@ export function Titlebar({
           </div>
         )}
       </div>
-    </header>
+      </header>
+
+      {themeMenuOpen &&
+        createPortal(
+          <div
+            ref={themePopoverRef}
+            className="theme-picker-popover"
+            role="menu"
+            aria-label="选择外观主题"
+            style={{ top: themeMenuPos.top, left: themeMenuPos.left }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onKeyDown={handleThemePopoverKeyDown}
+          >
+            <div className="theme-picker-head">
+              <span className="theme-picker-title">外观主题</span>
+              <span className="theme-picker-sub">浅色 · 深色 · 极简底纹</span>
+            </div>
+            <div className="theme-picker-grid">
+              {THEME_OPTIONS.map((opt) => {
+                const active = opt.id === theme;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    className={`theme-option-card ${active ? "active" : ""}`}
+                    onClick={() => {
+                      onSelectTheme(opt.id);
+                      setThemeMenuOpen(false);
+                      themeBtnRef.current?.focus();
+                    }}
+                  >
+                    <span
+                      className="theme-option-swatch"
+                      style={{
+                        background: opt.swatchImage
+                          ? `url(${opt.swatchImage}) center / cover no-repeat, ${opt.swatchBg}`
+                          : opt.swatchBg,
+                      }}
+                      aria-hidden="true"
+                    >
+                      <span
+                        className="theme-option-dot"
+                        style={{ background: opt.swatchAccent }}
+                      />
+                    </span>
+                    <span className="theme-option-meta">
+                      <span className="theme-option-name">{opt.label}</span>
+                      <span className="theme-option-desc">{opt.desc}</span>
+                    </span>
+                    {active && <Check size={13} className="theme-option-check" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
   );
 }

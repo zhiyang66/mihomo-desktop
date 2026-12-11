@@ -15,10 +15,21 @@ import {
   detectNodeGeoRegion,
   getGeoRegionByWorldId,
   projectLonLat,
-  stripNodeSubPrefix,
   WORLD_COUNTRY_NAME_ZH,
   type GeoRegionSpec,
 } from "../lib/geoNodes";
+import {
+  clusterLatencyTier,
+  delayBadgeClass,
+  getNodeHealthStatus,
+  getNodeSourceKey,
+  getNodeSourceLabel,
+  isPhysicalNode,
+  splitNodePrefix,
+  tierColor,
+  type LatencyTier,
+  type NodeHealthStatus,
+} from "../lib/proxyNodes";
 import { SelectMenu, type SelectOption } from "./SelectMenu";
 import type { ProxiesOverview, ProxyNodeItem, Subscription } from "../types";
 
@@ -30,7 +41,7 @@ interface WorldCountryFeature {
 
 const WORLD_COUNTRIES = worldData.countries as WorldCountryFeature[];
 
-type HealthStatus = "healthy" | "unhealthy" | "untested";
+type HealthStatus = NodeHealthStatus;
 type StatusFilter = "all" | HealthStatus;
 type SortMode = "delay" | "status" | "region" | "name";
 
@@ -54,7 +65,7 @@ interface RegionCluster {
   untested: number;
   avgDelay: number | null;
   minDelay: number | null;
-  tier: "fast" | "good" | "slow" | "bad" | "untested";
+  tier: LatencyTier;
 }
 
 interface NodeHealthViewProps {
@@ -67,81 +78,7 @@ interface NodeHealthViewProps {
   onTestAllHealth: (targetNames?: string[]) => void;
   onTestSingle: (name: string) => void;
   onGoSubscriptions: () => void;
-}
-
-const META_NODE_TYPES = new Set([
-  "selector",
-  "urltest",
-  "fallback",
-  "loadbalance",
-  "relay",
-  "direct",
-  "reject",
-  "rejectdrop",
-  "pass",
-  "passrule",
-  "compatible",
-]);
-
-function isPhysicalNode(n: ProxyNodeItem): boolean {
-  const upper = n.name.toUpperCase();
-  if (
-    upper === "DIRECT" ||
-    upper === "REJECT" ||
-    upper === "REJECT-DROP" ||
-    upper === "PASS" ||
-    upper === "COMPATIBLE"
-  ) {
-    return false;
-  }
-  return !META_NODE_TYPES.has(n.nodeType.toLowerCase());
-}
-
-function getNodeStatus(node: ProxyNodeItem): HealthStatus {
-  if (node.delay && node.delay > 0) return "healthy";
-  if (node.alive === false) return "unhealthy";
-  return "untested";
-}
-
-function latencyTier(
-  avgDelay: number | null,
-  healthy: number,
-  unhealthy: number
-): RegionCluster["tier"] {
-  if (healthy > 0 && avgDelay !== null) {
-    if (avgDelay <= 120) return "fast";
-    if (avgDelay <= 300) return "good";
-    if (avgDelay <= 600) return "slow";
-    return "bad";
-  }
-  if (unhealthy > 0) return "bad";
-  return "untested";
-}
-
-function tierColor(tier: RegionCluster["tier"]): string {
-  switch (tier) {
-    case "fast":
-      return "#10b981";
-    case "good":
-      return "#3b82f6";
-    case "slow":
-      return "#f59e0b";
-    case "bad":
-      return "#ef4444";
-    default:
-      return "#94a3b8";
-  }
-}
-
-function nodeDelayBadgeClass(status: HealthStatus, delay: number | null): string {
-  if (status === "healthy" && delay !== null) {
-    if (delay <= 120) return "badge badge-success";
-    if (delay <= 300) return "badge badge-primary";
-    if (delay <= 600) return "badge badge-warning";
-    return "badge badge-error";
-  }
-  if (status === "unhealthy") return "badge badge-error";
-  return "badge badge-neutral";
+  embedded?: boolean;
 }
 
 // Precompute Natural Earth graticule paths (every 30 deg lat & 60 deg lon)
@@ -176,6 +113,7 @@ export function NodeHealthView({
   onTestAllHealth,
   onTestSingle,
   onGoSubscriptions,
+  embedded = false,
 }: NodeHealthViewProps) {
   const [subFilter, setSubFilter] = useState<string>("__all__");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -205,14 +143,10 @@ export function NodeHealthView({
       }
     }
     return Array.from(map.values()).map((node) => {
-      const parsed = stripNodeSubPrefix(node.name);
-      const subKey = node.subscriptionId
-        ? `sub:${node.subscriptionId}`
-        : parsed.source
-          ? `src:${parsed.source}`
-          : null;
-      const subLabel = node.subscriptionName || parsed.source || null;
-      const status = getNodeStatus(node);
+      const parsed = splitNodePrefix(node.name);
+      const subKey = getNodeSourceKey(node);
+      const subLabel = getNodeSourceLabel(node);
+      const status = getNodeHealthStatus(node);
       return {
         node,
         label: parsed.label,
@@ -269,12 +203,26 @@ export function NodeHealthView({
     });
   }, [allNodes, activeSubFilter, statusFilter, searchQuery]);
 
-  // Summary KPI stats across subscription-filtered scope
+  // Summary KPI & sub-tab stats across subscription + search filtered scope (always matches rendered list)
   const summary = useMemo(() => {
-    const scope =
-      activeSubFilter === "__all__"
-        ? allNodes
-        : allNodes.filter((n) => n.subKey === activeSubFilter);
+    const q = searchQuery.trim().toLowerCase();
+    const scope = allNodes.filter((item) => {
+      if (activeSubFilter !== "__all__" && item.subKey !== activeSubFilter) return false;
+      if (q) {
+        const hay = [
+          item.node.name,
+          item.node.nodeType,
+          item.subLabel || "",
+          item.region?.nameZh || "",
+          item.region?.nameEn || "",
+          item.region?.code || "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
     let healthy = 0;
     let unhealthy = 0;
     let untested = 0;
@@ -296,7 +244,7 @@ export function NodeHealthView({
       untested,
       avgDelay: healthy > 0 ? Math.round(delaySum / healthy) : null,
     };
-  }, [allNodes, activeSubFilter]);
+  }, [allNodes, activeSubFilter, searchQuery]);
 
   // Aggregate nodes into geographic country/region radar clusters
   const { clusters, clusterByWorldId, clusterByCode } = useMemo(() => {
@@ -355,7 +303,7 @@ export function NodeHealthView({
           untested: g.untested,
           avgDelay,
           minDelay,
-          tier: latencyTier(avgDelay, g.healthy, g.unhealthy),
+          tier: clusterLatencyTier(avgDelay, g.healthy, g.unhealthy),
         };
       })
       .sort((a, b) => b.total - a.total);
@@ -434,13 +382,15 @@ export function NodeHealthView({
       : `检测当前筛选 (${displayedNodes.length})`
     : "重新检测全部";
 
-  return (
-    <div className="workspace-inner">
+  const content = (
+    <>
       {/* Section 1: Header & Full Health Check Trigger */}
       <section aria-label="节点健康概览" className="card health-header-bar">
         <div className="health-header-left">
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h1 className="health-page-title">节点健康度</h1>
+            <h2 className={embedded ? "section-title" : "health-page-title"}>
+              全球节点健康度
+            </h2>
             {summary.total > 0 && (
               <div className="health-kpi-pills">
                 <span className="badge badge-neutral mono">总计 {summary.total}</span>
@@ -947,7 +897,7 @@ export function NodeHealthView({
 
                       <div className="health-node-right">
                         <span
-                          className={`${nodeDelayBadgeClass(item.status, item.delay)} mono`}
+                          className={`${delayBadgeClass(item.delay, item.status !== "unhealthy")} mono`}
                         >
                           {isTesting
                             ? "检测中"
@@ -979,6 +929,8 @@ export function NodeHealthView({
           </section>
         </>
       )}
-    </div>
+    </>
   );
+
+  return embedded ? content : <div className="workspace-inner">{content}</div>;
 }

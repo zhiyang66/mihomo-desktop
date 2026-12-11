@@ -521,9 +521,11 @@ pub async fn download_app_update(
     let trimmed = download_url.trim();
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| anyhow!("无效的下载地址"))?;
-    let expected_prefix = format!("/{}/releases/", APP_REPO);
+    let allowed_repos = [APP_REPO, "zhiyang66/mihomo-desktop"];
     let host_ok = parsed.scheme() == "https" && parsed.host_str() == Some("github.com");
-    let path_ok = parsed.path().starts_with(&expected_prefix)
+    let path_ok = allowed_repos
+        .iter()
+        .any(|repo| parsed.path().starts_with(&format!("/{}/releases/", repo)))
         && !parsed.path_segments().map(|mut segs| segs.any(|s| s == "..")).unwrap_or(true);
     if !host_ok || !path_ok {
         return Err(anyhow!("仅允许从官方 GitHub Releases 仓库下载安装包"));

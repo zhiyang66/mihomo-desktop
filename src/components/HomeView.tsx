@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowRight,
   Check,
   Copy,
   Loader2,
@@ -10,7 +11,13 @@ import {
   SignalLow,
   SignalMedium,
 } from "lucide-react";
-import { SelectMenu, type SelectOption } from "./SelectMenu";
+import { formatAxisRate, formatBytes, formatRate } from "../lib/format";
+import {
+  delayBadgeClass,
+  delayToLatencyTier,
+  isPhysicalNode,
+  splitNodePrefix,
+} from "../lib/proxyNodes";
 import type {
   AppSettings,
   ConnectionsSnapshot,
@@ -52,91 +59,7 @@ interface HomeViewProps {
   onGoTab: (tab: "subscriptions" | "proxies" | "connections") => void;
 }
 
-const REGIONS = ["全部", "香港", "台湾", "新加坡", "日本", "美国"] as const;
-
-function matchRegion(name: string, region: string): boolean {
-  if (region === "全部") return true;
-  const u = name.toUpperCase();
-  switch (region) {
-    case "香港":
-      return name.includes("香港") || /(?:^|[^A-Z])HK(?:\d|-|\b)|🇭🇰/.test(u);
-    case "台湾":
-      return (
-        name.includes("台湾") ||
-        name.includes("台北") ||
-        name.includes("新北") ||
-        /(?:^|[^A-Z])TW(?:\d|-|\b)|🇹🇼/.test(u)
-      );
-    case "新加坡":
-      return name.includes("新加坡") || name.includes("狮城") || /(?:^|[^A-Z])SG(?:\d|-|\b)|🇸🇬/.test(u);
-    case "日本":
-      return (
-        name.includes("日本") ||
-        name.includes("东京") ||
-        name.includes("大阪") ||
-        /(?:^|[^A-Z])JP(?:\d|-|\b)|🇯🇵/.test(u)
-      );
-    case "美国":
-      return (
-        name.includes("美国") ||
-        name.includes("洛杉矶") ||
-        name.includes("硅谷") ||
-        name.includes("圣何塞") ||
-        /(?:^|[^A-Z])US(?:\d|-|\b)|🇺🇸/.test(u)
-      );
-    default:
-      return true;
-  }
-}
-
-function formatRate(bps: number): string {
-  if (bps < 1024) return `${bps} B/s`;
-  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
-  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
-}
-
-function formatAxisRate(bps: number): string {
-  if (bps === 0) return "0 KB/s";
-  if (bps < 1024 * 1024) return `${Math.round(bps / 1024)} KB/s`;
-  const mb = bps / (1024 * 1024);
-  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB/s`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function splitNodePrefix(raw: string): { source?: string; label: string } {
-  const m = raw.match(/^\[([^\]]+)\]\s*(.+)$/);
-  if (m) return { source: m[1], label: m[2] };
-  return { label: raw };
-}
-
-function getNodeSourceKey(node: ProxyNodeItem): string | null {
-  if (node.subscriptionId) return `sub:${node.subscriptionId}`;
-  const parsed = splitNodePrefix(node.name);
-  if (parsed.source) return `src:${parsed.source}`;
-  return null;
-}
-
-function getNodeSourceLabel(node: ProxyNodeItem): string | null {
-  if (node.subscriptionName) return node.subscriptionName;
-  const parsed = splitNodePrefix(node.name);
-  return parsed.source || null;
-}
-
-function delayBadgeClass(delay?: number | null, alive = true): string {
-  if (delay && delay > 0) {
-    if (delay < 100) return "badge badge-success";
-    if (delay < 260) return "badge badge-warning";
-    return "badge badge-error";
-  }
-  if (!alive) return "badge badge-error";
-  return "badge badge-neutral";
-}
+const MAX_QUICK_NODES = 8;
 
 function buildSvgCurve(
   values: number[],
@@ -196,8 +119,6 @@ export function HomeView({
   onCopyProxyCmd,
   onGoTab,
 }: HomeViewProps) {
-  const [region, setRegion] = useState<string>("全部");
-  const [subFilter, setSubFilter] = useState<string>("__all__");
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const enabledSubs = subscriptions.filter((s) => s.enabled);
@@ -224,7 +145,10 @@ export function HomeView({
     const seen = new Set<string>();
     while (cur && !seen.has(cur)) {
       seen.add(cur);
-      const next = gmap.get(cur)?.resolvedNow || gmap.get(cur)?.now || nmap.get(cur)?.resolvedNode;
+      const next =
+        gmap.get(cur)?.resolvedNow ||
+        gmap.get(cur)?.now ||
+        nmap.get(cur)?.resolvedNode;
       if (!next || next === cur) break;
       cur = next;
     }
@@ -245,74 +169,43 @@ export function HomeView({
   const udpCount = Math.max(0, connections.connections.length - tcpCount);
   const enabledRulesCount = rules.filter((r) => r.enabled).length;
 
-  const { subOptions, showSubFilter, activeSubFilter } = useMemo(() => {
-    if (!hasSubscriptions || !mainGroup) {
-      return { subOptions: [] as SelectOption[], showSubFilter: false, activeSubFilter: "__all__" };
-    }
-    const sourceMap = new Map<string, { label: string; count: number }>();
-    let builtinCount = 0;
-    for (const n of mainGroup.nodes) {
-      const skey = getNodeSourceKey(n);
-      const slabel = getNodeSourceLabel(n);
-      if (skey && slabel) {
-        const cur = sourceMap.get(skey);
-        if (cur) cur.count += 1;
-        else sourceMap.set(skey, { label: slabel, count: 1 });
-      } else {
-        builtinCount += 1;
-      }
-    }
-    const opts: SelectOption[] = [
-      { value: "__all__", label: `全部订阅 (${mainGroup.nodes.length})` },
-      ...Array.from(sourceMap.entries()).map(([k, v]) => ({
-        value: k,
-        label: `${v.label} (${v.count})`,
-      })),
-    ];
-    if (sourceMap.size >= 1 && builtinCount > 0) {
-      opts.push({ value: "__builtin__", label: `策略与直连 (${builtinCount})` });
-    }
-    const active = opts.some((o) => o.value === subFilter) ? subFilter : "__all__";
-    return {
-      subOptions: opts,
-      showSubFilter: sourceMap.size >= 2,
-      activeSubFilter: active,
-    };
-  }, [hasSubscriptions, mainGroup, subFilter]);
-
-  const subFilteredCount = useMemo(() => {
-    if (!hasSubscriptions || !mainGroup) return 0;
-    if (activeSubFilter === "__all__") return mainGroup.nodes.length;
-    return mainGroup.nodes.filter((n) => {
-      const skey = getNodeSourceKey(n);
-      return activeSubFilter === "__builtin__" ? skey === null : skey === activeSubFilter;
-    }).length;
-  }, [hasSubscriptions, mainGroup, activeSubFilter]);
-
+  // Compact Quick-Switch nodes: at most 8 high-priority/low-latency cards from main outbound group
   const quickNodes = useMemo(() => {
     if (!hasSubscriptions || !mainGroup) return [];
     const q = searchQuery.trim().toLowerCase();
-    return mainGroup.nodes.filter((n) => {
-      if (activeSubFilter !== "__all__") {
-        const skey = getNodeSourceKey(n);
-        if (activeSubFilter === "__builtin__") {
-          if (skey !== null) return false;
-        } else if (skey !== activeSubFilter) {
-          return false;
-        }
+    const candidates = q
+      ? mainGroup.nodes.filter(
+          (n) =>
+            n.name.toLowerCase().includes(q) ||
+            n.nodeType.toLowerCase().includes(q) ||
+            (n.subscriptionName || "").toLowerCase().includes(q)
+        )
+      : mainGroup.nodes;
+
+    const scored = [...candidates].sort((a, b) => {
+      const aSel = a.name === mainGroup.now ? 0 : 1;
+      const bSel = b.name === mainGroup.now ? 0 : 1;
+      if (aSel !== bSel) return aSel - bSel;
+
+      const aPhys = isPhysicalNode(a) ? 0 : 1;
+      const bPhys = isPhysicalNode(b) ? 0 : 1;
+      const aHasDelay = Boolean(a.delay && a.delay > 0);
+      const bHasDelay = Boolean(b.delay && b.delay > 0);
+
+      // Rank tested low-latency physical nodes right after the selected item
+      if (aHasDelay && bHasDelay && aPhys === bPhys) {
+        return (a.delay as number) - (b.delay as number);
       }
-      if (!matchRegion(n.name, region)) return false;
-      if (
-        q &&
-        !n.name.toLowerCase().includes(q) &&
-        !n.nodeType.toLowerCase().includes(q) &&
-        !(n.subscriptionName || "").toLowerCase().includes(q)
-      ) {
-        return false;
+      if (aPhys === 0 && aHasDelay !== bHasDelay && bPhys === 0) {
+        return aHasDelay ? -1 : 1;
       }
-      return true;
+      if (aPhys !== bPhys) return aPhys - bPhys;
+      if (a.alive !== b.alive) return a.alive ? -1 : 1;
+      return 0;
     });
-  }, [hasSubscriptions, mainGroup, region, activeSubFilter, searchQuery]);
+
+    return scored.slice(0, MAX_QUICK_NODES);
+  }, [hasSubscriptions, mainGroup, searchQuery]);
 
   const mainGroupProgress = mainGroup ? groupTestProgress[mainGroup.name] : undefined;
 
@@ -322,7 +215,6 @@ export function HomeView({
       ? Math.round((connections.downloadTotal / totalTraffic) * 100)
       : 0;
 
-  // Dynamic nice Y-axis scale (5 intervals: 0 .. niceMax)
   const peakDown = Math.max(...downHistory, traffic.down, 0);
   const peakAll = Math.max(peakDown, ...upHistory, traffic.up, 1024 * 50);
   const niceMax = useMemo(() => {
@@ -349,7 +241,7 @@ export function HomeView({
 
   return (
     <div className="workspace-inner">
-      {/* Section 1: Quick Control Bar (Stitch 01_home exact) */}
+      {/* Section 1: Quick Control Bar */}
       <section aria-label="快捷控制栏" className="card home-toolbar">
         <div className="home-toolbar-left">
           <div role="tablist" aria-label="代理模式" className="seg-tabs">
@@ -423,7 +315,7 @@ export function HomeView({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
-            borderColor: "rgba(37, 99, 235, 0.3)",
+            borderColor: "var(--primary-border)",
             background: "var(--primary-tint)",
           }}
         >
@@ -496,7 +388,7 @@ export function HomeView({
         </section>
       )}
 
-      {/* Section 2: 4-Column KPI Summary Row (Stitch 01_home exact) */}
+      {/* Section 2: 4-Column KPI Summary Row */}
       <section aria-label="核心状态概览" className="kpi-grid">
         <article
           className="card kpi-card clickable"
@@ -523,11 +415,7 @@ export function HomeView({
                 </div>
                 <div className="kpi-sub" title={resolved.name}>
                   {hasSubscriptions
-                    ? [
-                        resolved.nodeType,
-                        parsed.source,
-                        mainGroup?.name || "Proxy",
-                      ]
+                    ? [resolved.nodeType, parsed.source, mainGroup?.name || "Proxy"]
                         .filter(Boolean)
                         .join(" · ")
                     : "点击前往「订阅」页导入"}
@@ -567,9 +455,7 @@ export function HomeView({
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
               <span className="kpi-value-lg mono">{formatBytes(totalTraffic)}</span>
-              <span className="kpi-sub mono">
-                · {proxies.totalNodes} 节点
-              </span>
+              <span className="kpi-sub mono">· {proxies.totalNodes} 节点</span>
             </div>
             <div className="progress-track">
               <div
@@ -617,8 +503,12 @@ export function HomeView({
         </article>
       </section>
 
-      {/* Section 3: Full-Width Real-Time Traffic Speed Chart (Stitch 01_home exact) */}
-      <section aria-label="实时流量速率曲线" className="card card-pad" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {/* Section 3: Full-Width Real-Time Traffic Speed Chart */}
+      <section
+        aria-label="实时流量速率曲线"
+        className="card card-pad"
+        style={{ display: "flex", flexDirection: "column", gap: 12 }}
+      >
         <div className="section-head-row">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <h2 className="section-title">实时流量速率</h2>
@@ -666,7 +556,6 @@ export function HomeView({
               </linearGradient>
             </defs>
 
-            {/* Horizontal gridlines */}
             <g stroke="var(--border)" strokeWidth="1" strokeDasharray="3 3">
               {yTicks.slice(0, 5).map((t) => (
                 <line key={t.y} x1="68" y1={t.y} x2="990" y2={t.y} />
@@ -674,7 +563,6 @@ export function HomeView({
             </g>
             <line x1="68" y1="190" x2="990" y2="190" stroke="var(--border)" strokeWidth="1" />
 
-            {/* Vertical subtle gridlines */}
             <g stroke="var(--surface-container)" strokeWidth="1">
               <line x1="298" y1="20" x2="298" y2="190" />
               <line x1="529" y1="20" x2="529" y2="190" />
@@ -682,7 +570,6 @@ export function HomeView({
               <line x1="990" y1="20" x2="990" y2="190" />
             </g>
 
-            {/* Y-axis labels */}
             <g fill="var(--text-sub)" fontFamily="var(--font-mono)" fontSize="11">
               {yTicks.map((t) => (
                 <text key={t.y} x="60" y={t.y + 4} textAnchor="end">
@@ -691,7 +578,6 @@ export function HomeView({
               ))}
             </g>
 
-            {/* X-axis labels */}
             <g fill="var(--text-sub)" fontFamily="var(--font-mono)" fontSize="11">
               <text x="68" y="210" textAnchor="start">
                 60s
@@ -704,7 +590,6 @@ export function HomeView({
               </text>
             </g>
 
-            {/* Download curve */}
             <path d={downCurve.area} fill="url(#downloadGrad)" />
             <path
               d={downCurve.line}
@@ -714,7 +599,6 @@ export function HomeView({
               strokeLinecap="round"
             />
 
-            {/* Upload curve */}
             <path d={upCurve.area} fill="url(#uploadGrad)" />
             <path
               d={upCurve.line}
@@ -727,12 +611,16 @@ export function HomeView({
         </div>
       </section>
 
-      {/* Section 4: Full-Width Quick Node Switcher (4-column grid, Stitch 01_home exact) */}
-      <section aria-label="常用代理节点" className="card card-pad" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {/* Section 4: Slim Quick Node Switcher (max 8 nodes + link to Proxies) */}
+      <section
+        aria-label="快捷切点"
+        className="card card-pad"
+        style={{ display: "flex", flexDirection: "column", gap: 12 }}
+      >
         <div className="section-head-row">
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <h2 className="section-title">常用代理节点</h2>
+              <h2 className="section-title">快捷切点</h2>
               {mainGroupProgress && (
                 <span className="badge badge-primary mono">
                   <Loader2 size={11} className="is-spinning" />
@@ -742,7 +630,7 @@ export function HomeView({
             </div>
             <p className="section-sub">
               {hasSubscriptions && mainGroup
-                ? `策略组：${mainGroup.name} (${mainGroup.groupType})`
+                ? `当前主策略组：${mainGroup.name} · 展示前 ${quickNodes.length} 个精选低延迟节点`
                 : core.running
                   ? "当前未导入或未启用任何订阅，所有流量默认直连"
                   : "正在启动 Mihomo 内核..."}
@@ -750,34 +638,14 @@ export function HomeView({
           </div>
 
           {hasSubscriptions && (
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
-              <div role="tablist" aria-label="节点地区筛选" className="seg-tabs">
-                {REGIONS.map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    role="tab"
-                    aria-selected={region === r}
-                    className={`seg-btn compact ${region === r ? "active-white" : ""}`}
-                    onClick={() => setRegion(r)}
-                  >
-                    {r}
-                    {r === "全部" ? ` (${subFilteredCount})` : ""}
-                  </button>
-                ))}
-              </div>
-              {showSubFilter && (
-                <div style={{ minWidth: 164, maxWidth: 224 }}>
-                  <SelectMenu
-                    compact
-                    ariaLabel="首页订阅筛选"
-                    value={activeSubFilter}
-                    options={subOptions}
-                    onChange={setSubFilter}
-                  />
-                </div>
-              )}
-            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onGoTab("proxies")}
+            >
+              <span>管理全部节点</span>
+              <ArrowRight size={13} />
+            </button>
           )}
         </div>
 
@@ -790,7 +658,7 @@ export function HomeView({
               暂未导入订阅配置
             </div>
             <div style={{ fontSize: 13 }}>
-              导入远程订阅链接或本地 YAML 配置文件后，此处将自动展示策略组与节点列表
+              导入远程订阅链接或本地 YAML 配置文件后，此处将自动展示主策略组的快捷切点
             </div>
             <button
               type="button"
@@ -803,15 +671,16 @@ export function HomeView({
           </div>
         ) : quickNodes.length === 0 ? (
           <div className="empty-state-box" style={{ padding: "24px 16px" }}>
-            <div style={{ fontSize: 13 }}>当前地区或搜索条件下没有匹配节点</div>
+            <div style={{ fontSize: 13 }}>当前搜索条件下没有匹配的快捷节点</div>
           </div>
         ) : (
-          <div className="node-grid-4 home-node-scroll">
+          <div className="node-grid-4">
             {quickNodes.map((node) => {
               const selected = mainGroup?.now === node.name;
               const canSelect = mainGroup?.groupType === "Selector";
               const isTesting = testingNodes.has(node.name);
               const d = node.delay;
+              const tier = delayToLatencyTier(d, node.alive);
               const parsed = splitNodePrefix(node.name);
               const sourceLabel = node.subscriptionName || parsed.source;
               const nodeTooltip = [
@@ -843,9 +712,7 @@ export function HomeView({
                   title={nodeTooltip}
                 >
                   <header className="node-card-head">
-                    <span className="node-card-name">
-                      {parsed.label}
-                    </span>
+                    <span className="node-card-name">{parsed.label}</span>
                     {isTesting ? (
                       <span className="badge badge-testing mono" aria-label="测速中">
                         <Loader2 size={11} className="is-spinning" />
@@ -883,15 +750,21 @@ export function HomeView({
                         : node.nodeType}
                     </span>
                     {isTesting ? (
-                      <Loader2 size={13} className="is-spinning" style={{ color: "var(--primary)", flexShrink: 0 }} />
-                    ) : !d || d <= 0 ? (
-                      <SignalLow size={15} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
-                    ) : d < 100 ? (
+                      <Loader2
+                        size={13}
+                        className="is-spinning"
+                        style={{ color: "var(--primary)", flexShrink: 0 }}
+                      />
+                    ) : tier === "fast" ? (
                       <SignalHigh size={15} style={{ color: "var(--success)", flexShrink: 0 }} />
-                    ) : d < 260 ? (
+                    ) : tier === "good" ? (
+                      <SignalHigh size={15} style={{ color: "var(--primary)", flexShrink: 0 }} />
+                    ) : tier === "slow" ? (
                       <SignalMedium size={15} style={{ color: "var(--warning)", flexShrink: 0 }} />
-                    ) : (
+                    ) : tier === "bad" ? (
                       <SignalLow size={15} style={{ color: "var(--error)", flexShrink: 0 }} />
+                    ) : (
+                      <SignalLow size={15} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                     )}
                   </div>
                 </button>

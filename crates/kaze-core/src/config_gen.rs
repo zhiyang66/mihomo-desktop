@@ -8,14 +8,35 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-const EXCLUDE_INFO_REGEX: &str =
+pub(crate) const EXCLUDE_INFO_REGEX: &str =
     "(?i)traffic|expire|到期|剩余|剩余流量|已用流量|总流量|流量剩余|流量重置|流量[:：]|官网|重置|过期|套餐|更新订阅|订阅地址|电报群|交流群|通知群|官方群|群组|通知|维护|失联|网址|邀请";
 
-struct BuiltinRuleSetSpec {
-    name: &'static str,
-    behavior: &'static str,
-    url: &'static str,
-    embedded: &'static [u8],
+pub(crate) fn compute_provider_prefix(
+    sub: &crate::models::Subscription,
+    enabled_count: usize,
+) -> String {
+    if !sub.prefix.is_empty() {
+        sub.prefix.clone()
+    } else if enabled_count > 1 {
+        format!("[{}] ", sub.name)
+    } else {
+        String::new()
+    }
+}
+
+pub struct BuiltinRuleSetSpec {
+    pub name: &'static str,
+    pub behavior: &'static str,
+    pub url: &'static str,
+    pub embedded: &'static [u8],
+}
+
+pub fn all_builtin_ruleset_specs() -> &'static [BuiltinRuleSetSpec] {
+    BUILTIN_RULE_SETS
+}
+
+pub fn builtin_ruleset_spec(name: &str) -> Option<&'static BuiltinRuleSetSpec> {
+    BUILTIN_RULE_SETS.iter().find(|s| s.name == name)
 }
 
 const BUILTIN_RULE_SETS: &[BuiltinRuleSetSpec] = &[
@@ -250,7 +271,171 @@ fn cached_providers_match_filter(
     false
 }
 
-fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
+fn strip_bracket_prefix(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let tail = rest[end + 1..].trim_start();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail)
+    }
+}
+
+/// Builds an exact anchored regex `^(?:...|...)$` matching user-pinned node names across
+/// `proxy-providers`, with prefix-shift resilience when switching between 1 and N subscriptions.
+fn build_explicit_nodes_filter(
+    selected_nodes: &[String],
+    runtime_dir: &Path,
+    provider_ids: &[String],
+    provider_prefixes: &[(String, String)],
+) -> String {
+    let prefix_map: std::collections::HashMap<&str, &str> = provider_prefixes
+        .iter()
+        .map(|(id, pref)| (id.as_str(), pref.as_str()))
+        .collect();
+
+    let mut current_full_names: HashSet<String> = HashSet::new();
+    let mut raw_to_full_names: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for pid in provider_ids {
+        let pref = prefix_map.get(pid.as_str()).copied().unwrap_or("");
+        let p = runtime_dir.join("providers").join(format!("{}.yaml", pid));
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(Value::Mapping(map)) = serde_yaml::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(Value::Sequence(proxies)) = map.get(&y_str("proxies")) else {
+            continue;
+        };
+        for item in proxies {
+            let Some(name) = item
+                .as_mapping()
+                .and_then(|m| m.get(&y_str("name")))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let full = format!("{}{}", pref, name);
+            current_full_names.insert(full.clone());
+            raw_to_full_names
+                .entry(name.to_string())
+                .or_default()
+                .push(full);
+        }
+    }
+
+    let mut patterns: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_exact = |name: &str| {
+        if seen.insert(name.to_string()) {
+            patterns.push(regex::escape(name));
+        }
+    };
+
+    for raw_sel in selected_nodes {
+        let sel = raw_sel.trim();
+        if sel.is_empty() {
+            continue;
+        }
+        push_exact(sel);
+
+        // Prefix-shift resilience if exact name isn't in current cached full names
+        if !current_full_names.is_empty() && !current_full_names.contains(sel) {
+            // Case A: selected while multiple subs were active ("[Sub] Node"), now single sub without prefix
+            if provider_ids.len() == 1 {
+                if let Some(base) = strip_bracket_prefix(sel) {
+                    if current_full_names.contains(base) {
+                        push_exact(base);
+                    }
+                }
+            }
+            // Case B: selected while 1 sub was active ("Node"), now additional-prefix was added ("[Sub] Node")
+            if let Some(fulls) = raw_to_full_names.get(sel) {
+                for full in fulls {
+                    push_exact(full);
+                }
+            }
+        }
+    }
+
+    format!("^(?:{})$", patterns.join("|"))
+}
+
+const LAN_LOCAL_DIRECT_RULES: &[&str] = &[
+    "DOMAIN-SUFFIX,local,DIRECT",
+    "DOMAIN-SUFFIX,lan,DIRECT",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+    "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+];
+
+fn push_unique_rule(rules: &mut Vec<Value>, seen: &mut HashSet<String>, line: &str) {
+    let norm = normalize_rule_line(line);
+    if seen.insert(norm) {
+        rules.push(y_str(line));
+    }
+}
+
+/// Emits highest-priority LAN device policy rules (`SRC-IP-CIDR`) right after LAN-to-LAN
+/// direct protection so devices with Forced Proxy / Reject can still reach the router, NAS,
+/// printers, and local subnets while overriding all normal domain/builtin/subscription rules.
+fn emit_device_policy_rules(
+    cfg: &AppConfig,
+    valid_group_names: &HashSet<String>,
+    fallback_proxy_target: Option<&str>,
+    rules: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+) {
+    let mut resolved: Vec<String> = Vec::new();
+    for dp in cfg.device_policies.iter().filter(|d| d.enabled) {
+        let action = dp.action.trim();
+        if action.is_empty() || action.eq_ignore_ascii_case("FOLLOW") {
+            continue;
+        }
+        let Some(cidr) = crate::models::normalize_ip_cidr(&dp.ip) else {
+            continue;
+        };
+        let target = if action == "DIRECT" || action == "REJECT" {
+            action
+        } else if valid_group_names.contains(action) {
+            action
+        } else if let Some(fb) = fallback_proxy_target {
+            fb
+        } else {
+            continue;
+        };
+        resolved.push(format!("SRC-IP-CIDR,{},{}", cidr, target));
+    }
+
+    if resolved.is_empty() {
+        return;
+    }
+
+    // Protect LAN-to-LAN / router / NAS access BEFORE per-device overrides
+    for lan in LAN_LOCAL_DIRECT_RULES {
+        push_unique_rule(rules, seen, lan);
+    }
+    for line in resolved {
+        push_unique_rule(rules, seen, &line);
+    }
+}
+
+fn is_openwrt_mode() -> bool {
+    std::env::var("KAZE_OPENWRT_MODE")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn build_base_settings(root: &mut Mapping, cfg: &AppConfig, openwrt_mode: bool) {
     let s = &cfg.settings;
     insert(root, "mixed-port", y_u64(s.mixed_port as u64));
     insert(root, "allow-lan", y_bool(s.allow_lan));
@@ -262,9 +447,16 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     insert(root, "mode", y_str(&s.mode));
     insert(root, "log-level", y_str(&s.log_level));
     insert(root, "ipv6", y_bool(s.ipv6));
-    insert(root, "unified-delay", y_bool(true));
-    insert(root, "tcp-concurrent", y_bool(true));
-    insert(root, "find-process-mode", y_str("strict"));
+    insert(root, "unified-delay", y_bool(s.unified_delay));
+    insert(root, "tcp-concurrent", y_bool(s.tcp_concurrent));
+    // Desktop enables `always` so Mihomo reports real process name/path on every connection
+    // (`strict` skips process lookup unless a PROCESS-* rule exists);
+    // routers forward LAN client traffic where local /proc process lookup wastes CPU.
+    insert(
+        root,
+        "find-process-mode",
+        y_str(if openwrt_mode { "off" } else { "always" }),
+    );
     insert(
         root,
         "external-controller",
@@ -301,6 +493,12 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
         y_str("lens.l.google.com"),
         y_str("proxy.golang.org"),
     ];
+    for extra in &s.fake_ip_filter_extra {
+        let p = extra.trim();
+        if !p.is_empty() && !p.contains('\n') && !p.contains('\r') {
+            fake_ip_filter.push(y_str(p));
+        }
+    }
     for r in cfg.rules.iter().filter(|r| r.enabled && r.action == "DIRECT") {
         let p = r.payload.trim();
         if p.is_empty() {
@@ -315,15 +513,26 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
 
     let mut dns = Mapping::new();
     insert(&mut dns, "enable", y_bool(true));
-    if let Ok(dns_listen) = std::env::var("KAZE_DNS_LISTEN") {
-        let trimmed = dns_listen.trim();
-        if !trimmed.is_empty() {
-            insert(&mut dns, "listen", y_str(trimmed));
-        }
+    let explicit_dns_listen = std::env::var("KAZE_DNS_LISTEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(dns_listen) = explicit_dns_listen {
+        insert(&mut dns, "listen", y_str(&dns_listen));
+    } else if openwrt_mode {
+        // Dual-stack IPv4+IPv6 DNS listener on OpenWrt routers for fw4 port-53 hijack
+        insert(&mut dns, "listen", y_str(":1053"));
     }
     insert(&mut dns, "ipv6", y_bool(s.ipv6));
     insert(&mut dns, "use-hosts", y_bool(true));
     insert(&mut dns, "use-system-hosts", y_bool(true));
+    if openwrt_mode {
+        // Keep local router/DHCP hostnames (*.lan / *.local) resolving via OpenWrt dnsmasq
+        let mut policy = Mapping::new();
+        insert(&mut policy, "+.lan", y_str("127.0.0.1:53"));
+        insert(&mut policy, "+.local", y_str("127.0.0.1:53"));
+        insert(&mut dns, "nameserver-policy", Value::Mapping(policy));
+    }
     insert(
         &mut dns,
         "enhanced-mode",
@@ -391,6 +600,26 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     insert(&mut tun, "device", y_str("kaze-tun"));
     insert(&mut tun, "auto-route", y_bool(true));
     insert(&mut tun, "auto-detect-interface", y_bool(true));
+    if openwrt_mode {
+        // Keep strict-route disabled & exclude LAN/RFC1918/multicast CIDRs so router management,
+        // LAN-to-LAN traffic, and single-arm side-router topologies stay reachable while Fake-IP
+        // (198.18.0.0/16) and public internet traffic route cleanly into kaze-tun.
+        insert(&mut tun, "strict-route", y_bool(false));
+        insert(
+            &mut tun,
+            "route-exclude-address",
+            y_seq(vec![
+                y_str("192.168.0.0/16"),
+                y_str("10.0.0.0/8"),
+                y_str("172.16.0.0/12"),
+                y_str("169.254.0.0/16"),
+                y_str("224.0.0.0/4"),
+                y_str("255.255.255.255/32"),
+                y_str("fc00::/7"),
+                y_str("fe80::/10"),
+            ]),
+        );
+    }
     insert(
         &mut tun,
         "dns-hijack",
@@ -415,7 +644,7 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
     insert(&mut sniff, "TLS", Value::Mapping(sniff_tls));
     insert(&mut sniff, "QUIC", Value::Mapping(sniff_quic));
     let mut sniffer = Mapping::new();
-    insert(&mut sniffer, "enable", y_bool(true));
+    insert(&mut sniffer, "enable", y_bool(s.enable_sniffer));
     insert(&mut sniffer, "sniff", Value::Mapping(sniff));
     insert(
         &mut sniffer,
@@ -426,6 +655,14 @@ fn build_base_settings(root: &mut Mapping, cfg: &AppConfig) {
 }
 
 pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<String> {
+    generate_mihomo_yaml_with_mode(cfg, runtime_dir, is_openwrt_mode())
+}
+
+fn generate_mihomo_yaml_with_mode(
+    cfg: &AppConfig,
+    runtime_dir: &Path,
+    openwrt_mode: bool,
+) -> Result<String> {
     store::ensure_dirs()?;
 
     // Mode B: Single-subscription exclusive mode (keep active subscription's own groups & rules)
@@ -461,7 +698,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
                             ] {
                                 sub_map.remove(&y_str(conflict_key));
                             }
-                            build_base_settings(&mut sub_map, cfg);
+                            build_base_settings(&mut sub_map, cfg, openwrt_mode);
 
                             // Preserve user's custom (non-builtin) rules at the top of single-sub rules
                             // when targeting DIRECT, REJECT, or a valid group present in this subscription.
@@ -487,6 +724,32 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
 
                             let mut custom_prefix: Vec<Value> = Vec::new();
                             let mut seen_prefix: HashSet<String> = HashSet::new();
+
+                            let single_fallback_group: Option<String> = sub_map
+                                .get(&y_str("proxy-groups"))
+                                .and_then(|v| v.as_sequence())
+                                .and_then(|seq| {
+                                    seq.iter().find_map(|g| {
+                                        let m = g.as_mapping()?;
+                                        let name = m.get(&y_str("name"))?.as_str()?;
+                                        if name != "DIRECT" && name != "REJECT" && name != "广告拦截" {
+                                            Some(name.to_string())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+
+                            // ① Highest priority: LAN Device Policies (after LAN-local direct guard)
+                            emit_device_policy_rules(
+                                cfg,
+                                &sub_group_names,
+                                single_fallback_group.as_deref(),
+                                &mut custom_prefix,
+                                &mut seen_prefix,
+                            );
+
+                            // ② Second priority: User's manual (non-builtin) rules
                             for r in cfg
                                 .rules
                                 .iter()
@@ -518,10 +781,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
                                 } else {
                                     format!("{},{},{}", r.rule_type, payload, action)
                                 };
-                                let norm = normalize_rule_line(&line);
-                                if seen_prefix.insert(norm) {
-                                    custom_prefix.push(y_str(&line));
-                                }
+                                push_unique_rule(&mut custom_prefix, &mut seen_prefix, &line);
                             }
 
                             if !custom_prefix.is_empty() {
@@ -554,7 +814,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
     // Mode A: Client unified rules & multi-subscription merge mode
     let s = &cfg.settings;
     let mut root = Mapping::new();
-    build_base_settings(&mut root, cfg);
+    build_base_settings(&mut root, cfg, openwrt_mode);
 
     let enabled_subs: Vec<_> = if s.use_client_rules {
         cfg.subscriptions
@@ -576,6 +836,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
     let mut primary_ids: Vec<String> = Vec::new();
     let mut backup_ids: Vec<String> = Vec::new();
     let mut all_ids: Vec<String> = Vec::new();
+    let mut provider_prefixes: Vec<(String, String)> = Vec::new();
 
     for sub in &enabled_subs {
         let mut p = Mapping::new();
@@ -599,13 +860,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             insert(&mut p, "header", Value::Mapping(header));
         }
 
-        let prefix = if !sub.prefix.is_empty() {
-            sub.prefix.clone()
-        } else if enabled_subs.len() > 1 {
-            format!("[{}] ", sub.name)
-        } else {
-            String::new()
-        };
+        let prefix = compute_provider_prefix(sub, enabled_subs.len());
 
         if !prefix.is_empty() {
             let mut ov = Mapping::new();
@@ -623,6 +878,7 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
         insert(&mut providers, &sub.id, Value::Mapping(p));
 
         all_ids.push(sub.id.clone());
+        provider_prefixes.push((sub.id.clone(), prefix));
         if sub.role == "backup" {
             backup_ids.push(sub.id.clone());
         } else {
@@ -746,7 +1002,31 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
             let selected_providers: Vec<Value> =
                 selected_provider_ids.iter().map(|i| y_str(i)).collect();
 
-            if gtype == "fallback" && has_both_roles && cg.subscription_ids.is_empty() && cg.filter.trim().is_empty() {
+            let explicit_nodes: Vec<String> = cg
+                .selected_nodes
+                .iter()
+                .map(|n| n.trim())
+                .filter(|n| !n.is_empty())
+                .map(|n| n.to_string())
+                .collect();
+            let has_explicit_nodes = !explicit_nodes.is_empty();
+
+            if has_explicit_nodes {
+                // Explicit node selection mode: pin group strictly to user-picked nodes
+                // without injecting meta groups or EXCLUDE_INFO_REGEX.
+                let exact_filter = build_explicit_nodes_filter(
+                    &explicit_nodes,
+                    runtime_dir,
+                    &selected_provider_ids,
+                    &provider_prefixes,
+                );
+                insert(&mut g, "use", y_seq(selected_providers));
+                insert(&mut g, "filter", y_str(&exact_filter));
+            } else if gtype == "fallback"
+                && has_both_roles
+                && cg.subscription_ids.is_empty()
+                && cg.filter.trim().is_empty()
+            {
                 // Multi-subscription failover: primary pool first, backup pool second
                 insert(
                     &mut g,
@@ -863,7 +1143,33 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
 
     let mut rule_providers = Mapping::new();
     let mut rules: Vec<Value> = Vec::new();
-    for r in cfg.rules.iter().filter(|r| r.enabled) {
+    let mut seen_rules: HashSet<String> = HashSet::new();
+
+    // ① Highest priority: LAN Device Policies (after LAN-local direct guard)
+    emit_device_policy_rules(
+        cfg,
+        &valid_group_names,
+        if all_ids.is_empty() {
+            None
+        } else {
+            Some(default_proxy_target)
+        },
+        &mut rules,
+        &mut seen_rules,
+    );
+
+    // ② Manual rules ALWAYS precede ③ Builtin scene rules so user overrides reliably win
+    let ordered_rules = cfg
+        .rules
+        .iter()
+        .filter(|r| r.enabled && !r.id.starts_with("builtin-"))
+        .chain(
+            cfg.rules
+                .iter()
+                .filter(|r| r.enabled && r.id.starts_with("builtin-")),
+        );
+
+    for r in ordered_rules {
         let payload = r.payload.trim();
         if payload.is_empty() {
             continue;
@@ -913,27 +1219,19 @@ pub fn generate_mihomo_yaml(cfg: &AppConfig, runtime_dir: &Path) -> Result<Strin
         } else {
             format!("{},{},{}", r.rule_type, payload, target)
         };
-        rules.push(y_str(&line));
+        push_unique_rule(&mut rules, &mut seen_rules, &line);
     }
 
     if !rule_providers.is_empty() {
         insert(&mut root, "rule-providers", Value::Mapping(rule_providers));
     }
 
-    for lan in [
-        "DOMAIN-SUFFIX,local,DIRECT",
-        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-        "IP-CIDR6,::1/128,DIRECT,no-resolve",
-        "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
-    ] {
-        rules.push(y_str(lan));
+    for lan in LAN_LOCAL_DIRECT_RULES {
+        push_unique_rule(&mut rules, &mut seen_rules, lan);
     }
 
     if has_geoip {
-        rules.push(y_str("GEOIP,CN,DIRECT"));
+        push_unique_rule(&mut rules, &mut seen_rules, "GEOIP,CN,DIRECT");
     }
 
     rules.push(y_str(&format!("MATCH,{}", default_proxy_target)));
@@ -1253,6 +1551,10 @@ rules:
         );
         assert!(multi_out.contains("use-hosts: true"));
         assert!(multi_out.contains("proxy-server-nameserver:"));
+        assert!(
+            multi_out.contains("find-process-mode: always"),
+            "Desktop mode must set find-process-mode: always so connections show real process names"
+        );
 
         // 3. When subscription has ONLY HK nodes (0 matching AI 服务 filter), helper must be skipped
         //    so AI 服务 never falls into COMPATIBLE (DIRECT).
@@ -1287,6 +1589,342 @@ rules:
             check_multi.status.success(),
             "multi-sub mihomo -t failed:\n{}",
             String::from_utf8_lossy(&check_multi.stdout)
+        );
+    }
+
+    #[test]
+    fn openwrt_tun_config_passes_real_mihomo_validation() {
+        let tmp = std::env::temp_dir().join(format!("kaze-owrt-cfg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("providers")).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.settings.allow_lan = true;
+        cfg.settings.enable_tun = true;
+        cfg.settings.tun_stack = "mixed".to_string();
+        cfg.subscriptions = vec![];
+        cfg.proxy_groups = vec![];
+
+        let yaml = generate_mihomo_yaml_with_mode(&cfg, &tmp, true).unwrap();
+        assert!(yaml.contains("find-process-mode: 'off'") || yaml.contains("find-process-mode: off"));
+        assert!(yaml.contains("listen: ':1053'") || yaml.contains("listen: :1053"));
+        assert!(yaml.contains("nameserver-policy:"));
+        assert!(yaml.contains("strict-route: false"));
+        assert!(yaml.contains("route-exclude-address:"));
+        assert!(yaml.contains("192.168.0.0/16"));
+
+        let cfg_path = tmp.join("openwrt.yaml");
+        fs::write(&cfg_path, &yaml).unwrap();
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src-tauri/binaries")
+            .join(crate::mihomo::MihomoManager::target_sidecar_name());
+        let check = Command::new(&bin)
+            .args(["-t", "-d"])
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&cfg_path)
+            .output()
+            .expect("failed to execute mihomo -t");
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            check.status.success(),
+            "openwrt mihomo -t failed:\n{}\n{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    #[test]
+    fn device_policies_and_manual_rules_ordering_passes_real_mihomo_validation() {
+        use crate::models::{CustomRule, DevicePolicy};
+
+        let tmp = std::env::temp_dir().join(format!("kaze-devpol-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("providers")).unwrap();
+
+        let sub_yaml = r#"proxies:
+  - name: "US-01"
+    type: ss
+    server: 127.0.0.1
+    port: 10001
+    cipher: aes-128-gcm
+    password: pass
+proxy-groups:
+  - name: "SubProxy"
+    type: select
+    proxies:
+      - "US-01"
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,example.com,SubProxy
+  - MATCH,SubProxy
+"#;
+        let tmp_cached = tmp.join("providers/sub-devtest.yaml");
+        fs::write(&tmp_cached, sub_yaml).unwrap();
+        let cached = store::provider_file_path("sub-devtest");
+        let _ = fs::create_dir_all(cached.parent().unwrap());
+        fs::write(&cached, sub_yaml).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.subscriptions.push(Subscription {
+            id: "sub-devtest".into(),
+            name: "DevSub".into(),
+            kind: "file".into(),
+            url: cached.display().to_string(),
+            role: "primary".into(),
+            enabled: true,
+            interval: 3600,
+            prefix: String::new(),
+            updated_at: None,
+            traffic_info: None,
+        });
+        cfg.proxy_groups = crate::models::default_proxy_groups();
+        cfg.device_policies = vec![
+            DevicePolicy {
+                id: "dev-tv".into(),
+                ip: "192.168.1.50".into(),
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                name: "客厅电视".into(),
+                action: "Proxy 节点选择".into(),
+                enabled: true,
+            },
+            DevicePolicy {
+                id: "dev-nas".into(),
+                ip: "192.168.1.60/32".into(),
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                name: "群晖 NAS".into(),
+                action: "DIRECT".into(),
+                enabled: true,
+            },
+            DevicePolicy {
+                id: "dev-v6".into(),
+                ip: "fd00::50".into(),
+                mac: String::new(),
+                name: "IPv6 设备".into(),
+                action: "REJECT".into(),
+                enabled: true,
+            },
+        ];
+        // Put a manual rule AFTER builtin rules in storage to prove config_gen still prioritizes it
+        cfg.rules.push(CustomRule {
+            id: "rule-proc-manual".into(),
+            rule_type: "PROCESS-NAME".into(),
+            payload: "Antigravity".into(),
+            action: "AI 服务".into(),
+            enabled: true,
+            comment: "手动进程规则".into(),
+            no_resolve: false,
+        });
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src-tauri/binaries")
+            .join(crate::mihomo::MihomoManager::target_sidecar_name());
+
+        // 1. Multi-sub mode: LAN-local < Device Policy < Manual Rule < Builtin Rule < MATCH
+        cfg.settings.use_client_rules = true;
+        let multi_yaml = generate_mihomo_yaml_with_mode(&cfg, &tmp, true).unwrap();
+        let pos_lan = multi_yaml.find("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
+        let pos_dev_tv = multi_yaml.find("SRC-IP-CIDR,192.168.1.50/32,Proxy 节点选择").unwrap();
+        let pos_dev_nas = multi_yaml.find("SRC-IP-CIDR,192.168.1.60/32,DIRECT").unwrap();
+        let pos_dev_v6 = multi_yaml.find("SRC-IP-CIDR,fd00::50/128,REJECT").unwrap();
+        let pos_manual = multi_yaml.find("PROCESS-NAME,Antigravity,AI 服务").unwrap();
+        let pos_builtin = multi_yaml.find("RULE-SET,ai-intl,AI 服务").unwrap();
+        let pos_match = multi_yaml.find("MATCH,Proxy 节点选择").unwrap();
+        assert!(pos_lan < pos_dev_tv, "LAN direct must precede device policy");
+        assert!(pos_dev_tv < pos_dev_nas && pos_dev_nas < pos_dev_v6);
+        assert!(pos_dev_v6 < pos_manual, "Device policies must precede manual rules");
+        assert!(pos_manual < pos_builtin, "Manual rules must precede builtin rules");
+        assert!(pos_builtin < pos_match, "Builtin rules must precede MATCH");
+
+        let multi_path = tmp.join("dev-multi.yaml");
+        fs::write(&multi_path, &multi_yaml).unwrap();
+        let check_multi = Command::new(&bin)
+            .args(["-t", "-d"])
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&multi_path)
+            .output()
+            .expect("mihomo -t failed");
+        assert!(
+            check_multi.status.success(),
+            "multi device-policy mihomo -t failed:\n{}\n{}",
+            String::from_utf8_lossy(&check_multi.stdout),
+            String::from_utf8_lossy(&check_multi.stderr)
+        );
+
+        // 2. Single-sub mode: Device policies remap unknown multi-sub group to SubProxy and precede sub rules
+        cfg.settings.use_client_rules = false;
+        cfg.settings.active_single_sub_id = Some("sub-devtest".into());
+        let single_yaml = generate_mihomo_yaml_with_mode(&cfg, &tmp, true).unwrap();
+        let s_lan = single_yaml.find("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
+        let s_tv = single_yaml.find("SRC-IP-CIDR,192.168.1.50/32,SubProxy").unwrap();
+        let s_nas = single_yaml.find("SRC-IP-CIDR,192.168.1.60/32,DIRECT").unwrap();
+        let s_sub = single_yaml.find("DOMAIN-SUFFIX,example.com,SubProxy").unwrap();
+        assert!(s_lan < s_tv && s_tv < s_nas && s_nas < s_sub);
+
+        let single_path = tmp.join("dev-single.yaml");
+        fs::write(&single_path, &single_yaml).unwrap();
+        let check_single = Command::new(&bin)
+            .args(["-t", "-d"])
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&single_path)
+            .output()
+            .expect("mihomo -t failed");
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_file(&cached);
+        assert!(
+            check_single.status.success(),
+            "single device-policy mihomo -t failed:\n{}\n{}",
+            String::from_utf8_lossy(&check_single.stdout),
+            String::from_utf8_lossy(&check_single.stderr)
+        );
+    }
+
+    #[test]
+    fn explicit_selected_nodes_group_passes_real_mihomo_validation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kaze-explicit-nodes-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let prov_dir = tmp.join("providers");
+        fs::create_dir_all(&prov_dir).unwrap();
+        let sub_a = r#"proxies:
+  - name: "🇭🇰 香港 (IEPL) +1.0x"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-256-gcm
+    password: pass
+  - name: "🇯🇵 日本测试专线"
+    type: ss
+    server: 1.1.1.2
+    port: 443
+    cipher: aes-256-gcm
+    password: pass
+"#;
+        let sub_b = r#"proxies:
+  - name: "🇺🇸 美国原生家宽"
+    type: ss
+    server: 1.1.1.3
+    port: 443
+    cipher: aes-256-gcm
+    password: pass
+"#;
+        fs::write(prov_dir.join("sub-exp-a.yaml"), sub_a).unwrap();
+        fs::write(prov_dir.join("sub-exp-b.yaml"), sub_b).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.subscriptions = vec![
+            Subscription {
+                id: "sub-exp-a".into(),
+                name: "主机场".into(),
+                kind: "file".into(),
+                url: "a.yaml".into(),
+                role: "primary".into(),
+                enabled: true,
+                interval: 86400,
+                prefix: String::new(),
+                updated_at: None,
+                traffic_info: None,
+            },
+            Subscription {
+                id: "sub-exp-b".into(),
+                name: "备用机场".into(),
+                kind: "file".into(),
+                url: "b.yaml".into(),
+                role: "backup".into(),
+                enabled: true,
+                interval: 86400,
+                prefix: "[备] ".into(),
+                updated_at: None,
+                traffic_info: None,
+            },
+        ];
+        cfg.proxy_groups.push(crate::models::CustomProxyGroup {
+            id: "grp-pinned-select".into(),
+            name: "我的专线".into(),
+            group_type: "select".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            interval: 300,
+            subscription_ids: vec![],
+            selected_nodes: vec![
+                "[主机场] 🇭🇰 香港 (IEPL) +1.0x".into(),
+                "[备] 🇺🇸 美国原生家宽".into(),
+            ],
+            filter: String::new(),
+            comment: "手动指定两个节点".into(),
+        });
+        cfg.proxy_groups.push(crate::models::CustomProxyGroup {
+            id: "grp-pinned-fallback".into(),
+            name: "指定节点容灾".into(),
+            group_type: "fallback".into(),
+            test_url: "https://www.gstatic.com/generate_204".into(),
+            interval: 180,
+            subscription_ids: vec![],
+            // Unprefixed name should still resolve to `[主机场] 🇯🇵 日本测试专线` via prefix-shift resilience
+            selected_nodes: vec!["🇯🇵 日本测试专线".into(), "已下线的旧节点".into()],
+            filter: String::new(),
+            comment: "测试 fallback + 前缀兼容 + 不存在节点容错".into(),
+        });
+
+        let yaml = generate_mihomo_yaml_with_mode(&cfg, &tmp, false).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let groups = doc
+            .as_mapping()
+            .unwrap()
+            .get(&y_str("proxy-groups"))
+            .unwrap()
+            .as_sequence()
+            .unwrap();
+
+        let pinned_sel = groups
+            .iter()
+            .find(|g| g.get("name").and_then(|v| v.as_str()) == Some("我的专线"))
+            .expect("pinned select group missing");
+        assert!(
+            pinned_sel.get("proxies").is_none(),
+            "explicit select group must not inject DIRECT/meta proxies"
+        );
+        assert!(
+            pinned_sel.get("exclude-filter").is_none(),
+            "explicit node group must not apply EXCLUDE_INFO_REGEX"
+        );
+        let sel_filter = pinned_sel.get("filter").and_then(|v| v.as_str()).unwrap();
+        let sel_re = regex::Regex::new(sel_filter).unwrap();
+        assert!(sel_re.is_match("[主机场] 🇭🇰 香港 (IEPL) +1.0x"));
+        assert!(sel_re.is_match("[备] 🇺🇸 美国原生家宽"));
+        assert!(!sel_re.is_match("[主机场] 🇯🇵 日本测试专线"));
+
+        let pinned_fb = groups
+            .iter()
+            .find(|g| g.get("name").and_then(|v| v.as_str()) == Some("指定节点容灾"))
+            .expect("pinned fallback group missing");
+        assert!(
+            pinned_fb.get("proxies").is_none(),
+            "explicit fallback group must not fall into 主力自动/备用自动"
+        );
+        let fb_filter = pinned_fb.get("filter").and_then(|v| v.as_str()).unwrap();
+        let fb_re = regex::Regex::new(fb_filter).unwrap();
+        assert!(fb_re.is_match("[主机场] 🇯🇵 日本测试专线"));
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src-tauri/binaries")
+            .join(crate::mihomo::MihomoManager::target_sidecar_name());
+        let cfg_path = tmp.join("explicit-nodes.yaml");
+        fs::write(&cfg_path, &yaml).unwrap();
+        let check = Command::new(&bin)
+            .args(["-t", "-d"])
+            .arg(&tmp)
+            .arg("-f")
+            .arg(&cfg_path)
+            .output()
+            .expect("mihomo -t failed");
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            check.status.success(),
+            "explicit selected_nodes mihomo -t failed:\n{}\n{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
         );
     }
 }

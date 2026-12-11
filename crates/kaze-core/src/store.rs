@@ -269,6 +269,7 @@ mod tests {
                     no_resolve: false,
                 },
             ],
+            device_policies: Vec::new(),
         };
 
         assert!(migrate_config_in_place(&mut cfg));

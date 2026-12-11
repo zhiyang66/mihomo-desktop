@@ -43,6 +43,14 @@ pub struct AppSettings {
     pub tun_stack: String,
     #[serde(default = "default_true")]
     pub dns_fake_ip: bool,
+    #[serde(default = "default_true")]
+    pub enable_sniffer: bool,
+    #[serde(default = "default_true")]
+    pub tcp_concurrent: bool,
+    #[serde(default = "default_true")]
+    pub unified_delay: bool,
+    #[serde(default)]
+    pub fake_ip_filter_extra: Vec<String>,
     #[serde(default)]
     pub single_sub_group_orders: HashMap<String, Vec<String>>,
 }
@@ -76,6 +84,10 @@ impl Default for AppSettings {
             log_level: "info".to_string(),
             tun_stack: "mixed".to_string(),
             dns_fake_ip: true,
+            enable_sniffer: true,
+            tcp_concurrent: true,
+            unified_delay: true,
+            fake_ip_filter_extra: Vec::new(),
             single_sub_group_orders: HashMap::new(),
         }
     }
@@ -131,6 +143,8 @@ pub struct CustomProxyGroup {
     #[serde(default)]
     pub subscription_ids: Vec<String>, // empty = all enabled subscriptions
     #[serde(default)]
+    pub selected_nodes: Vec<String>, // non-empty = pin group strictly to these exact node names
+    #[serde(default)]
     pub filter: String,
     #[serde(default)]
     pub comment: String,
@@ -145,6 +159,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: String::new(),
             comment: "主出站总开关，默认走自动测速，也可随时手选具体节点或切自动容灾".to_string(),
         },
@@ -155,6 +170,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: String::new(),
             comment: "合并全部已启用订阅节点池，每 300s 自动优选最低延迟节点".to_string(),
         },
@@ -165,6 +181,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: "(?i)(美国|日本|新加坡|台湾|US|JP|SG|TW|America|Japan|Singapore|Taiwan|AI|GPT|🇺🇸|🇯🇵|🇸🇬|🇹🇼)"
                 .to_string(),
             comment: "Antigravity / ChatGPT / Claude / Gemini / Google 全家桶海外原生线路（已过滤香港及冷门地区）".to_string(),
@@ -176,6 +193,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: "(?i)(香港|台湾|日本|新加坡|美国|HK|TW|JP|SG|US|Hong\\s*Kong|Taiwan|Japan|Singapore|America|流媒体|解锁|家宽|原生|NF|Disney|🇭🇰|🇹🇼|🇯🇵|🇸🇬|🇺🇸)"
                 .to_string(),
             comment: "YouTube / Netflix / Disney+ / TikTok / Spotify 解锁主力地区（港台日新美及原生家宽）".to_string(),
@@ -187,6 +205,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: "(?i)(香港|新加坡|台湾|日本|HK|SG|TW|JP|Hong\\s*Kong|Singapore|Taiwan|Japan|🇭🇰|🇸🇬|🇹🇼|🇯🇵)"
                 .to_string(),
             comment: "Telegram / Discord / X (Twitter) 亚太低延迟线路（仅展示港新台日节点）".to_string(),
@@ -198,6 +217,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: "(?i)(香港|日本|新加坡|美国|HK|JP|SG|US|Hong\\s*Kong|Japan|Singapore|America|🇭🇰|🇯🇵|🇸🇬|🇺🇸)"
                 .to_string(),
             comment: "GitHub / 开源仓库与开发基础设施（仅展示港日新美高速线路）".to_string(),
@@ -209,6 +229,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: "(?i)(香港|台湾|新加坡|日本|HK|TW|SG|JP|Hong\\s*Kong|Taiwan|Singapore|Japan|🇭🇰|🇹🇼|🇸🇬|🇯🇵)"
                 .to_string(),
             comment: "Apple / iCloud / Microsoft / OneDrive 服务（默认直连，代理仅展示亚太近源节点）"
@@ -221,6 +242,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: "(?i)(香港|日本|韩国|新加坡|台湾|HK|JP|KR|SG|TW|Hong\\s*Kong|Japan|Korea|Singapore|Taiwan|🇭🇰|🇯🇵|🇰🇷|🇸🇬|🇹🇼)"
                 .to_string(),
             comment: "Steam 商店与国际游戏服务（仅展示港日韩新台低延迟节点，国内下载 CDN 优先直连）".to_string(),
@@ -232,6 +254,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 300,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: String::new(),
             comment: "默认拦截常见广告与追踪域名，支持一键放行 DIRECT".to_string(),
         },
@@ -242,6 +265,7 @@ pub fn default_proxy_groups() -> Vec<CustomProxyGroup> {
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             interval: 180,
             subscription_ids: Vec::new(),
+            selected_nodes: Vec::new(),
             filter: String::new(),
             comment: "主力机场节点全挂时自动无缝切换至备用订阅".to_string(),
         },
@@ -571,6 +595,103 @@ pub struct CustomRule {
     pub no_resolve: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePolicy {
+    pub id: String,
+    pub ip: String, // single IP (e.g. 192.168.1.50) or CIDR (e.g. 192.168.1.0/24)
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub name: String, // user remark or hostname
+    pub action: String, // "DIRECT" | "REJECT" | "<proxy group>"
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanDeviceItem {
+    pub ip: String,
+    pub mac: String,
+    pub hostname: String,
+    pub remark: String,
+    pub online: bool,
+    pub active_connections: usize,
+    pub download_bytes: u64,
+    pub upload_bytes: u64,
+    pub policy_id: Option<String>,
+    pub action: String, // "FOLLOW" | "DIRECT" | "REJECT" | "<proxy group>"
+    pub enabled: bool,
+    pub manual: bool,
+}
+
+/// Validates an IPv4/IPv6 address or CIDR string and normalizes bare IPs to `/32` or `/128`.
+pub fn normalize_ip_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(',') || trimmed.contains('\n') || trimmed.contains('\r')
+    {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let addr: std::net::IpAddr = ip_part.trim().parse().ok()?;
+        let prefix: u8 = prefix_part.trim().parse().ok()?;
+        let max_prefix = match addr {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        Some(format!("{}/{}", addr, prefix))
+    } else {
+        let addr: std::net::IpAddr = trimmed.parse().ok()?;
+        let prefix = match addr {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        Some(format!("{}/{}", addr, prefix))
+    }
+}
+
+/// Returns true if `ip_str` falls within `cidr_or_ip` (bare IP or CIDR).
+pub fn ip_matches_cidr(ip_str: &str, cidr_or_ip: &str) -> bool {
+    let Ok(target) = ip_str.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Some(norm) = normalize_ip_cidr(cidr_or_ip) else {
+        return false;
+    };
+    let Some((net_part, prefix_part)) = norm.split_once('/') else {
+        return false;
+    };
+    let Ok(net) = net_part.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_part.parse::<u32>() else {
+        return false;
+    };
+    match (target, net) {
+        (std::net::IpAddr::V4(t), std::net::IpAddr::V4(n)) => {
+            if prefix == 0 {
+                true
+            } else {
+                let mask = !0u32 << (32 - prefix);
+                (u32::from(t) & mask) == (u32::from(n) & mask)
+            }
+        }
+        (std::net::IpAddr::V6(t), std::net::IpAddr::V6(n)) => {
+            if prefix == 0 {
+                true
+            } else {
+                let mask = !0u128 << (128 - prefix);
+                (u128::from(t) & mask) == (u128::from(n) & mask)
+            }
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -581,6 +702,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub proxy_groups: Vec<CustomProxyGroup>,
     pub rules: Vec<CustomRule>,
+    #[serde(default)]
+    pub device_policies: Vec<DevicePolicy>,
 }
 
 impl Default for AppConfig {
@@ -591,6 +714,7 @@ impl Default for AppConfig {
             subscriptions: Vec::new(),
             proxy_groups: Vec::new(),
             rules: default_rules(),
+            device_policies: Vec::new(),
         }
     }
 }
@@ -669,6 +793,8 @@ pub struct ProxiesOverview {
     pub providers: HashMap<String, usize>,
     #[serde(default)]
     pub subscription_infos: HashMap<String, SubscriptionTrafficInfo>,
+    #[serde(default)]
+    pub all_nodes: Vec<ProxyNodeItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -684,9 +810,13 @@ pub struct ConnectionItem {
     pub id: String,
     pub host: String,
     pub dst_port: String,
+    #[serde(default)]
+    pub source_ip: String,
     pub network: String,
     pub conn_type: String,
     pub process: String,
+    #[serde(default)]
+    pub process_path: String,
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
@@ -792,4 +922,42 @@ pub struct CoreUpgradeResult {
     pub snapshot: AppStateSnapshot,
     pub new_version: String,
     pub tun_needs_regrant: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAppProcess {
+    pub key: String,
+    pub name: String,
+    pub rule_process_name: String,
+    pub exe_path: String,
+    pub process_count: usize,
+    pub memory_bytes: u64,
+    pub child_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetEntriesPage {
+    pub name: String,
+    pub behavior: String,
+    pub total_count: usize,
+    pub matched_count: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub entries: Vec<String>,
+    pub source: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetGlobalMatch {
+    pub name: String,
+    pub behavior: String,
+    pub total_count: usize,
+    pub matched_count: usize,
+    pub sample_entries: Vec<String>,
+    pub action: Option<String>,
+    pub enabled: bool,
 }

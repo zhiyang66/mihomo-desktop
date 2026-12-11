@@ -9,6 +9,7 @@ import {
   Rss,
   Trash2,
 } from "lucide-react";
+import { formatBytes, formatExpireDetail, maskUrl } from "../lib/format";
 import type { Subscription, SubscriptionTrafficInfo } from "../types";
 
 interface SubscriptionsViewProps {
@@ -31,58 +32,6 @@ interface SubscriptionsViewProps {
   onToggleClientRules?: (enable: boolean) => void;
   onCopyUrl?: (url: string, name: string) => void;
   onGoSettings: () => void;
-}
-
-function maskUrl(raw: string): string {
-  if (!raw) return "";
-  if (!raw.startsWith("http")) return raw;
-  const idx = raw.indexOf("?");
-  if (idx > 0) return `${raw.slice(0, Math.min(idx + 12, raw.length))}••••`;
-  return raw;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes < 1024 * 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
-}
-
-function formatExpireDetail(expireSec: number): {
-  text: string;
-  tone: "normal" | "warn" | "danger";
-} {
-  if (!Number.isFinite(expireSec) || expireSec <= 0) {
-    return { text: "长期有效", tone: "normal" };
-  }
-  // Normalize accidental 13-digit millisecond timestamps cleanly
-  const ms = expireSec > 1e12 ? expireSec : expireSec * 1000;
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) {
-    return { text: "长期有效", tone: "normal" };
-  }
-  const now = new Date();
-  const diffMs = ms - now.getTime();
-  const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  if (diffMs <= 0) {
-    return { text: `已过期 (${dateStr})`, tone: "danger" };
-  }
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay || diffMs < 86_400_000) {
-    return { text: `今日到期 (${dateStr})`, tone: "danger" };
-  }
-  const days = Math.ceil(diffMs / 86_400_000);
-  if (days <= 7) {
-    return { text: `${dateStr} 到期 · 剩 ${days} 天`, tone: "warn" };
-  }
-  return { text: `${dateStr} 到期 · 剩 ${days} 天`, tone: "normal" };
 }
 
 export function SubscriptionsView({
@@ -496,7 +445,7 @@ export function SubscriptionsView({
                               fontWeight: 600,
                               color:
                                 hasQuota && pctTone === "danger"
-                                  ? "var(--error)"
+                                  ? "var(--error-fg)"
                                   : hasQuota && pctTone === "warn"
                                     ? "var(--warning-fg)"
                                     : "var(--primary)",
@@ -592,7 +541,7 @@ export function SubscriptionsView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      style={{ color: "var(--error)" }}
+                      style={{ color: "var(--error-fg)" }}
                       onClick={() => onRequestDelete(sub)}
                     >
                       <Trash2 size={14} />

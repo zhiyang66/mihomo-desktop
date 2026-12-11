@@ -1,12 +1,18 @@
 export type ProxyMode = "rule" | "global" | "direct";
-export type ThemeMode = "light" | "dark";
+export type ThemeMode =
+  | "light"
+  | "dark"
+  | "mist"
+  | "sakura"
+  | "aurora"
+  | "midnight";
 export type RuntimeMode = "desktop" | "openwrt" | "preview";
 export type NavTab =
   | "home"
   | "proxies"
-  | "health"
   | "subscriptions"
   | "connections"
+  | "devices"
   | "rules"
   | "settings";
 
@@ -40,6 +46,10 @@ export interface AppSettings {
   logLevel: "info" | "warning" | "error" | "debug";
   tunStack: "mixed" | "system" | "gvisor";
   dnsFakeIp: boolean;
+  enableSniffer?: boolean;
+  tcpConcurrent?: boolean;
+  unifiedDelay?: boolean;
+  fakeIpFilterExtra?: string[];
   singleSubGroupOrders?: Record<string, string[]>;
 }
 
@@ -63,6 +73,7 @@ export interface CustomProxyGroup {
   testUrl: string;
   interval: number;
   subscriptionIds: string[];
+  selectedNodes?: string[];
   filter: string;
   comment: string;
 }
@@ -77,6 +88,7 @@ export interface CustomRule {
     | "GEOSITE"
     | "GEOIP"
     | "IP-CIDR"
+    | "IP-CIDR6"
     | "PROCESS-NAME";
   payload: string;
   action: string;
@@ -85,11 +97,36 @@ export interface CustomRule {
   noResolve: boolean;
 }
 
+export interface DevicePolicy {
+  id: string;
+  ip: string;
+  mac: string;
+  name: string;
+  action: string; // "FOLLOW" | "DIRECT" | "REJECT" | "<group name>"
+  enabled: boolean;
+}
+
+export interface LanDeviceItem {
+  ip: string;
+  mac: string;
+  hostname: string;
+  remark: string;
+  online: boolean;
+  activeConnections: number;
+  downloadBytes: number;
+  uploadBytes: number;
+  policyId?: string | null;
+  action: string; // "FOLLOW" | "DIRECT" | "REJECT" | "<group name>"
+  enabled: boolean;
+  manual: boolean;
+}
+
 export interface AppConfig {
   settings: AppSettings;
   subscriptions: Subscription[];
   proxyGroups: CustomProxyGroup[];
   rules: CustomRule[];
+  devicePolicies?: DevicePolicy[];
 }
 
 export interface TunPermissionInfo {
@@ -155,6 +192,7 @@ export interface ProxiesOverview {
   totalNodes: number;
   providers: Record<string, number>;
   subscriptionInfos?: Record<string, SubscriptionTrafficInfo>;
+  allNodes?: ProxyNodeItem[];
 }
 
 export interface TrafficSnapshot {
@@ -166,9 +204,11 @@ export interface ConnectionItem {
   id: string;
   host: string;
   dstPort: string;
+  sourceIp?: string;
   network: string;
   connType: string;
   process: string;
+  processPath?: string;
   rule: string;
   rulePayload: string;
   chains: string[];
@@ -254,4 +294,36 @@ export interface CoreUpgradeResult {
   snapshot: AppStateSnapshot;
   newVersion: string;
   tunNeedsRegrant: boolean;
+}
+
+export interface SystemAppProcess {
+  key: string;
+  name: string;
+  ruleProcessName: string;
+  exePath: string;
+  processCount: number;
+  memoryBytes: number;
+  childNames: string[];
+}
+
+export interface RuleSetEntriesPage {
+  name: string;
+  behavior: "domain" | "ipcidr" | string;
+  totalCount: number;
+  matchedCount: number;
+  offset: number;
+  limit: number;
+  entries: string[];
+  source: "runtime" | "embedded" | string;
+  updatedAt?: string | null;
+}
+
+export interface RuleSetGlobalMatch {
+  name: string;
+  behavior: "domain" | "ipcidr" | string;
+  totalCount: number;
+  matchedCount: number;
+  sampleEntries: string[];
+  action?: string | null;
+  enabled: boolean;
 }

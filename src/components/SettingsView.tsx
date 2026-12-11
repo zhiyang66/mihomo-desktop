@@ -1,14 +1,33 @@
 import { useEffect, useState } from "react";
-import { Download, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  FolderOpen,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Terminal,
+  X,
+} from "lucide-react";
+import { normalizeTheme, THEME_OPTIONS } from "../lib/themes";
+import { formatCoreVersion } from "../lib/format";
 import type {
   AppSettings,
   AppUpdateInfo,
   CoreStatus,
   CoreUpdateInfo,
   RuntimeMode,
+  ThemeMode,
 } from "../types";
+import { HelpTip } from "./HelpTip";
 import { SelectMenu } from "./SelectMenu";
-import { formatCoreVersion } from "./Titlebar";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -22,7 +41,9 @@ interface SettingsViewProps {
   checkingCoreUpdate: boolean;
   upgradingCore: boolean;
   onUpdateSettings: (next: AppSettings) => void;
+  onSelectTheme: (theme: ThemeMode) => void;
   onNotifyError: (msg: string) => void;
+  onCopyText?: (text: string, label: string) => void;
   onToggleTun: (enable: boolean) => void;
   onToggleAutostart: (enable: boolean) => void;
   onGrantTun: () => void;
@@ -33,9 +54,26 @@ interface SettingsViewProps {
   onOpenLogs: () => void;
   onOpenConfigDir: () => void;
   onInspectGeneratedYaml: () => void;
+  onGoSubscriptions: () => void;
   onRequestRestartCore: () => void;
   onRequestClearCache: () => void;
 }
+
+const DEFAULT_BYPASS_DOMAINS = [
+  "localhost",
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "*.local",
+];
+
+const TEST_URL_PRESETS = [
+  { label: "Google 204", url: "https://www.gstatic.com/generate_204" },
+  { label: "Cloudflare 204", url: "https://cp.cloudflare.com/generate_204" },
+  { label: "GitHub 204", url: "https://github.com/favicon.ico" },
+  { label: "Apple 连通", url: "http://captive.apple.com/hotspot-detect.html" },
+];
 
 export function SettingsView({
   settings,
@@ -49,7 +87,9 @@ export function SettingsView({
   checkingCoreUpdate,
   upgradingCore,
   onUpdateSettings,
+  onSelectTheme,
   onNotifyError,
+  onCopyText,
   onToggleTun,
   onToggleAutostart,
   onGrantTun,
@@ -60,18 +100,51 @@ export function SettingsView({
   onOpenLogs,
   onOpenConfigDir,
   onInspectGeneratedYaml,
+  onGoSubscriptions,
   onRequestRestartCore,
   onRequestClearCache,
 }: SettingsViewProps) {
+  const isOpenWrt = runtimeMode === "openwrt";
+
   const [mixedPort, setMixedPort] = useState(String(settings.mixedPort));
+  const [controllerPort, setControllerPort] = useState(String(settings.controllerPort));
+  const [testUrlDraft, setTestUrlDraft] = useState(settings.testUrl);
+  const [bypassInput, setBypassInput] = useState("");
+  const [fakeIpInput, setFakeIpInput] = useState("");
+
+  // Section expansion states
+  const [entryExpanded, setEntryExpanded] = useState(true);
+  const [tunChildrenManualOpen, setTunChildrenManualOpen] = useState(false);
+  const [advancedExpanded, setAdvancedExpanded] = useState(false);
+
+  const tunChildrenVisible = settings.enableTun || tunChildrenManualOpen;
 
   useEffect(() => {
     setMixedPort(String(settings.mixedPort));
   }, [settings.mixedPort]);
 
+  useEffect(() => {
+    setControllerPort(String(settings.controllerPort));
+  }, [settings.controllerPort]);
+
+  useEffect(() => {
+    setTestUrlDraft(settings.testUrl);
+  }, [settings.testUrl]);
+
+  useEffect(() => {
+    if (settings.enableTun) {
+      setTunChildrenManualOpen(false);
+    }
+  }, [settings.enableTun]);
+
   const commitMixedPort = () => {
     const num = Number(mixedPort);
     if (Number.isInteger(num) && num >= 1024 && num <= 65535) {
+      if (num === settings.controllerPort) {
+        onNotifyError("混合代理端口不能与外部控制端口冲突");
+        setMixedPort(String(settings.mixedPort));
+        return;
+      }
       if (num !== settings.mixedPort) {
         onUpdateSettings({ ...settings, mixedPort: num });
       }
@@ -81,137 +154,123 @@ export function SettingsView({
     }
   };
 
+  const commitControllerPort = () => {
+    const num = Number(controllerPort);
+    if (Number.isInteger(num) && num >= 1024 && num <= 65535) {
+      if (num === settings.mixedPort) {
+        onNotifyError("外部控制端口不能与混合代理端口冲突");
+        setControllerPort(String(settings.controllerPort));
+        return;
+      }
+      if (num !== settings.controllerPort) {
+        onUpdateSettings({ ...settings, controllerPort: num });
+      }
+    } else {
+      onNotifyError("外部控制端口需为 1024 ~ 65535 之间的整数");
+      setControllerPort(String(settings.controllerPort));
+    }
+  };
+
+  const commitTestUrl = () => {
+    const trimmed = testUrlDraft.trim();
+    if (!trimmed) {
+      setTestUrlDraft(settings.testUrl);
+      return;
+    }
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) {
+      onNotifyError("测速 URL 需以 http:// 或 https:// 开头");
+      setTestUrlDraft(settings.testUrl);
+      return;
+    }
+    if (trimmed !== settings.testUrl) {
+      onUpdateSettings({ ...settings, testUrl: trimmed });
+    }
+  };
+
+  const addBypassItem = () => {
+    const items = bypassInput
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (items.length === 0) return;
+    const next = Array.from(new Set([...settings.bypassDomains, ...items]));
+    setBypassInput("");
+    onUpdateSettings({ ...settings, bypassDomains: next });
+  };
+
+  const removeBypassItem = (item: string) => {
+    onUpdateSettings({
+      ...settings,
+      bypassDomains: settings.bypassDomains.filter((x) => x !== item),
+    });
+  };
+
+  const fakeIpExtras = settings.fakeIpFilterExtra ?? [];
+
+  const addFakeIpExtra = () => {
+    const items = fakeIpInput
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (items.length === 0) return;
+    const next = Array.from(new Set([...fakeIpExtras, ...items]));
+    setFakeIpInput("");
+    onUpdateSettings({ ...settings, fakeIpFilterExtra: next });
+  };
+
+  const removeFakeIpExtra = (item: string) => {
+    onUpdateSettings({
+      ...settings,
+      fakeIpFilterExtra: fakeIpExtras.filter((x) => x !== item),
+    });
+  };
+
+  const enableSniffer = settings.enableSniffer ?? true;
+  const tcpConcurrent = settings.tcpConcurrent ?? true;
+  const unifiedDelay = settings.unifiedDelay ?? true;
+
   return (
     <div className="workspace-inner narrow">
-      {/* Section 0: Client Rules & Multi-Subscription Mode (Stitch 06_settings exact) */}
-      <section aria-label="规则与订阅模式" className="card setting-section">
+      {/* ① 代理与连接行为 */}
+      <section aria-label="代理与连接行为" className="card setting-section">
         <header className="setting-section-head">
-          <h2 className="section-title">规则与多订阅模式</h2>
-        </header>
-        <div
-          className="setting-row align-start"
-          style={{ cursor: "pointer" }}
-          onClick={() =>
-            onUpdateSettings({
-              ...settings,
-              useClientRules: !settings.useClientRules,
-            })
-          }
-        >
-          <div className="setting-info">
-            <div className="setting-title">
-              <span>使用客户端代理规则与分组</span>
-              <span className="badge badge-primary">多订阅自动切换</span>
-            </div>
-            <span className="setting-desc">
-              开启后将统一使用客户端自定义的分组与分流规则，支持同时合并多个订阅节点并自动测速切换有效节点（覆盖订阅自带规则）。
-            </span>
-            <span className="setting-warn-inline">
-              注意：关闭此开关后将沿用单个订阅自带的分组与规则（你在规则页手动添加的自定义规则仍会置顶生效），且无法同时启用多个订阅。
-            </span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.useClientRules}
-            className="switch"
-            style={{ marginTop: 4 }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onUpdateSettings({
-                ...settings,
-                useClientRules: !settings.useClientRules,
-              });
-            }}
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
-      </section>
-
-      {/* Section 1: Core & Port Configuration (Stitch 06_settings exact) */}
-      <section aria-label="核心与端口设置" className="card setting-section">
-        <header className="setting-section-head">
-          <h2 className="section-title">核心与端口设置</h2>
+          <h2 className="section-title">代理与连接行为</h2>
         </header>
 
+        {/* 订阅与规则模式状态摘要（唯一主控开关收敛在「订阅」页） */}
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-title">混合代理端口 (Mixed Port)</div>
-            <div className="setting-desc">
-              同时监听 HTTP 与 SOCKS5 协议的本地代理端口
+            <div className="setting-title">
+              <span>订阅与规则模式</span>
+              <span
+                className={`badge ${settings.useClientRules ? "badge-success" : "badge-neutral"}`}
+              >
+                {settings.useClientRules ? "多合一合并" : "单订阅独占"}
+              </span>
+              <HelpTip
+                title="订阅与规则模式"
+                summary="多合一合并模式会把所有启用的订阅合并进同一节点池，并使用 25 份内置规则集统一分流；单订阅独占模式则沿用单个机场自带的分组与规则。"
+                scenario="该开关统一收纳在「订阅」页顶部，便于切换时直接管理各订阅的启用状态。"
+                recommend="多订阅或开箱即用推荐多合一模式"
+              />
             </div>
-          </div>
-          <input
-            type="number"
-            aria-label="混合代理端口"
-            min={1024}
-            max={65535}
-            className="input mono"
-            style={{ width: 112, textAlign: "right" }}
-            value={mixedPort}
-            onChange={(e) => setMixedPort(e.target.value)}
-            onBlur={commitMixedPort}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.currentTarget.blur();
-              }
-            }}
-          />
-        </div>
-
-        <div
-          className="setting-row"
-          style={{ cursor: "pointer" }}
-          onClick={() =>
-            onUpdateSettings({ ...settings, allowLan: !settings.allowLan })
-          }
-        >
-          <div className="setting-info">
-            <div className="setting-title">允许局域网连接 (Allow LAN)</div>
             <div className="setting-desc">
-              允许同一局域网下的手机或其他设备共享代理
+              {settings.useClientRules
+                ? "当前启用多订阅节点池合并与客户端内置场景分流"
+                : "当前沿用单个订阅自带分组与规则（手动规则仍置顶生效）"}
             </div>
           </div>
           <button
             type="button"
-            role="switch"
-            aria-checked={settings.allowLan}
-            className="switch"
-            onClick={(e) => {
-              e.stopPropagation();
-              onUpdateSettings({ ...settings, allowLan: !settings.allowLan });
-            }}
+            className="btn btn-secondary btn-sm"
+            onClick={onGoSubscriptions}
           >
-            <span className="switch-thumb" />
+            <span>前往订阅页切换</span>
+            <ArrowRight size={13} />
           </button>
         </div>
 
-        <div
-          className="setting-row"
-          style={{ cursor: "pointer" }}
-          onClick={() => onUpdateSettings({ ...settings, ipv6: !settings.ipv6 })}
-        >
-          <div className="setting-info">
-            <div className="setting-title">IPv6 流量支持</div>
-            <div className="setting-desc">
-              开启内核 IPv6 栈与节点 AAAA 解析支持
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.ipv6}
-            className="switch"
-            onClick={(e) => {
-              e.stopPropagation();
-              onUpdateSettings({ ...settings, ipv6: !settings.ipv6 });
-            }}
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
-
+        {/* 策略/规则变更自动断开旧连接 */}
         <div
           className="setting-row"
           style={{ cursor: "pointer" }}
@@ -223,9 +282,17 @@ export function SettingsView({
           }
         >
           <div className="setting-info">
-            <div className="setting-title">策略/规则变更时自动断开旧连接</div>
+            <div className="setting-title">
+              <span>变更策略时自动断开旧连接</span>
+              <HelpTip
+                title="变更策略时自动断开旧连接"
+                summary="切换代理节点或修改规则时，自动断开受影响的旧长连接，让新线路立刻生效。切单个分组时只会精准断开该分组的连接，不打断飞书/SSH/下载等直连。"
+                scenario="解决切换节点后网页、AI 对话（WebSocket/gRPC）仍卡在旧失效节点的问题。"
+                recommend="保持开启"
+              />
+            </div>
             <div className="setting-desc">
-              切换节点时仅精准断开该分组的旧连接（不影响直连与其它分组）；切换代理模式、多合一开关或改规则时清理旧连接，避免长连接停留在旧线路
+              切换分组节点时精准断开对应连接，确保长连接即时切换新线路
             </div>
           </div>
           <button
@@ -245,43 +312,495 @@ export function SettingsView({
           </button>
         </div>
 
-        <div className="setting-row">
-          <div className="setting-info">
-            <div className="setting-title">日志记录级别</div>
-            <div className="setting-desc">
-              控制 Mihomo 内核输出日志的详细程度
+        {/* 本地代理入口（主项 + 缩进子设置组） */}
+        <div className="setting-parent-block">
+          <div
+            className="setting-row clickable-row"
+            onClick={() => setEntryExpanded((v) => !v)}
+          >
+            <div className="setting-info">
+              <div className="setting-title">
+                <span>本地代理入口</span>
+                <span className="badge badge-neutral mono">
+                  {settings.allowLan ? `*:${settings.mixedPort}` : `127.0.0.1:${settings.mixedPort}`}
+                </span>
+                {!isOpenWrt && (
+                  <span className="badge badge-neutral mono">
+                    绕过 {settings.bypassDomains.length} 项
+                  </span>
+                )}
+              </div>
+              <div className="setting-desc">
+                管理 HTTP / SOCKS5 混合监听端口、局域网共享{!isOpenWrt ? "与系统代理绕过名单" : ""}
+              </div>
             </div>
+            <span className="setting-chevron-pill">
+              {entryExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+            </span>
           </div>
-          <div style={{ width: 144 }}>
-            <SelectMenu
-              ariaLabel="日志记录级别"
-              value={settings.logLevel}
-              onChange={(v) =>
-                onUpdateSettings({
-                  ...settings,
-                  logLevel: v as AppSettings["logLevel"],
-                })
-              }
-              options={[
-                { value: "info", label: "Info" },
-                { value: "warning", label: "Warning" },
-                { value: "error", label: "Error" },
-                { value: "debug", label: "Debug" },
-              ]}
-            />
-          </div>
+
+          {entryExpanded && (
+            <div className="setting-children-group">
+              <div className="setting-child-row">
+                <div className="setting-info">
+                  <div className="setting-title">
+                    <span>混合代理端口 (Mixed Port)</span>
+                    <HelpTip
+                      title="混合代理端口"
+                      summary="单个端口同时接收 HTTP 与 SOCKS5 代理请求，终端、浏览器或局域网设备只需记住这一个端口号即可接入。"
+                      scenario="当默认 7897 端口与其他代理软件冲突时修改（范围 1024~65535）。"
+                      recommend="默认 7897"
+                    />
+                  </div>
+                  <div className="setting-desc">单端口同时支持 HTTP 与 SOCKS5 协议</div>
+                </div>
+                <input
+                  type="number"
+                  aria-label="混合代理端口"
+                  min={1024}
+                  max={65535}
+                  className="input mono"
+                  style={{ width: 108, textAlign: "right" }}
+                  value={mixedPort}
+                  onChange={(e) => setMixedPort(e.target.value)}
+                  onBlur={commitMixedPort}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+              </div>
+
+              <div
+                className="setting-child-row"
+                style={{ cursor: "pointer" }}
+                onClick={() =>
+                  onUpdateSettings({ ...settings, allowLan: !settings.allowLan })
+                }
+              >
+                <div className="setting-info">
+                  <div className="setting-title">
+                    <span>允许局域网连接 (Allow LAN)</span>
+                    <HelpTip
+                      title="允许局域网连接"
+                      summary="开启后代理端口会监听在 0.0.0.0（全部网卡），同一 Wi-Fi 下的手机、平板或其他电脑可手动填入本机 IP 与端口共享代理。"
+                      scenario={
+                        isOpenWrt
+                          ? "路由器模式下建议始终开启，方便局域网设备按需手动接入代理端口。"
+                          : "需要给同局域网手机/游戏机共享电脑代理时开启；在公共 Wi-Fi 下建议关闭。"
+                      }
+                      recommend={isOpenWrt ? "路由器保持开启" : "按需开启"}
+                    />
+                  </div>
+                  <div className="setting-desc">
+                    允许同一局域网下的其他设备通过本机 IP:{settings.mixedPort} 接入代理
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.allowLan}
+                  className="switch sm"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateSettings({ ...settings, allowLan: !settings.allowLan });
+                  }}
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
+
+              {!isOpenWrt && (
+                <div className="setting-child-row vertical">
+                  <div className="setting-child-head-line">
+                    <div className="setting-info">
+                      <div className="setting-title">
+                        <span>系统代理绕过列表 (Bypass)</span>
+                        <HelpTip
+                          title="系统代理绕过列表"
+                          summary="列在这里的域名或 IP 网段，在开启「系统代理」时会直接由操作系统直连，不经过 Mio 代理端口。"
+                          scenario="访问公司内网 OA、本地开发服务或路由器后台时，可加入如 *.corp.local 或 10.0.0.0/8。"
+                          recommend="保留默认内网网段，按需追加内网域名"
+                        />
+                      </div>
+                      <div className="setting-desc">
+                        仅在桌面端「系统代理」开启时下发至操作系统，修改后即时生效
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        onUpdateSettings({
+                          ...settings,
+                          bypassDomains: [...DEFAULT_BYPASS_DOMAINS],
+                        })
+                      }
+                    >
+                      <RotateCcw size={12} />
+                      <span>恢复默认</span>
+                    </button>
+                  </div>
+
+                  <div className="setting-tag-editor">
+                    <div className="setting-tag-list">
+                      {settings.bypassDomains.map((item) => (
+                        <span key={item} className="setting-chip mono">
+                          <span>{item}</span>
+                          <button
+                            type="button"
+                            className="setting-chip-del"
+                            aria-label={`移除 ${item}`}
+                            onClick={() => removeBypassItem(item)}
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div className="setting-tag-input-row">
+                      <input
+                        type="text"
+                        className="input mono"
+                        style={{ height: 32, fontSize: 12 }}
+                        placeholder="输入域名或网段（如 *.corp.local、192.168.0.0/16），回车添加..."
+                        value={bypassInput}
+                        onChange={(e) => setBypassInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addBypassItem();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={!bypassInput.trim()}
+                        onClick={addBypassItem}
+                      >
+                        <Plus size={13} />
+                        <span>添加</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
-      {/* Section 2: System Integration & TUN */}
-      <section aria-label="系统与 TUN 设置" className="card setting-section">
+      {/* ② 虚拟网卡 / 路由器透明代理 (TUN) */}
+      <section aria-label="虚拟网卡与透明代理" className="card setting-section">
         <header className="setting-section-head">
           <h2 className="section-title">
-            {runtimeMode === "openwrt" ? "路由器透明代理与 TUN" : "系统集成与 TUN"}
+            {isOpenWrt ? "路由器透明代理 (TUN)" : "虚拟网卡模式 (TUN)"}
           </h2>
         </header>
 
-        {runtimeMode !== "openwrt" && (
+        <div className="setting-parent-block">
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-title">
+                <span>{isOpenWrt ? "TUN 路由器透明代理" : "TUN 虚拟网卡模式"}</span>
+                {core.tunPermission.ready && (
+                  <span className="badge badge-success">
+                    {isOpenWrt ? "已就绪" : "已免密授权"}
+                  </span>
+                )}
+                <HelpTip
+                  title={isOpenWrt ? "OpenWrt TUN 透明代理" : "TUN 虚拟网卡模式"}
+                  summary={
+                    isOpenWrt
+                      ? "在路由器创建虚拟网卡 kaze-tun 并联动 firewall4 (fw4) 放行转发与劫持局域网 53 端口 DNS，让全家手机、电视、电脑无需任何配置自动按规则分流。"
+                      : "在系统底层创建虚拟网卡接管全部 TCP/UDP 流量，让终端命令行、游戏客户端、IDE 等不遵循「系统代理」的软件也能顺利分流。"
+                  }
+                  scenario={
+                    isOpenWrt
+                      ? "需要局域网所有设备免配置自动科学上网时开启；关闭后退回手动端口代理模式。"
+                      : "命令行 curl/git、Antigravity、Discord 或游戏需要走代理时开启。"
+                  }
+                  recommend={isOpenWrt ? "路由器推荐开启" : "按需开启"}
+                />
+              </div>
+              <div className="setting-desc">{core.tunPermission.message}</div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              {!core.tunPermission.ready && !isOpenWrt && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={busyTun}
+                  onClick={onGrantTun}
+                >
+                  <ShieldCheck size={14} style={{ color: "var(--primary)" }} />
+                  <span>{busyTun ? "等待授权..." : "一次授权"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.enableTun}
+                disabled={busyTun}
+                className="switch"
+                onClick={() => onToggleTun(!settings.enableTun)}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+          </div>
+
+          {!settings.enableTun && (
+            <button
+              type="button"
+              className="setting-sub-reveal-bar"
+              onClick={() => setTunChildrenManualOpen((v) => !v)}
+            >
+              {tunChildrenManualOpen ? (
+                <ChevronDown size={13} />
+              ) : (
+                <ChevronRight size={13} />
+              )}
+              <span>
+                {tunChildrenManualOpen
+                  ? "收起 TUN 协议栈、DNS 与嗅探配置"
+                  : `展开 TUN 与 DNS 子设置（${settings.tunStack.toUpperCase()} · ${settings.dnsFakeIp ? "Fake-IP" : "Redir-Host"}）`}
+              </span>
+            </button>
+          )}
+
+          {tunChildrenVisible && (
+            <div className="setting-children-group">
+              {/* TUN 协议栈 */}
+              <div className="setting-child-row">
+                <div className="setting-info">
+                  <div className="setting-title">
+                    <span>TUN 协议栈</span>
+                    <HelpTip
+                      title="TUN 协议栈 (Mixed / System / gVisor)"
+                      summary="决定虚拟网卡如何拆包转发流量：Mixed（TCP 走内核、UDP 走用户态）综合最稳；System 全部走系统内核吞吐最高；gVisor 全部在用户态处理，兼容性最好但略占 CPU。"
+                      scenario="日常桌面首选 Mixed；x86 软路由追求高速可选 System 或 Mixed；遇防火墙/容器网络冲突时切 gVisor。"
+                      recommend="Mixed（通用）"
+                    />
+                  </div>
+                  <div className="setting-desc">虚拟网卡底层 TCP/UDP 数据包处理模式</div>
+                </div>
+                <div style={{ width: 148 }}>
+                  <SelectMenu
+                    compact
+                    ariaLabel="TUN 协议栈模式"
+                    value={settings.tunStack}
+                    onChange={(v) =>
+                      onUpdateSettings({
+                        ...settings,
+                        tunStack: v as AppSettings["tunStack"],
+                      })
+                    }
+                    options={[
+                      { value: "mixed", label: "Mixed (推荐)" },
+                      { value: "system", label: "System (高性能)" },
+                      { value: "gvisor", label: "gVisor (高兼容)" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              {/* DNS 增强模式 */}
+              <div className="setting-child-row vertical">
+                <div className="setting-child-head-line">
+                  <div className="setting-info">
+                    <div className="setting-title">
+                      <span>DNS 增强模式</span>
+                      <HelpTip
+                        title="DNS 增强模式 (Fake-IP / Redir-Host)"
+                        summary="Fake-IP 会秒回一个 198.18.x.x 虚拟地址并在内核里记住真实域名，零本地 DNS 等待且彻底防污染；Redir-Host 则向真实 DNS 查询并返回真实 IP。"
+                        scenario="绝大多数场景用 Fake-IP 速度最快、最省心；如果个别企业 VPN、内网工具或老软件不接受 198.18.x.x 地址，可先加下方绕过名单或切换 Redir-Host。"
+                        recommend="Fake-IP"
+                      />
+                    </div>
+                    <div className="setting-desc">
+                      {settings.dnsFakeIp
+                        ? "Fake-IP：零解析延迟、防 DNS 污染（直连域名自动绕过）"
+                        : "Redir-Host：返回真实 IP，配合海外 DoH 兜底防污染"}
+                    </div>
+                  </div>
+                  <div role="tablist" aria-label="DNS 增强模式" className="seg-tabs">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settings.dnsFakeIp}
+                      className={`seg-btn compact ${settings.dnsFakeIp ? "active-blue" : ""}`}
+                      onClick={() =>
+                        !settings.dnsFakeIp &&
+                        onUpdateSettings({ ...settings, dnsFakeIp: true })
+                      }
+                    >
+                      Fake-IP
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!settings.dnsFakeIp}
+                      className={`seg-btn compact ${!settings.dnsFakeIp ? "active-blue" : ""}`}
+                      onClick={() =>
+                        settings.dnsFakeIp &&
+                        onUpdateSettings({ ...settings, dnsFakeIp: false })
+                      }
+                    >
+                      Redir-Host
+                    </button>
+                  </div>
+                </div>
+
+                {settings.dnsFakeIp && (
+                  <div className="setting-nested-box">
+                    <div className="setting-title" style={{ fontSize: 12 }}>
+                      <span>Fake-IP 额外绕过域名</span>
+                      <HelpTip
+                        title="Fake-IP 额外绕过域名"
+                        summary="匹配这里的域名在 Fake-IP 模式下也会返回真实 IP（内置已自动排除 *.lan、NTP、STUN 及你手动设置的直连规则）。"
+                        scenario="某些游戏联机、企业 VPN 或 NAS 域名需要拿到真实 IP 时填入（如 +.corp.internal）。"
+                        recommend="按需添加"
+                      />
+                    </div>
+                    {fakeIpExtras.length > 0 && (
+                      <div className="setting-tag-list">
+                        {fakeIpExtras.map((item) => (
+                          <span key={item} className="setting-chip mono">
+                            <span>{item}</span>
+                            <button
+                              type="button"
+                              className="setting-chip-del"
+                              aria-label={`移除 ${item}`}
+                              onClick={() => removeFakeIpExtra(item)}
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="setting-tag-input-row">
+                      <input
+                        type="text"
+                        className="input mono"
+                        style={{ height: 30, fontSize: 12 }}
+                        placeholder="如 +.corp.internal 或 *.epicgames.com，回车添加..."
+                        value={fakeIpInput}
+                        onChange={(e) => setFakeIpInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addFakeIpExtra();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={!fakeIpInput.trim()}
+                        onClick={addFakeIpExtra}
+                      >
+                        <Plus size={12} />
+                        <span>添加</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 域名嗅探 */}
+              <div
+                className="setting-child-row"
+                style={{ cursor: "pointer" }}
+                onClick={() =>
+                  onUpdateSettings({ ...settings, enableSniffer: !enableSniffer })
+                }
+              >
+                <div className="setting-info">
+                  <div className="setting-title">
+                    <span>域名嗅探 (TLS / HTTP / QUIC Sniffer)</span>
+                    <HelpTip
+                      title="域名嗅探 (Sniffer)"
+                      summary="当软件绕过系统 DNS 直接用 IP 发起连接时，从 TLS 握手 (SNI)、HTTP Host 或 QUIC 数据包中还原真实访问域名，确保规则精准命中。"
+                      scenario="TUN 或 OpenWrt 透明代理下强烈建议开启，防止 AI、流媒体或浏览器 DoH 连接漏过域名规则。"
+                      recommend="保持开启"
+                    />
+                  </div>
+                  <div className="setting-desc">
+                    从纯 IP 流量中识别目标域名，保障分流与规则匹配准确率
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enableSniffer}
+                  className="switch sm"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateSettings({ ...settings, enableSniffer: !enableSniffer });
+                  }}
+                >
+                  <span className="switch-thumb" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ③ 常规与系统集成 */}
+      <section aria-label="常规与系统集成" className="card setting-section">
+        <header className="setting-section-head">
+          <h2 className="section-title">常规与系统集成</h2>
+        </header>
+
+        <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+          <div className="setting-info">
+            <div className="setting-title">界面外观主题</div>
+            <div className="setting-desc">
+              支持纯净浅白、深邃暗夜及 4 套低干扰极简底纹主题，实时无感切换
+            </div>
+          </div>
+          <div role="radiogroup" aria-label="界面外观主题" className="setting-theme-grid">
+            {THEME_OPTIONS.map((opt) => {
+              const active = normalizeTheme(settings.theme) === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`theme-option-card ${active ? "active" : ""}`}
+                  onClick={() => !active && onSelectTheme(opt.id)}
+                >
+                  <span
+                    className="theme-option-swatch"
+                    style={{
+                      background: opt.swatchImage
+                        ? `url(${opt.swatchImage}) center / cover no-repeat, ${opt.swatchBg}`
+                        : opt.swatchBg,
+                    }}
+                    aria-hidden="true"
+                  >
+                    <span
+                      className="theme-option-dot"
+                      style={{ background: opt.swatchAccent }}
+                    />
+                  </span>
+                  <span className="theme-option-meta">
+                    <span className="theme-option-name">{opt.label}</span>
+                    <span className="theme-option-desc">{opt.desc}</span>
+                  </span>
+                  {active && <Check size={13} className="theme-option-check" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {!isOpenWrt ? (
           <div
             className="setting-row"
             style={{ cursor: busyAutostart ? "wait" : "pointer" }}
@@ -297,7 +816,7 @@ export function SettingsView({
                 )}
               </div>
               <div className="setting-desc">
-                登录系统后自动启动 Mio 客户端（原生支持 Linux / macOS / Windows）
+                登录系统后自动启动 Mio 客户端（支持 Linux / macOS / Windows）
               </div>
             </div>
             <button
@@ -314,109 +833,327 @@ export function SettingsView({
               <span className="switch-thumb" />
             </button>
           </div>
+        ) : (
+          <div className="setting-row">
+            <div className="setting-info">
+              <div className="setting-title">
+                <span>OpenWrt 路由器自启与 LuCI 入口</span>
+                <span className="badge badge-success">procd 托管</span>
+              </div>
+              <div className="setting-desc mono" style={{ fontSize: 11.5 }}>
+                服务脚本 /etc/init.d/kaze · 数据目录 {core.dataDir} · 可在 LuCI「服务 → Mio」管理访问密码与端口
+              </div>
+            </div>
+          </div>
         )}
-
-        <div className="setting-row">
-          <div className="setting-info">
-            <div className="setting-title">
-              <span>
-                {runtimeMode === "openwrt" ? "TUN 路由器透明代理" : "TUN 虚拟网卡模式"}
-              </span>
-              {core.tunPermission.ready && (
-                <span className="badge badge-success">
-                  {runtimeMode === "openwrt" ? "已就绪" : "已免密授权"}
-                </span>
-              )}
-            </div>
-            <div className="setting-desc">{core.tunPermission.message}</div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            {!core.tunPermission.ready && runtimeMode !== "openwrt" && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busyTun}
-                onClick={onGrantTun}
-              >
-                <ShieldCheck size={14} style={{ color: "var(--primary)" }} />
-                <span>{busyTun ? "等待授权..." : "一次授权"}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.enableTun}
-              disabled={busyTun}
-              className="switch"
-              onClick={() => onToggleTun(!settings.enableTun)}
-            >
-              <span className="switch-thumb" />
-            </button>
-          </div>
-        </div>
-
-        <div className="setting-row">
-          <div className="setting-info">
-            <div className="setting-title">TUN 协议栈模式</div>
-            <div className="setting-desc">选择虚拟网卡底层转发实现方式</div>
-          </div>
-          <div style={{ width: 144 }}>
-            <SelectMenu
-              ariaLabel="TUN 协议栈模式"
-              value={settings.tunStack}
-              onChange={(v) =>
-                onUpdateSettings({
-                  ...settings,
-                  tunStack: v as AppSettings["tunStack"],
-                })
-              }
-              options={[
-                { value: "mixed", label: "Mixed" },
-                { value: "system", label: "System" },
-                { value: "gvisor", label: "gVisor" },
-              ]}
-            />
-          </div>
-        </div>
-
-        <div
-          className="setting-row"
-          style={{ cursor: "pointer" }}
-          onClick={() =>
-            onUpdateSettings({ ...settings, dnsFakeIp: !settings.dnsFakeIp })
-          }
-        >
-          <div className="setting-info">
-            <div className="setting-title">DNS 劫持与 Fake-IP</div>
-            <div className="setting-desc">
-              减少 DNS 解析延迟并防止本地 DNS 污染（直连域名自动绕过 Fake-IP）
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.dnsFakeIp}
-            className="switch"
-            onClick={(e) => {
-              e.stopPropagation();
-              onUpdateSettings({ ...settings, dnsFakeIp: !settings.dnsFakeIp });
-            }}
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
       </section>
 
-      {/* Section 3: Core, Version & Updates */}
-      <section aria-label="内核与版本更新" className="card setting-section">
+      {/* ④ 高级与开发者选项（默认折叠） */}
+      <section aria-label="高级与开发者选项" className="card setting-section">
+        <header
+          className="setting-section-head clickable"
+          onClick={() => setAdvancedExpanded((v) => !v)}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {advancedExpanded ? (
+              <ChevronDown size={15} style={{ color: "var(--text-sub)" }} />
+            ) : (
+              <ChevronRight size={15} style={{ color: "var(--text-sub)" }} />
+            )}
+            <h2 className="section-title">高级与开发者选项</h2>
+          </div>
+          <span className="badge badge-neutral mono" style={{ fontSize: 11 }}>
+            IPv6 {settings.ipv6 ? "开" : "关"} · {settings.logLevel} · :{settings.controllerPort}
+          </span>
+        </header>
+
+        {advancedExpanded && (
+          <div className="setting-advanced-body">
+            {/* IPv6 */}
+            <div
+              className="setting-row"
+              style={{ cursor: "pointer" }}
+              onClick={() => onUpdateSettings({ ...settings, ipv6: !settings.ipv6 })}
+            >
+              <div className="setting-info">
+                <div className="setting-title">
+                  <span>IPv6 流量支持</span>
+                  <HelpTip
+                    title="IPv6 流量支持"
+                    summary="启用 Mihomo 内核 IPv6 协议栈与 DNS AAAA 解析。开启后支持经代理转发 IPv6 流量。"
+                    scenario="确认宽带和机场节点均原生支持 IPv6 时再开启；若节点不支持 IPv6，开启反而容易导致网页等待超时。"
+                    recommend="默认关闭（有 IPv6 节点再开）"
+                  />
+                </div>
+                <div className="setting-desc">开启内核 IPv6 转发与 DNS AAAA 记录解析</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.ipv6}
+                className="switch sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUpdateSettings({ ...settings, ipv6: !settings.ipv6 });
+                }}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            {/* TCP 并发连接 */}
+            <div
+              className="setting-row"
+              style={{ cursor: "pointer" }}
+              onClick={() =>
+                onUpdateSettings({ ...settings, tcpConcurrent: !tcpConcurrent })
+              }
+            >
+              <div className="setting-info">
+                <div className="setting-title">
+                  <span>TCP 并发连接 (TCP Concurrent)</span>
+                  <HelpTip
+                    title="TCP 并发连接"
+                    summary="当目标域名解析出多个 IP 时，同时向多个 IP 发起 TCP 握手并取最快连通的那个，明显加快网页和节点建连速度。"
+                    scenario="桌面端与 x86 软路由推荐开启；极低内存嵌入式路由器或并发连接数受限的网络可关闭。"
+                    recommend="保持开启"
+                  />
+                </div>
+                <div className="setting-desc">并发竞速多 IP 解析结果，降低连接建立延迟</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={tcpConcurrent}
+                className="switch sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUpdateSettings({ ...settings, tcpConcurrent: !tcpConcurrent });
+                }}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            {/* 统一延迟测速 */}
+            <div
+              className="setting-row"
+              style={{ cursor: "pointer" }}
+              onClick={() =>
+                onUpdateSettings({ ...settings, unifiedDelay: !unifiedDelay })
+              }
+            >
+              <div className="setting-info">
+                <div className="setting-title">
+                  <span>统一延迟测速 (Unified Delay)</span>
+                  <HelpTip
+                    title="统一延迟测速"
+                    summary="剔除首次 TCP/TLS 握手带来的额外耗时，按两次往返计算真实传输延迟，让不同协议（SS / Trojan / VLESS / Hysteria2）的测速结果更公平可比。"
+                    scenario="用于代理页与节点健康页测速和 Auto 自动选路。"
+                    recommend="保持开启"
+                  />
+                </div>
+                <div className="setting-desc">剔除首次握手抖动，使不同协议延迟对比更真实</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={unifiedDelay}
+                className="switch sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUpdateSettings({ ...settings, unifiedDelay: !unifiedDelay });
+                }}
+              >
+                <span className="switch-thumb" />
+              </button>
+            </div>
+
+            {/* 延迟测速 URL */}
+            <div className="setting-row vertical">
+              <div className="setting-child-head-line">
+                <div className="setting-info">
+                  <div className="setting-title">
+                    <span>延迟测速 URL</span>
+                    <HelpTip
+                      title="延迟测速 URL"
+                      summary="执行节点测速和自动选路时请求的轻量级测试地址（通常返回 HTTP 204 空响应，消耗流量极低）。"
+                      scenario="若默认 Google 204 在某些节点表现异常或你想侧重检测 Cloudflare / GitHub 连通性，可直接点选下方预设或自定义 URL。"
+                      recommend="Google 204 或 Cloudflare 204"
+                    />
+                  </div>
+                  <div className="setting-desc">用于节点测速、健康度雷达检测与自动优选</div>
+                </div>
+              </div>
+              <div className="setting-preset-row">
+                {TEST_URL_PRESETS.map((p) => (
+                  <button
+                    key={p.url}
+                    type="button"
+                    className={`health-region-pill ${settings.testUrl === p.url ? "active" : ""}`}
+                    onClick={() => {
+                      setTestUrlDraft(p.url);
+                      if (p.url !== settings.testUrl) {
+                        onUpdateSettings({ ...settings, testUrl: p.url });
+                      }
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="url"
+                aria-label="延迟测速 URL"
+                className="input mono"
+                style={{ fontSize: 12 }}
+                value={testUrlDraft}
+                onChange={(e) => setTestUrlDraft(e.target.value)}
+                onBlur={commitTestUrl}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                }}
+              />
+            </div>
+
+            {/* 日志级别 */}
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-title">
+                  <span>日志记录级别</span>
+                  <HelpTip
+                    title="日志记录级别"
+                    summary="控制 Mihomo 内核输出多少运行细节：Info 记录常规分流与连接事件；Warning/Error 仅记录异常；Debug 输出最全的规则/DNS 调试信息。"
+                    scenario="排查某个网站为什么没走代理时临时开 Debug，平时保持 Info 或 Warning 最省性能。"
+                    recommend="Info（排查问题时开 Debug）"
+                  />
+                </div>
+                <div className="setting-desc">控制内核运行日志的详细程度</div>
+              </div>
+              <div style={{ width: 136 }}>
+                <SelectMenu
+                  compact
+                  ariaLabel="日志记录级别"
+                  value={settings.logLevel}
+                  onChange={(v) =>
+                    onUpdateSettings({
+                      ...settings,
+                      logLevel: v as AppSettings["logLevel"],
+                    })
+                  }
+                  options={[
+                    { value: "info", label: "Info" },
+                    { value: "warning", label: "Warning" },
+                    { value: "error", label: "Error" },
+                    { value: "debug", label: "Debug" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            {/* 外部控制接口 & 调试工具 */}
+            <div className="setting-row vertical">
+              <div className="setting-child-head-line">
+                <div className="setting-info">
+                  <div className="setting-title">
+                    <span>外部控制接口 (External Controller)</span>
+                    <HelpTip
+                      title="外部控制接口 (External Controller)"
+                      summary="Mihomo 暴露在本地回环 127.0.0.1 的 REST API 端口与访问密钥，供 Mio 界面或第三方面板（如 MetaCubeXD / Yacd）查询连接与切换节点。"
+                      scenario="端口冲突时可修改端口号；需要用外部面板调试时可一键复制接口地址和密钥。"
+                      recommend="默认 19097（仅监听本机回环）"
+                    />
+                  </div>
+                  <div className="setting-desc mono" style={{ fontSize: 11.5 }}>
+                    http://127.0.0.1:{settings.controllerPort} · 数据目录 {core.dataDir}
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  aria-label="外部控制端口"
+                  min={1024}
+                  max={65535}
+                  className="input mono"
+                  style={{ width: 108, textAlign: "right" }}
+                  value={controllerPort}
+                  onChange={(e) => setControllerPort(e.target.value)}
+                  onBlur={commitControllerPort}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+              </div>
+
+              <div className="setting-dev-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onOpenLogs}
+                >
+                  <Terminal size={13} />
+                  <span>运行日志</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onInspectGeneratedYaml}
+                >
+                  <Code2 size={13} />
+                  <span>查看生效配置</span>
+                </button>
+                {!isOpenWrt && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={onOpenConfigDir}
+                  >
+                    <FolderOpen size={13} />
+                    <span>打开配置目录</span>
+                  </button>
+                )}
+                {onCopyText && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        onCopyText(
+                          `http://127.0.0.1:${settings.controllerPort}`,
+                          "已复制控制接口地址"
+                        )
+                      }
+                    >
+                      <Copy size={13} />
+                      <span>复制接口</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        onCopyText(settings.controllerSecret, "已复制控制接口密钥")
+                      }
+                    >
+                      <Copy size={13} />
+                      <span>复制密钥</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* ⑤ 版本更新与故障维护 */}
+      <section aria-label="版本更新与故障维护" className="card setting-section">
         <header className="setting-section-head">
-          <h2 className="section-title">内核与版本更新</h2>
+          <h2 className="section-title">版本更新与故障维护</h2>
         </header>
 
         <div className="setting-row">
           <div className="setting-info">
             <div className="setting-title">
-              <span>{runtimeMode === "openwrt" ? "服务端版本 (Mio · OpenWrt)" : "客户端版本 (Mio)"}</span>
+              <span>{isOpenWrt ? "服务端版本 (Mio · OpenWrt)" : "客户端版本 (Mio)"}</span>
               {appUpdate?.hasUpdate ? (
                 <span className="badge badge-primary mono">
                   发现新版本 v{appUpdate.latestVersion}
@@ -476,11 +1213,11 @@ export function SettingsView({
             </div>
             <div className="setting-desc mono" style={{ fontSize: 11 }}>
               {core.binaryPath
-                ? `Mihomo Meta ${formatCoreVersion(core.version)} · 启动自动拉起`
+                ? `Mihomo Meta ${formatCoreVersion(core.version)} · 启动自动托管`
                 : "尚未检测到内核，点击右侧一键在线下载适配当前架构的最新版本"}
             </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {!core.binaryPath || coreUpdate?.hasUpdate ? (
               <button
                 type="button"
@@ -516,67 +1253,40 @@ export function SettingsView({
                 <span>{checkingCoreUpdate ? "检查中..." : "检查内核更新"}</span>
               </button>
             )}
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onOpenLogs}
-            >
-              运行日志
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onInspectGeneratedYaml}
-            >
-              查看生效配置
-            </button>
           </div>
         </div>
 
         <div className="setting-row">
           <div className="setting-info">
             <div className="setting-title">
-              外部控制接口 (External Controller)
+              <span>内核重启与缓存维护</span>
+              <HelpTip
+                title="清除缓存"
+                summary="清理内核运行时产生的 Fake-IP 映射表（cache.db）与历史节点选路缓存并重建内核会话。"
+                scenario="遇到域名解析异常、切换网络后部分网站打不开或内存占用偏高时使用。不会删除你的订阅、规则或设备策略。"
+                recommend="遇到解析异常时使用"
+              />
             </div>
-            <div className="setting-desc mono" style={{ fontSize: 11 }}>
-              127.0.0.1:{settings.controllerPort} · 数据目录 {core.dataDir}
+            <div className="setting-desc">
+              异常时重启内核或清理 Fake-IP 缓存（保留全部订阅、分组与规则）
             </div>
           </div>
-          {runtimeMode !== "openwrt" && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={onOpenConfigDir}
+              onClick={onRequestRestartCore}
             >
-              打开配置目录
+              {core.running ? "重启内核" : "启动内核"}
             </button>
-          )}
-        </div>
-      </section>
-
-      {/* Section 4: Standalone Danger Zone Card (Stitch 06_settings exact — NO gray header) */}
-      <section aria-label="重置与维护" className="card danger-zone-bar">
-        <div className="setting-info">
-          <div className="section-title">重启与数据清理</div>
-          <div className="setting-desc">
-            异常时可重启 Mihomo 内核或清除本地 Fake-IP 与规则缓存
+            <button
+              type="button"
+              className="btn btn-soft-danger btn-sm"
+              onClick={onRequestClearCache}
+            >
+              清除缓存
+            </button>
           </div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={onRequestRestartCore}
-          >
-            {core.running ? "重启内核" : "启动内核"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-soft-danger"
-            onClick={onRequestClearCache}
-          >
-            清除缓存
-          </button>
         </div>
       </section>
     </div>

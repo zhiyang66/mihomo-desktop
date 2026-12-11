@@ -558,15 +558,99 @@ impl MihomoManager {
                 }
             };
 
+        let collect_cached_nodes = || -> Vec<ProxyNodeItem> {
+            let exclude_re = regex::Regex::new(config_gen::EXCLUDE_INFO_REGEX).ok();
+            let enabled_subs: Vec<_> = if cfg.settings.use_client_rules {
+                cfg.subscriptions.iter().filter(|s| s.enabled).collect()
+            } else {
+                cfg.settings
+                    .active_single_sub_id
+                    .as_ref()
+                    .and_then(|id| cfg.subscriptions.iter().find(|x| &x.id == id))
+                    .or_else(|| cfg.subscriptions.iter().find(|x| x.enabled))
+                    .or_else(|| cfg.subscriptions.first())
+                    .into_iter()
+                    .collect()
+            };
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for sub in &enabled_subs {
+                let raw = store::read_provider_content(&sub.id);
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let Ok(serde_yaml::Value::Mapping(map)) =
+                    serde_yaml::from_str::<serde_yaml::Value>(&raw)
+                else {
+                    continue;
+                };
+                let Some(serde_yaml::Value::Sequence(proxies)) =
+                    map.get(&serde_yaml::Value::String("proxies".to_string()))
+                else {
+                    continue;
+                };
+                let prefix = if cfg.settings.use_client_rules {
+                    config_gen::compute_provider_prefix(sub, enabled_subs.len())
+                } else {
+                    String::new()
+                };
+                for item in proxies {
+                    let Some(m) = item.as_mapping() else {
+                        continue;
+                    };
+                    let Some(raw_name) = m
+                        .get(&serde_yaml::Value::String("name".to_string()))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if exclude_re
+                        .as_ref()
+                        .map(|re| re.is_match(raw_name))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let full_name = format!("{}{}", prefix, raw_name);
+                    if !seen.insert(full_name.clone()) {
+                        continue;
+                    }
+                    let node_type = m
+                        .get(&serde_yaml::Value::String("type".to_string()))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Proxy")
+                        .to_string();
+                    out.push(ProxyNodeItem {
+                        name: full_name,
+                        node_type,
+                        delay: None,
+                        alive: true,
+                        subscription_id: Some(sub.id.clone()),
+                        subscription_name: Some(sub.name.clone()),
+                        resolved_node: None,
+                    });
+                }
+            }
+            out
+        };
+
         if !running || !has_active_sub {
             let mut provider_counts = HashMap::new();
             let mut subscription_infos = HashMap::new();
             fill_cached_sub_metadata(&mut provider_counts, &mut subscription_infos);
+            let cached_nodes = if has_active_sub {
+                collect_cached_nodes()
+            } else {
+                Vec::new()
+            };
             return Ok(ProxiesOverview {
                 groups: Vec::new(),
-                total_nodes: 0,
+                total_nodes: cached_nodes.len(),
                 providers: provider_counts,
                 subscription_infos,
+                all_nodes: cached_nodes,
             });
         }
 
@@ -591,6 +675,7 @@ impl MihomoManager {
         let mut subscription_infos: HashMap<String, crate::models::SubscriptionTrafficInfo> =
             HashMap::new();
         let mut node_provider_map: HashMap<String, String> = HashMap::new();
+        let mut provider_ordered_nodes: HashMap<String, Vec<String>> = HashMap::new();
         let prov_url = format!("{}/providers/proxies", Self::base_url(cfg));
         if let Ok(resp) = self
             .http
@@ -611,6 +696,12 @@ impl MihomoManager {
                             if k != "default" {
                                 provider_counts.insert(k.clone(), arr.len());
                             }
+                            let ordered = if is_real_provider {
+                                Some(provider_ordered_nodes.entry(k.clone()).or_default())
+                            } else {
+                                None
+                            };
+                            let mut ordered_ref = ordered;
                             for pobj in arr {
                                 if let Some(pname) = pobj.get("name").and_then(|s| s.as_str()) {
                                     // Merge provider proxy nodes into proxies_map so type/delay/alive resolve properly
@@ -620,6 +711,9 @@ impl MihomoManager {
                                     }
                                     if is_real_provider && !is_group {
                                         node_provider_map.insert(pname.to_string(), k.clone());
+                                        if let Some(list) = ordered_ref.as_deref_mut() {
+                                            list.push(pname.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -862,6 +956,85 @@ impl MihomoManager {
             });
         }
 
+        let exclude_re = regex::Regex::new(config_gen::EXCLUDE_INFO_REGEX).ok();
+        let mut all_nodes: Vec<ProxyNodeItem> = Vec::new();
+        let mut seen_all_nodes: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        let mut push_physical_node = |nname: &str, sid_opt: Option<&str>| {
+            if exclude_re
+                .as_ref()
+                .map(|re| re.is_match(nname))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if !seen_all_nodes.insert(nname.to_string()) {
+                return;
+            }
+            let nobj = proxies_map.get(nname);
+            let node_type = nobj
+                .and_then(|o| o.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Proxy")
+                .to_string();
+            if matches!(
+                node_type.as_str(),
+                "Direct"
+                    | "Reject"
+                    | "RejectDrop"
+                    | "Pass"
+                    | "PassRule"
+                    | "Compatible"
+                    | "Selector"
+                    | "URLTest"
+                    | "Fallback"
+                    | "LoadBalance"
+                    | "Relay"
+            ) {
+                return;
+            }
+            let (delay, alive) = extract_delay_and_alive(nobj);
+            let subscription_id = sid_opt
+                .map(|s| s.to_string())
+                .or_else(|| node_provider_map.get(nname).cloned());
+            let subscription_name = subscription_id
+                .as_deref()
+                .and_then(|sid| sub_name_by_id.get(sid).copied())
+                .map(|s| s.to_string());
+            all_nodes.push(ProxyNodeItem {
+                name: nname.to_string(),
+                node_type,
+                delay,
+                alive,
+                subscription_id,
+                subscription_name,
+                resolved_node: None,
+            });
+        };
+
+        // Preserve configured subscription ordering for the node picker
+        for sub in &cfg.subscriptions {
+            if let Some(list) = provider_ordered_nodes.get(&sub.id) {
+                for nname in list {
+                    push_physical_node(nname, Some(&sub.id));
+                }
+            }
+        }
+        for (pid, list) in &provider_ordered_nodes {
+            for nname in list {
+                push_physical_node(nname, Some(pid.as_str()));
+            }
+        }
+        // Fallback for single-sub mode (top-level proxies without proxy-providers)
+        if provider_ordered_nodes.is_empty() {
+            for g in &groups {
+                for n in &g.nodes {
+                    push_physical_node(&n.name, n.subscription_id.as_deref());
+                }
+            }
+        }
+
         let total_nodes = proxies_map
             .values()
             .filter(|v| {
@@ -878,6 +1051,7 @@ impl MihomoManager {
             total_nodes,
             providers: provider_counts,
             subscription_infos,
+            all_nodes,
         })
     }
 
@@ -1282,6 +1456,11 @@ impl MihomoManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let source_ip = meta
+                    .and_then(|m| m.get("sourceIP"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let network = meta
                     .and_then(|m| m.get("network"))
                     .and_then(|v| v.as_str())
@@ -1294,6 +1473,11 @@ impl MihomoManager {
                     .to_string();
                 let process = meta
                     .and_then(|m| m.get("process"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let process_path = meta
+                    .and_then(|m| m.get("processPath"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -1329,9 +1513,11 @@ impl MihomoManager {
                     id,
                     host,
                     dst_port,
+                    source_ip,
                     network,
                     conn_type,
                     process,
+                    process_path,
                     rule,
                     rule_payload,
                     chains,
@@ -1441,6 +1627,66 @@ impl MihomoManager {
             self.push_log(
                 "info",
                 format!("已精准断开分组「{}」下 {} 条旧连接，立即生效新节点", group_name, closed),
+            )
+            .await;
+        }
+        Ok(closed)
+    }
+
+    /// Surgically closes only active connections originating from `cidr_or_ip` (e.g. a LAN device
+    /// whose OpenWrt device policy was changed), leaving all other LAN devices untouched.
+    pub async fn close_connections_by_source_ip(
+        &self,
+        cfg: &AppConfig,
+        cidr_or_ip: &str,
+    ) -> Result<usize> {
+        let (running, _) = self.is_running().await;
+        if !running || cidr_or_ip.trim().is_empty() {
+            return Ok(0);
+        }
+        let snap = self.get_connections(cfg).await?;
+        let target_ids: Vec<String> = snap
+            .connections
+            .into_iter()
+            .filter(|c| crate::models::ip_matches_cidr(&c.source_ip, cidr_or_ip))
+            .map(|c| c.id)
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let base = Self::base_url(cfg);
+        let auth = Self::auth_header(cfg);
+        let mut closed = 0usize;
+        for chunk in target_ids.chunks(12) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                let http = self.http.clone();
+                let url = format!("{}/connections/{}", base, urlencoding::encode(id));
+                let auth_h = auth.clone();
+                handles.push(tokio::spawn(async move {
+                    http.delete(&url)
+                        .header("Authorization", auth_h)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false)
+                }));
+            }
+            for h in handles {
+                if matches!(h.await, Ok(true)) {
+                    closed += 1;
+                }
+            }
+        }
+        if closed > 0 {
+            self.push_log(
+                "info",
+                format!(
+                    "已精准断开设备「{}」的 {} 条旧连接，立即生效新设备策略",
+                    cidr_or_ip, closed
+                ),
             )
             .await;
         }

@@ -8,15 +8,20 @@ import type {
   CoreUpgradeResult,
   CustomProxyGroup,
   CustomRule,
+  DevicePolicy,
   DownloadedUpdateResult,
+  LanDeviceItem,
   LogEntry,
   ProxiesOverview,
   ProxyMode,
   RuleProviderItem,
+  RuleSetEntriesPage,
+  RuleSetGlobalMatch,
   RuntimeInfo,
   RuntimeMode,
   SubscriptionInspection,
   SubscriptionYamlPayload,
+  SystemAppProcess,
   TrafficSnapshot,
 } from "../types";
 
@@ -132,7 +137,7 @@ export async function initRuntime(): Promise<RuntimeInfo> {
     currentRuntimeMode = "desktop";
     currentRuntimeInfo = {
       runtime: "desktop",
-      version: "1.0.2",
+      version: "1.1.0",
       arch: "desktop",
       authRequired: false,
       authenticated: true,
@@ -169,7 +174,7 @@ export async function initRuntime(): Promise<RuntimeInfo> {
   currentRuntimeMode = "preview";
   currentRuntimeInfo = {
     runtime: "preview",
-    version: "1.0.2",
+    version: "1.1.0",
     arch: "preview",
     authRequired: false,
     authenticated: true,
@@ -386,12 +391,76 @@ let previewState: AppStateSnapshot = {
         comment: "局域网私有网段直连",
         noResolve: true,
       },
+      {
+        id: "builtin-private-ip",
+        ruleType: "RULE-SET",
+        payload: "private-ip",
+        action: "DIRECT",
+        enabled: true,
+        comment: "局域网私有 IP 网段直连（跳过 DNS）",
+        noResolve: true,
+      },
+      {
+        id: "builtin-ads",
+        ruleType: "RULE-SET",
+        payload: "reject-ads",
+        action: "REJECT",
+        enabled: true,
+        comment: "MetaCubeX 全量广告与追踪域名拦截集",
+        noResolve: false,
+      },
+      {
+        id: "builtin-ai-set",
+        ruleType: "RULE-SET",
+        payload: "ai-intl",
+        action: "AI 服务",
+        enabled: true,
+        comment: "海外 AI 平台合集 (ChatGPT / Claude / Gemini / Copilot / Cursor)",
+        noResolve: false,
+      },
+      {
+        id: "builtin-google",
+        ruleType: "RULE-SET",
+        payload: "google",
+        action: "AI 服务",
+        enabled: true,
+        comment: "Google 搜索、账号认证与云端全家桶",
+        noResolve: false,
+      },
+      {
+        id: "builtin-github",
+        ruleType: "RULE-SET",
+        payload: "github",
+        action: "Proxy 节点选择",
+        enabled: true,
+        comment: "GitHub 代码拉取、Releases 与 Raw 镜像",
+        noResolve: false,
+      },
+      {
+        id: "builtin-cn-domain",
+        ruleType: "RULE-SET",
+        payload: "geosite-cn",
+        action: "DIRECT",
+        enabled: true,
+        comment: "中国大陆常见站点与服务直连",
+        noResolve: false,
+      },
+      {
+        id: "builtin-cn-ip",
+        ruleType: "RULE-SET",
+        payload: "geoip-cn",
+        action: "DIRECT",
+        enabled: true,
+        comment: "中国大陆 IP 段默认直连（跳过 DNS）",
+        noResolve: true,
+      },
     ],
+    devicePolicies: [],
   },
   core: {
     running: true,
     version: "v1.19.34",
-    appVersion: "1.0.2",
+    appVersion: "1.1.0",
     binaryPath: "src-tauri/binaries/mihomo-x86_64-unknown-linux-gnu",
     configPath: "~/.config/kaze/runtime/config.yaml",
     dataDir: "~/.config/kaze",
@@ -442,7 +511,7 @@ let previewProxies: ProxiesOverview = {
     {
       name: "Proxy 节点选择",
       groupType: "Selector",
-      now: "HK-01 香港专线",
+      now: "[主订阅 Sub_01] 🇭🇰 HK-01 香港专线",
       nodes: [
         { name: "Auto 自动测速", nodeType: "URLTest", delay: 24, alive: true },
         { name: "自动容灾", nodeType: "Fallback", delay: 24, alive: true },
@@ -508,6 +577,7 @@ let previewConnections: ConnectionsSnapshot = {
       network: "TCP",
       connType: "HTTPS",
       process: "Google Chrome",
+      processPath: "/opt/google/chrome/chrome",
       rule: "DomainSuffix",
       rulePayload: "cloudonward.net",
       chains: ["DIRECT"],
@@ -522,6 +592,7 @@ let previewConnections: ConnectionsSnapshot = {
       network: "TCP",
       connType: "HTTPS",
       process: "git-remote-https",
+      processPath: "/usr/lib/git-core/git-remote-https",
       rule: "DomainSuffix",
       rulePayload: "github.com",
       chains: ["Proxy 节点选择", "HK-01 香港专线"],
@@ -535,7 +606,8 @@ let previewConnections: ConnectionsSnapshot = {
       dstPort: "443",
       network: "TCP",
       connType: "HTTPS",
-      process: "language_server",
+      process: "language_server_linux_x64",
+      processPath: "/usr/share/antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64",
       rule: "RuleSet",
       rulePayload: "google",
       chains: ["AI 服务", "JP-01 东京高速"],
@@ -549,7 +621,8 @@ let previewConnections: ConnectionsSnapshot = {
       dstPort: "443",
       network: "TCP",
       connType: "HTTPS",
-      process: "Google Chrome",
+      process: "Google Chrome Helper (Network)",
+      processPath: "/opt/google/chrome/chrome",
       rule: "RuleSet",
       rulePayload: "youtube",
       chains: ["Streaming 流媒体", "HK-01 香港专线"],
@@ -574,29 +647,176 @@ let previewConnections: ConnectionsSnapshot = {
   ],
 };
 
-let previewRuleProviders: RuleProviderItem[] = [
+const previewSystemProcesses: SystemAppProcess[] = [
   {
-    name: "geosite-cn",
-    behavior: "domain",
-    ruleCount: 1240,
-    updatedAt: "2 小时前",
-    vehicleType: "HTTP",
+    key: "chrome",
+    name: "Google Chrome",
+    ruleProcessName: "chrome",
+    exePath: "/opt/google/chrome/chrome",
+    processCount: 42,
+    memoryBytes: 2_480_000_000,
+    childNames: ["chrome", "google-chrome"],
   },
   {
-    name: "geoip-cn",
-    behavior: "ipcidr",
-    ruleCount: 428,
-    updatedAt: "2 小时前",
-    vehicleType: "HTTP",
+    key: "antigravity",
+    name: "Antigravity",
+    ruleProcessName: "antigravity",
+    exePath: "/usr/share/antigravity/antigravity",
+    processCount: 23,
+    memoryBytes: 1_860_000_000,
+    childNames: ["antigravity", "language_server_linux_x64"],
   },
   {
-    name: "reject-ads",
-    behavior: "domain",
-    ruleCount: 174,
-    updatedAt: "1 天前",
-    vehicleType: "HTTP",
+    key: "chatgpt",
+    name: "ChatGPT",
+    ruleProcessName: "ChatGPT",
+    exePath: "/opt/ChatGPT/ChatGPT",
+    processCount: 18,
+    memoryBytes: 1_240_000_000,
+    childNames: ["chatgpt"],
+  },
+  {
+    key: "feishu",
+    name: "飞书 (Feishu)",
+    ruleProcessName: "feishu",
+    exePath: "/opt/bytedance/feishu/feishu",
+    processCount: 16,
+    memoryBytes: 1_120_000_000,
+    childNames: ["feishu", "lark"],
+  },
+  {
+    key: "wechat",
+    name: "微信 (WeChat)",
+    ruleProcessName: "wechat",
+    exePath: "/usr/bin/wechat",
+    processCount: 15,
+    memoryBytes: 980_000_000,
+    childNames: ["wechat", "weixin"],
+  },
+  {
+    key: "firefox",
+    name: "Firefox",
+    ruleProcessName: "firefox",
+    exePath: "/usr/lib64/firefox/firefox",
+    processCount: 10,
+    memoryBytes: 760_000_000,
+    childNames: ["firefox", "firefox-bin"],
+  },
+  {
+    key: "idea",
+    name: "IntelliJ IDEA",
+    ruleProcessName: "openidea",
+    exePath: "/opt/idea/bin/openidea",
+    processCount: 14,
+    memoryBytes: 2_120_000_000,
+    childNames: ["openidea", "idea"],
+  },
+  {
+    key: "telegram",
+    name: "Telegram",
+    ruleProcessName: "Telegram",
+    exePath: "/usr/bin/Telegram",
+    processCount: 1,
+    memoryBytes: 420_000_000,
+    childNames: ["telegram", "telegram-desktop"],
+  },
+  {
+    key: "vscode",
+    name: "VS Code",
+    ruleProcessName: "code",
+    exePath: "/usr/share/code/code",
+    processCount: 9,
+    memoryBytes: 680_000_000,
+    childNames: ["code", "code helper"],
   },
 ];
+
+let previewRuleProviders: RuleProviderItem[] = [
+  { name: "private-domain", behavior: "domain", ruleCount: 84, updatedAt: null, vehicleType: "Builtin" },
+  { name: "private-ip", behavior: "ipcidr", ruleCount: 28, updatedAt: null, vehicleType: "Builtin" },
+  { name: "reject-ads", behavior: "domain", ruleCount: 68420, updatedAt: "1 天前", vehicleType: "HTTP" },
+  { name: "ai-intl", behavior: "domain", ruleCount: 227, updatedAt: "2 小时前", vehicleType: "HTTP" },
+  { name: "github", behavior: "domain", ruleCount: 62, updatedAt: null, vehicleType: "Builtin" },
+  { name: "youtube", behavior: "domain", ruleCount: 41, updatedAt: null, vehicleType: "Builtin" },
+  { name: "netflix", behavior: "domain", ruleCount: 24, updatedAt: null, vehicleType: "Builtin" },
+  { name: "disney", behavior: "domain", ruleCount: 29, updatedAt: null, vehicleType: "Builtin" },
+  { name: "tiktok", behavior: "domain", ruleCount: 46, updatedAt: null, vehicleType: "Builtin" },
+  { name: "spotify", behavior: "domain", ruleCount: 22, updatedAt: null, vehicleType: "Builtin" },
+  { name: "telegram-domain", behavior: "domain", ruleCount: 38, updatedAt: null, vehicleType: "Builtin" },
+  { name: "telegram-ip", behavior: "ipcidr", ruleCount: 12, updatedAt: null, vehicleType: "Builtin" },
+  { name: "discord", behavior: "domain", ruleCount: 31, updatedAt: null, vehicleType: "Builtin" },
+  { name: "twitter", behavior: "domain", ruleCount: 35, updatedAt: null, vehicleType: "Builtin" },
+  { name: "apple-cn", behavior: "domain", ruleCount: 58, updatedAt: null, vehicleType: "Builtin" },
+  { name: "apple", behavior: "domain", ruleCount: 214, updatedAt: null, vehicleType: "Builtin" },
+  { name: "microsoft-cn", behavior: "domain", ruleCount: 64, updatedAt: null, vehicleType: "Builtin" },
+  { name: "microsoft", behavior: "domain", ruleCount: 318, updatedAt: null, vehicleType: "Builtin" },
+  { name: "steam-cn", behavior: "domain", ruleCount: 26, updatedAt: null, vehicleType: "Builtin" },
+  { name: "steam", behavior: "domain", ruleCount: 44, updatedAt: null, vehicleType: "Builtin" },
+  { name: "bilibili", behavior: "domain", ruleCount: 53, updatedAt: null, vehicleType: "Builtin" },
+  { name: "google", behavior: "domain", ruleCount: 486, updatedAt: "2 小时前", vehicleType: "HTTP" },
+  { name: "gfw", behavior: "domain", ruleCount: 5920, updatedAt: null, vehicleType: "Builtin" },
+  { name: "geosite-cn", behavior: "domain", ruleCount: 110177, updatedAt: "2 小时前", vehicleType: "HTTP" },
+  { name: "geoip-cn", behavior: "ipcidr", ruleCount: 5402, updatedAt: "2 小时前", vehicleType: "HTTP" },
+];
+
+const PREVIEW_RULESET_SAMPLES: Record<string, string[]> = {
+  "geosite-cn": [
+    "+.baidu.com",
+    "+.taobao.com",
+    "+.jd.com",
+    "+.qq.com",
+    "+.weixin.qq.com",
+    "+.feishu.cn",
+    "+.aliyun.com",
+    "+.bilibili.com",
+    "+.zhihu.com",
+    "+.douyin.com",
+    "+.xiaohongshu.com",
+    "+.meituan.com",
+    "+.163.com",
+    "+.sina.com.cn",
+    "cn.bing.com",
+    "www.baidu.com",
+  ],
+  "geoip-cn": [
+    "114.112.0.0/14",
+    "114.114.114.0/24",
+    "223.5.5.0/24",
+    "119.29.29.0/24",
+    "1.2.4.0/24",
+    "36.96.0.0/11",
+    "58.16.0.0/13",
+    "2408:8000::/20",
+  ],
+  "ai-intl": [
+    "+.openai.com",
+    "+.chatgpt.com",
+    "+.claude.ai",
+    "+.anthropic.com",
+    "+.gemini.google.com",
+    "+.perplexity.ai",
+    "+.cursor.sh",
+    "api.openai.com",
+  ],
+  google: [
+    "+.google.com",
+    "+.googleapis.com",
+    "+.gstatic.com",
+    "+.googleusercontent.com",
+    "+.gmail.com",
+  ],
+  "reject-ads": [
+    "+.doubleclick.net",
+    "+.googlesyndication.com",
+    "+.adservice.google.com",
+    "+.umeng.com",
+  ],
+  github: ["+.github.com", "+.githubusercontent.com", "+.githubassets.com", "+.ghcr.io"],
+  youtube: ["+.youtube.com", "+.googlevideo.com", "+.ytimg.com", "youtu.be"],
+  netflix: ["+.netflix.com", "+.nflxvideo.net", "+.nflximg.net"],
+  "telegram-ip": ["91.108.4.0/22", "91.108.56.0/22", "149.154.160.0/20", "2001:67c:4e8::/48"],
+  "private-ip": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"],
+};
 
 let previewLogs: LogEntry[] = [
   { time: "15:10:01", level: "info", message: "启动 Mihomo 内核 v1.19.34 (amd64)" },
@@ -875,10 +1095,74 @@ export const api = {
       });
     }
     const id = group.id || `grp-${Date.now().toString(36)}`;
-    const next = { ...group, id };
+    const cleanedNodes = Array.from(
+      new Set((group.selectedNodes ?? []).map((n) => n.trim()).filter(Boolean))
+    );
+    const next: CustomProxyGroup = {
+      ...group,
+      id,
+      name: group.name.trim(),
+      selectedNodes: cleanedNodes,
+      filter: cleanedNodes.length > 0 ? "" : group.filter,
+    };
     const idx = previewState.config.proxyGroups.findIndex((g) => g.id === id);
+    const oldName = idx >= 0 ? previewState.config.proxyGroups[idx].name : null;
     if (idx >= 0) previewState.config.proxyGroups[idx] = next;
     else previewState.config.proxyGroups.push(next);
+
+    // Keep previewProxies.groups live-synced so newly created/edited groups render immediately
+    const physicalPool = (
+      previewProxies.allNodes && previewProxies.allNodes.length > 0
+        ? previewProxies.allNodes
+        : previewProxies.groups[0]?.nodes.filter(
+            (n) =>
+              n.nodeType !== "URLTest" &&
+              n.nodeType !== "Fallback" &&
+              n.nodeType !== "Direct" &&
+              n.nodeType !== "Selector"
+          ) || []
+    );
+    const groupTypeLabel =
+      next.groupType === "url-test"
+        ? "URLTest"
+        : next.groupType === "fallback"
+          ? "Fallback"
+          : next.groupType === "load-balance"
+            ? "LoadBalance"
+            : "Selector";
+    let matchedNodes = physicalPool;
+    if (cleanedNodes.length > 0) {
+      const selSet = new Set(cleanedNodes);
+      matchedNodes = physicalPool.filter((n) => selSet.has(n.name));
+    } else {
+      if (next.subscriptionIds.length > 0) {
+        const subSet = new Set(next.subscriptionIds);
+        matchedNodes = matchedNodes.filter(
+          (n) => n.subscriptionId && subSet.has(n.subscriptionId)
+        );
+      }
+      if (next.filter.trim()) {
+        try {
+          const pat = next.filter.trim().replace(/^\(\?i\)/, "");
+          const re = new RegExp(pat, "i");
+          matchedNodes = matchedNodes.filter((n) => re.test(n.name));
+        } catch {
+          // ignore invalid regex in preview
+        }
+      }
+    }
+    const liveGroup = {
+      name: next.name,
+      groupType: groupTypeLabel,
+      now: matchedNodes[0]?.name ?? null,
+      nodes: matchedNodes.map((n) => ({ ...n })),
+    };
+    const liveIdx = previewProxies.groups.findIndex(
+      (g) => g.name === (oldName ?? next.name)
+    );
+    if (liveIdx >= 0) previewProxies.groups[liveIdx] = liveGroup;
+    else previewProxies.groups.push(liveGroup);
+
     return structuredClone(previewState);
   },
   async deleteProxyGroup(id: string): Promise<AppStateSnapshot> {
@@ -889,9 +1173,15 @@ export const api = {
         { method: "DELETE" }
       );
     }
+    const removed = previewState.config.proxyGroups.find((g) => g.id === id);
     previewState.config.proxyGroups = previewState.config.proxyGroups.filter(
       (g) => g.id !== id
     );
+    if (removed) {
+      previewProxies.groups = previewProxies.groups.filter(
+        (g) => g.name !== removed.name
+      );
+    }
     return structuredClone(previewState);
   },
   async reorderProxyGroups(ids: string[]): Promise<AppStateSnapshot> {
@@ -969,6 +1259,80 @@ export const api = {
     if (target) target.updatedAt = "刚刚";
     return structuredClone(previewRuleProviders);
   },
+  async queryRulesetEntries(
+    name: string,
+    query = "",
+    offset = 0,
+    limit = 100
+  ): Promise<RuleSetEntriesPage> {
+    if (isTauri()) {
+      return invoke("query_ruleset_entries", { name, query, offset, limit });
+    }
+    if (isOpenWrt()) {
+      throw new Error("OpenWrt 端为节省路由器内存，不提供内置规则集明细解码");
+    }
+    const meta = previewRuleProviders.find((p) => p.name === name);
+    const behavior = meta?.behavior || "domain";
+    const pool = PREVIEW_RULESET_SAMPLES[name] ?? [
+      `+.${name}.com`,
+      `api.${name}.com`,
+      `cdn.${name}.net`,
+    ];
+    const q = query.trim().toLowerCase();
+    const matched = q
+      ? pool.filter((e) => e.toLowerCase().includes(q) || q.includes(e.replace(/^\+\./, "").toLowerCase()))
+      : pool;
+    return {
+      name,
+      behavior,
+      totalCount: meta?.ruleCount ?? pool.length,
+      matchedCount: matched.length,
+      offset,
+      limit,
+      entries: matched.slice(offset, offset + limit),
+      source: meta?.updatedAt ? "runtime" : "embedded",
+      updatedAt: meta?.updatedAt ?? null,
+    };
+  },
+  async searchAllRulesets(
+    query: string,
+    limitPerSet = 5
+  ): Promise<RuleSetGlobalMatch[]> {
+    if (isTauri()) {
+      return invoke("search_all_rulesets", { query, limitPerSet });
+    }
+    if (isOpenWrt()) {
+      return [];
+    }
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const results: RuleSetGlobalMatch[] = [];
+    for (const p of previewRuleProviders) {
+      const pool = PREVIEW_RULESET_SAMPLES[p.name] ?? [];
+      const hits = pool.filter(
+        (e) =>
+          e.toLowerCase().includes(q) ||
+          (p.behavior === "domain" &&
+            q.endsWith(e.replace(/^\+\./, "").toLowerCase())) ||
+          (p.behavior === "ipcidr" && q.startsWith(e.split(".")[0] + "."))
+      );
+      if (hits.length > 0) {
+        const bound = previewState.config.rules.find(
+          (r) => r.ruleType === "RULE-SET" && r.payload === p.name
+        );
+        results.push({
+          name: p.name,
+          behavior: p.behavior,
+          totalCount: p.ruleCount,
+          matchedCount: hits.length,
+          sampleEntries: hits.slice(0, limitPerSet),
+          action: bound?.action ?? null,
+          enabled: bound?.enabled ?? false,
+        });
+      }
+    }
+    return results;
+  },
   async saveRule(rule: CustomRule): Promise<AppStateSnapshot> {
     if (isTauri()) return invoke("save_rule", { rule });
     if (isOpenWrt()) {
@@ -1010,10 +1374,128 @@ export const api = {
     previewState.config.rules = previewState.config.rules.filter((x) => x.id !== id);
     return structuredClone(previewState);
   },
+  async getLanDevices(): Promise<LanDeviceItem[]> {
+    if (isOpenWrt()) {
+      return owrtFetch<LanDeviceItem[]>("/api/lan-devices");
+    }
+    const policies = previewState.config.devicePolicies ?? [];
+    const base: LanDeviceItem[] = [
+      {
+        ip: "192.168.1.50",
+        mac: "aa:bb:cc:11:22:50",
+        hostname: "Apple-TV",
+        remark: "客厅电视",
+        online: true,
+        activeConnections: 6,
+        downloadBytes: 42_500_000,
+        uploadBytes: 1_800_000,
+        policyId: null,
+        action: "FOLLOW",
+        enabled: false,
+        manual: false,
+      },
+      {
+        ip: "192.168.1.60",
+        mac: "aa:bb:cc:11:22:60",
+        hostname: "Synology-NAS",
+        remark: "群晖 NAS",
+        online: true,
+        activeConnections: 14,
+        downloadBytes: 512_000_000,
+        uploadBytes: 128_000_000,
+        policyId: null,
+        action: "FOLLOW",
+        enabled: false,
+        manual: false,
+      },
+    ];
+    for (const dev of base) {
+      const p = policies.find((x) => x.ip === dev.ip);
+      if (p) {
+        dev.policyId = p.id;
+        dev.remark = p.name || dev.remark;
+        dev.action = p.enabled ? p.action : "FOLLOW";
+        dev.enabled = p.enabled;
+      }
+    }
+    for (const p of policies) {
+      if (!base.some((d) => d.ip === p.ip)) {
+        base.push({
+          ip: p.ip,
+          mac: p.mac,
+          hostname: "",
+          remark: p.name,
+          online: false,
+          activeConnections: 0,
+          downloadBytes: 0,
+          uploadBytes: 0,
+          policyId: p.id,
+          action: p.enabled ? p.action : "FOLLOW",
+          enabled: p.enabled,
+          manual: true,
+        });
+      }
+    }
+    return base;
+  },
+  async saveDevicePolicy(policy: DevicePolicy): Promise<AppStateSnapshot> {
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>("/api/device-policies", {
+        method: "POST",
+        body: JSON.stringify(policy),
+      });
+    }
+    const list = [...(previewState.config.devicePolicies ?? [])];
+    const isFollow = !policy.action || policy.action === "FOLLOW";
+    const idx = list.findIndex((x) => (policy.id && x.id === policy.id) || x.ip === policy.ip);
+    if (isFollow && !policy.name.trim()) {
+      if (idx >= 0) list.splice(idx, 1);
+    } else if (idx >= 0) {
+      list[idx] = { ...policy, id: list[idx].id, enabled: !isFollow };
+    } else {
+      list.unshift({
+        ...policy,
+        id: policy.id || `dev-${Date.now().toString(36)}`,
+        enabled: !isFollow,
+      });
+    }
+    previewState.config.devicePolicies = list;
+    return structuredClone(previewState);
+  },
+  async deleteDevicePolicy(id: string): Promise<AppStateSnapshot> {
+    if (isOpenWrt()) {
+      return owrtFetch<AppStateSnapshot>(
+        `/api/device-policies/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
+    }
+    previewState.config.devicePolicies = (previewState.config.devicePolicies ?? []).filter(
+      (x) => x.id !== id
+    );
+    return structuredClone(previewState);
+  },
   async getProxies(): Promise<ProxiesOverview> {
     if (isTauri()) return invoke("get_proxies");
     if (isOpenWrt()) return owrtFetch<ProxiesOverview>("/api/proxies");
-    return structuredClone(previewProxies);
+    const cloned = structuredClone(previewProxies);
+    if (!cloned.allNodes || cloned.allNodes.length === 0) {
+      const seen = new Set<string>();
+      const list = [];
+      for (const n of cloned.groups[0]?.nodes ?? []) {
+        if (
+          n.nodeType !== "URLTest" &&
+          n.nodeType !== "Fallback" &&
+          n.nodeType !== "Direct" &&
+          n.nodeType !== "Selector" &&
+          !seen.has(n.name)
+        ) {
+          seen.add(n.name);
+          list.push(n);
+        }
+      }
+      cloned.allNodes = list;
+    }
+    return cloned;
   },
   async selectProxy(group: string, name: string): Promise<void> {
     if (isTauri()) return invoke("select_proxy", { group, name });
@@ -1081,6 +1563,11 @@ export const api = {
     previewConnections.downloadTotal += Math.floor(140_000 + Math.random() * 480_000);
     previewConnections.uploadTotal += Math.floor(18_000 + Math.random() * 64_000);
     return structuredClone(previewConnections);
+  },
+  async getSystemProcesses(): Promise<SystemAppProcess[]> {
+    if (isTauri()) return invoke("get_system_processes");
+    if (isOpenWrt()) return [];
+    return structuredClone(previewSystemProcesses);
   },
   async closeConnection(id: string): Promise<void> {
     if (isTauri()) return invoke("close_connection", { id });

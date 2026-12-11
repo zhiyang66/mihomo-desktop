@@ -1,133 +1,236 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import {
-  ArrowLeft,
   ArrowRight,
-  FolderPlus,
-  GripVertical,
+  ArrowUpRight,
+  CheckCircle2,
+  Database,
+  Eye,
+  Loader2,
+  MonitorSmartphone,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { formatProviderTime } from "../lib/format";
 import type {
   CustomProxyGroup,
   CustomRule,
+  DevicePolicy,
   RuleProviderItem,
+  RuleSetGlobalMatch,
+  RuntimeMode,
   Subscription,
   SubscriptionInspection,
 } from "../types";
+import { HelpTip } from "./HelpTip";
+import {
+  BUILTIN_PROVIDER_LABELS,
+  convertRulesetEntryToRuleDraft,
+  findExistingManualRule,
+} from "./RuleSetViewerModal";
 import { SelectMenu } from "./SelectMenu";
 
 interface RulesViewProps {
+  runtimeMode?: RuntimeMode;
   useClientRules: boolean;
   subscriptions: Subscription[];
   activeSingleSubId?: string | null;
   proxyGroups: CustomProxyGroup[];
   rules: CustomRule[];
+  devicePolicies?: DevicePolicy[];
   ruleProviders: RuleProviderItem[];
   updatingProvider: string | null;
   searchQuery: string;
-  onGoSettings: () => void;
-  onToggleClientRules?: (enable: boolean) => void;
-  onCreateGroup: () => void;
-  onEditGroup: (group: CustomProxyGroup) => void;
-  onReorderGroups: (ids: string[]) => void;
+  onGoSubscriptions: () => void;
+  onGoDevices?: () => void;
   onApplyBuiltinRuleset: () => void;
   onUpdateRuleProvider: (name: string) => void;
+  onInspectRuleset: (name: string, currentAction?: string | null, initialQuery?: string) => void;
+  onMigrateRulesetEntry: (draft: CustomRule) => void;
   onCreateRule: () => void;
   onEditRule: (rule: CustomRule) => void;
+  onDeleteRule?: (rule: CustomRule) => void;
   onToggleRule: (id: string, enabled: boolean) => void;
 }
 
-const RULE_TABS = [
+type RulesSubTab = "manual" | "builtin" | "providers";
+
+const MANUAL_FILTER_TABS = [
   { id: "ALL", label: "全部" },
-  { id: "RULE-SET", label: "规则集" },
+  { id: "PROCESS-NAME", label: "进程应用" },
   { id: "DOMAIN_ALL", label: "域名" },
-  { id: "GEOSITE", label: "站点集合" },
-  { id: "GEOIP", label: "IP 归属地" },
-  { id: "IP-CIDR", label: "IP 网段" },
-  { id: "PROCESS-NAME", label: "进程" },
+  { id: "IP_ALL", label: "IP / 归属地" },
+  { id: "RULE-SET", label: "内置规则集" },
 ] as const;
 
-const FEATURED_PROVIDERS = [
-  { name: "geosite-cn", fallbackDesc: "国内域名直连集 (MetaCubeX .mrs)" },
-  { name: "geoip-cn", fallbackDesc: "国内 IP 归属地直连集 (.mrs)" },
-  { name: "reject-ads", fallbackDesc: "广告与追踪拦截集 (.mrs)" },
+const FEATURED_PROVIDER_NAMES = [
+  "geosite-cn",
+  "geoip-cn",
+  "reject-ads",
+  "ai-intl",
+  "google",
 ];
 
-function groupTypeTag(t: string): { label: string; cls: string } {
-  switch (t) {
-    case "url-test":
-      return { label: "自动", cls: "badge badge-success" };
-    case "fallback":
-      return { label: "容灾", cls: "badge badge-warning" };
-    case "load-balance":
-      return { label: "均衡", cls: "badge badge-neutral" };
+function isBuiltinRule(r: CustomRule): boolean {
+  return r.id.startsWith("builtin-");
+}
+
+function ruleTypeZh(ruleType: string): string {
+  switch (ruleType) {
+    case "PROCESS-NAME":
+      return "进程应用";
+    case "DOMAIN":
+      return "精确域名";
+    case "DOMAIN-SUFFIX":
+      return "域名后缀";
+    case "DOMAIN-KEYWORD":
+      return "域名关键字";
+    case "IP-CIDR":
+      return "IPv4 网段";
+    case "IP-CIDR6":
+      return "IPv6 网段";
+    case "GEOIP":
+      return "IP 归属地";
+    case "GEOSITE":
+      return "站点集合";
+    case "RULE-SET":
+      return "内置规则集";
+    case "MATCH":
+      return "兜底";
     default:
-      return { label: "手动", cls: "badge badge-primary" };
+      return ruleType;
   }
 }
 
-function formatProviderTime(updatedAt?: string | null): string {
-  if (!updatedAt) return "待同步";
-  const ts = Date.parse(updatedAt);
-  if (Number.isNaN(ts)) return updatedAt;
-  const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
-  if (mins < 1) return "刚刚更新";
-  if (mins < 60) return `${mins} 分钟前更新`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} 小时前更新`;
-  return `${Math.floor(hrs / 24)} 天前更新`;
+function matchesManualCategory(ruleType: string, filterId: string): boolean {
+  if (filterId === "ALL") return true;
+  if (filterId === "DOMAIN_ALL") {
+    return (
+      ruleType === "DOMAIN" ||
+      ruleType === "DOMAIN-SUFFIX" ||
+      ruleType === "DOMAIN-KEYWORD"
+    );
+  }
+  if (filterId === "IP_ALL") {
+    return (
+      ruleType === "IP-CIDR" ||
+      ruleType === "IP-CIDR6" ||
+      ruleType === "GEOIP" ||
+      ruleType === "GEOSITE"
+    );
+  }
+  return ruleType === filterId;
 }
 
-interface CardDragState {
-  id: string;
-  name: string;
-  startX: number;
-  startY: number;
-  x: number;
-  y: number;
-  active: boolean;
+function sceneCategoryForRule(
+  r: CustomRule
+): { key: string; title: string; order: number } {
+  if (r.action === "DIRECT") {
+    if (r.payload.includes("private")) {
+      return { key: "lan-direct", title: "内网与局域网直连", order: 1 };
+    }
+    return { key: "cn-direct", title: "国内服务与网站直连", order: 8 };
+  }
+  if (r.action === "REJECT" || r.action === "广告拦截") {
+    return { key: "reject", title: "广告与隐私拦截", order: 2 };
+  }
+  if (r.action === "AI 服务") {
+    return { key: "ai", title: "AI 服务与 Google", order: 3 };
+  }
+  if (r.action === "Streaming 流媒体") {
+    return { key: "streaming", title: "流媒体影音解锁", order: 4 };
+  }
+  if (r.action === "社交与通讯") {
+    return { key: "social", title: "社交与即时通讯", order: 5 };
+  }
+  if (r.action === "开发与 GitHub") {
+    return { key: "dev", title: "开发与 GitHub", order: 6 };
+  }
+  if (r.action === "苹果与微软" || r.action === "游戏平台") {
+    return { key: "ecosystem", title: "苹果、微软与游戏平台", order: 7 };
+  }
+  return { key: "proxy-other", title: "海外通用代理", order: 9 };
 }
 
 export function RulesView({
+  runtimeMode = "desktop",
   useClientRules,
   subscriptions,
   activeSingleSubId,
   proxyGroups,
   rules,
+  devicePolicies = [],
   ruleProviders,
   updatingProvider,
   searchQuery,
-  onGoSettings,
-  onToggleClientRules,
-  onCreateGroup,
-  onEditGroup,
-  onReorderGroups,
+  onGoSubscriptions,
+  onGoDevices,
   onApplyBuiltinRuleset,
   onUpdateRuleProvider,
+  onInspectRuleset,
+  onMigrateRulesetEntry,
   onCreateRule,
   onEditRule,
+  onDeleteRule,
   onToggleRule,
 }: RulesViewProps) {
-  const [ruleTab, setRuleTab] = useState<string>("ALL");
-  const [drag, setDrag] = useState<CardDragState | null>(null);
-  const [dragOverId, setDragOverId] = useState<string | null>(null);
-
-  const gridRef = useRef<HTMLDivElement>(null);
-  const suppressClickRef = useRef(false);
-  const dragRef = useRef(drag);
-  dragRef.current = drag;
-  const dragOverRef = useRef(dragOverId);
-  dragOverRef.current = dragOverId;
-  const groupsRef = useRef(proxyGroups);
-  groupsRef.current = proxyGroups;
+  const [subTab, setSubTab] = useState<RulesSubTab>("manual");
+  const [manualFilter, setManualFilter] = useState<string>("ALL");
+  const isOpenWrt = runtimeMode === "openwrt";
+  const canInspectRulesets = !isOpenWrt;
 
   const [selectedSubId, setSelectedSubId] = useState<string>(
     activeSingleSubId || subscriptions[0]?.id || ""
   );
   const [inspection, setInspection] = useState<SubscriptionInspection | null>(null);
+
+  // Cross-ruleset reverse lookup state (Tab 3)
+  const [lookupInput, setLookupInput] = useState("");
+  const [lookupDebounced, setLookupDebounced] = useState("");
+  const [lookupResults, setLookupResults] = useState<RuleSetGlobalMatch[]>([]);
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const lookupSeqRef = useRef(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setLookupDebounced(lookupInput.trim());
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [lookupInput]);
+
+  useEffect(() => {
+    if (subTab !== "providers" || !canInspectRulesets) return;
+    if (!lookupDebounced) {
+      setLookupResults([]);
+      setLookupError(null);
+      setLookupLoading(false);
+      return;
+    }
+    const seq = ++lookupSeqRef.current;
+    setLookupLoading(true);
+    setLookupError(null);
+    api
+      .searchAllRulesets(lookupDebounced, 4)
+      .then((res) => {
+        if (seq !== lookupSeqRef.current) return;
+        setLookupResults(res);
+      })
+      .catch((err) => {
+        if (seq !== lookupSeqRef.current) return;
+        setLookupError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (seq === lookupSeqRef.current) setLookupLoading(false);
+      });
+  }, [subTab, lookupDebounced, canInspectRulesets]);
 
   useEffect(() => {
     const exists = subscriptions.some((s) => s.id === selectedSubId);
@@ -157,88 +260,169 @@ export function RulesView({
     };
   }, [useClientRules, selectedSubId]);
 
-  const onReorderGroupsRef = useRef(onReorderGroups);
-  onReorderGroupsRef.current = onReorderGroups;
-
-  // Pointer-event custom drag sorting for 4-column proxy group cards
-  useEffect(() => {
-    if (!drag) return;
-
-    const onMove = (e: PointerEvent) => {
-      const cur = dragRef.current;
-      if (!cur) return;
-      const moved = cur.active || Math.hypot(e.clientX - cur.startX, e.clientY - cur.startY) > 5;
-      setDrag({ ...cur, x: e.clientX, y: e.clientY, active: moved });
-
-      if (!moved || !gridRef.current) return;
-      const cards = gridRef.current.querySelectorAll<HTMLElement>("[data-group-card-id]");
-      let hovered: string | null = null;
-      cards.forEach((el) => {
-        const gid = el.getAttribute("data-group-card-id");
-        if (!gid || gid === cur.id) return;
-        const rect = el.getBoundingClientRect();
-        if (
-          e.clientX >= rect.left &&
-          e.clientX <= rect.right &&
-          e.clientY >= rect.top &&
-          e.clientY <= rect.bottom
-        ) {
-          hovered = gid;
-        }
-      });
-      setDragOverId(hovered);
-    };
-
-    const onUp = () => {
-      const cur = dragRef.current;
-      const targetId = dragOverRef.current;
-      if (cur?.active) {
-        suppressClickRef.current = true;
-        window.setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 60);
-        if (targetId && targetId !== cur.id) {
-          const ids = groupsRef.current.map((g) => g.id);
-          const from = ids.indexOf(cur.id);
-          const to = ids.indexOf(targetId);
-          if (from >= 0 && to >= 0) {
-            const copy = [...ids];
-            const [item] = copy.splice(from, 1);
-            copy.splice(to, 0, item);
-            onReorderGroupsRef.current(copy);
-          }
-        }
-      }
-      setDrag(null);
-      setDragOverId(null);
-    };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-    };
-  }, [Boolean(drag)]);
-
   const providerMap = useMemo(
     () => new Map(ruleProviders.map((p) => [p.name, p])),
     [ruleProviders]
   );
 
-  const top3Providers = useMemo(() => {
-    return FEATURED_PROVIDERS.map((fp) => {
-      const live = providerMap.get(fp.name);
-      return {
-        name: fp.name,
-        subtitle: live
-          ? `${live.ruleCount.toLocaleString()} 条规则 · ${formatProviderTime(live.updatedAt)}`
-          : fp.fallbackDesc,
-      };
+  // Map enabled builtin RULE-SET payload -> action for quick status display in Tab 3
+  const providerActionMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const r of rules) {
+      if (r.enabled && r.ruleType === "RULE-SET" && !m.has(r.payload)) {
+        m.set(r.payload, r.action);
+      }
+    }
+    return m;
+  }, [rules]);
+
+  const manualRules = useMemo(
+    () => rules.filter((r) => !isBuiltinRule(r)),
+    [rules]
+  );
+  const builtinRules = useMemo(
+    () => rules.filter((r) => isBuiltinRule(r)),
+    [rules]
+  );
+
+  const activeDevicePolicyCount = useMemo(
+    () =>
+      devicePolicies.filter((d) => d.enabled && d.action && d.action !== "FOLLOW")
+        .length,
+    [devicePolicies]
+  );
+
+  const singleSubGroupNameSet = useMemo(
+    () => new Set((inspection?.groups || []).map((g) => g.name)),
+    [inspection]
+  );
+
+  const q = searchQuery.trim().toLowerCase();
+
+  // Search-filtered manual rules (BEFORE sub-category filter) so top tab & sub-tab counts always match 100%
+  const searchMatchedManualRules = useMemo(() => {
+    if (!q) return manualRules;
+    return manualRules.filter(
+      (r) =>
+        r.payload.toLowerCase().includes(q) ||
+        r.action.toLowerCase().includes(q) ||
+        r.comment.toLowerCase().includes(q) ||
+        r.ruleType.toLowerCase().includes(q) ||
+        ruleTypeZh(r.ruleType).includes(q)
+    );
+  }, [manualRules, q]);
+
+  const visibleManualFilterTabs = useMemo(
+    () =>
+      isOpenWrt
+        ? MANUAL_FILTER_TABS.filter((t) => t.id !== "PROCESS-NAME")
+        : MANUAL_FILTER_TABS,
+    [isOpenWrt]
+  );
+
+  const effectiveManualFilter =
+    isOpenWrt && manualFilter === "PROCESS-NAME" ? "ALL" : manualFilter;
+
+  const manualCategoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const t of visibleManualFilterTabs) {
+      counts[t.id] = searchMatchedManualRules.filter((r) =>
+        matchesManualCategory(r.ruleType, t.id)
+      ).length;
+    }
+    return counts;
+  }, [searchMatchedManualRules, visibleManualFilterTabs]);
+
+  const filteredManualRules = useMemo(
+    () =>
+      searchMatchedManualRules.filter((r) =>
+        matchesManualCategory(r.ruleType, effectiveManualFilter)
+      ),
+    [searchMatchedManualRules, effectiveManualFilter]
+  );
+
+  const builtinSceneGroups = useMemo(() => {
+    const filtered = builtinRules.filter((r) => {
+      if (!q) return true;
+      return (
+        r.payload.toLowerCase().includes(q) ||
+        r.action.toLowerCase().includes(q) ||
+        r.comment.toLowerCase().includes(q) ||
+        r.ruleType.toLowerCase().includes(q) ||
+        ruleTypeZh(r.ruleType).includes(q)
+      );
     });
-  }, [providerMap]);
+    const buckets = new Map<
+      string,
+      { key: string; title: string; order: number; items: CustomRule[] }
+    >();
+    for (const r of filtered) {
+      const cat = sceneCategoryForRule(r);
+      const entry = buckets.get(cat.key);
+      if (entry) {
+        entry.items.push(r);
+      } else {
+        buckets.set(cat.key, { ...cat, items: [r] });
+      }
+    }
+    return Array.from(buckets.values()).sort((a, b) => a.order - b.order);
+  }, [builtinRules, q]);
+
+  const filteredBuiltinCount = useMemo(
+    () => builtinSceneGroups.reduce((acc, g) => acc + g.items.length, 0),
+    [builtinSceneGroups]
+  );
+
+  const inspectedRules = useMemo(() => {
+    const list = inspection?.rules || [];
+    if (!q) return list;
+    return list.filter(
+      (r) =>
+        r.payload.toLowerCase().includes(q) ||
+        r.target.toLowerCase().includes(q) ||
+        r.ruleType.toLowerCase().includes(q)
+    );
+  }, [inspection, q]);
+
+  const allProvidersList = useMemo(() => {
+    const list: {
+      name: string;
+      label: string;
+      live?: RuleProviderItem;
+      action?: string;
+    }[] = [];
+    const seen = new Set<string>();
+    for (const name of FEATURED_PROVIDER_NAMES) {
+      seen.add(name);
+      list.push({
+        name,
+        label: BUILTIN_PROVIDER_LABELS[name] || name,
+        live: providerMap.get(name),
+        action: providerActionMap.get(name),
+      });
+    }
+    for (const p of ruleProviders) {
+      if (seen.has(p.name)) continue;
+      seen.add(p.name);
+      list.push({
+        name: p.name,
+        label: BUILTIN_PROVIDER_LABELS[p.name] || p.name,
+        live: p,
+        action: providerActionMap.get(p.name),
+      });
+    }
+    return list;
+  }, [ruleProviders, providerMap, providerActionMap]);
+
+  const displayedProviders = useMemo(() => {
+    if (!q) return allProvidersList;
+    return allProvidersList.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.label.toLowerCase().includes(q) ||
+        (p.action || "").toLowerCase().includes(q)
+    );
+  }, [allProvidersList, q]);
 
   const totalEffectiveRuleCount = useMemo(() => {
     let total = 0;
@@ -253,97 +437,7 @@ export function RulesView({
     return total;
   }, [rules, providerMap]);
 
-  const matchesRuleTab = (ruleType: string) => {
-    if (ruleTab === "ALL") return true;
-    if (ruleTab === "DOMAIN_ALL") {
-      return (
-        ruleType === "DOMAIN" ||
-        ruleType === "DOMAIN-SUFFIX" ||
-        ruleType === "DOMAIN-KEYWORD"
-      );
-    }
-    return ruleType === ruleTab;
-  };
-
-  const filteredRules = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return rules.filter((r) => {
-      if (!matchesRuleTab(r.ruleType)) return false;
-      if (
-        q &&
-        !r.payload.toLowerCase().includes(q) &&
-        !r.action.toLowerCase().includes(q) &&
-        !r.comment.toLowerCase().includes(q) &&
-        !r.ruleType.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [rules, ruleTab, searchQuery]);
-
-  const singleSubGroupNameSet = useMemo(
-    () => new Set((inspection?.groups || []).map((g) => g.name)),
-    [inspection]
-  );
-
-  const singleSubPinnedRules = useMemo(() => {
-    return rules.filter((r) => {
-      if (r.id.startsWith("builtin-") || r.ruleType === "RULE-SET") return false;
-      return (
-        r.action === "DIRECT" ||
-        r.action === "REJECT" ||
-        singleSubGroupNameSet.has(r.action)
-      );
-    });
-  }, [rules, singleSubGroupNameSet]);
-
-  const filteredSinglePinnedRules = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return singleSubPinnedRules.filter((r) => {
-      if (!matchesRuleTab(r.ruleType)) return false;
-      if (
-        q &&
-        !r.payload.toLowerCase().includes(q) &&
-        !r.action.toLowerCase().includes(q) &&
-        !r.comment.toLowerCase().includes(q) &&
-        !r.ruleType.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [singleSubPinnedRules, ruleTab, searchQuery]);
-
-  const inspectedRules = useMemo(() => {
-    const list = inspection?.rules || [];
-    const q = searchQuery.trim().toLowerCase();
-    return list.filter((r) => {
-      if (!matchesRuleTab(r.ruleType)) return false;
-      if (
-        q &&
-        !r.payload.toLowerCase().includes(q) &&
-        !r.target.toLowerCase().includes(q) &&
-        !r.ruleType.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [inspection, ruleTab, searchQuery]);
-
-  const moveGroup = (id: string, delta: -1 | 1) => {
-    const ids = proxyGroups.map((g) => g.id);
-    const idx = ids.indexOf(id);
-    const nextIdx = idx + delta;
-    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
-    const copy = [...ids];
-    const [item] = copy.splice(idx, 1);
-    copy.splice(nextIdx, 0, item);
-    onReorderGroups(copy);
-  };
-
-  const renderTargetCell = (action: string) => {
+  const renderTargetBadge = (action: string) => {
     if (action === "DIRECT") {
       return <span className="badge badge-success">Direct 本地直连</span>;
     }
@@ -354,656 +448,762 @@ export function RulesView({
         </span>
       );
     }
-    return (
-      <span style={{ fontSize: 13, fontWeight: 500, color: "var(--primary)" }}>
-        {action}
-      </span>
-    );
+    return <span className="badge badge-primary">{action}</span>;
   };
 
-  const defaultFallbackTarget = proxyGroups[0]?.name || "DIRECT";
+  const defaultFallbackTarget = useClientRules
+    ? proxyGroups[0]?.name || "Proxy 节点选择"
+    : inspection?.groups[0]?.name || "DIRECT";
 
   return (
     <div className="workspace-inner">
-      {/* Section 1: 3-Column Rule Providers Status (only active in client-rules multi-sub mode) */}
-      {useClientRules && (
-        <section aria-label="规则集状态" className="provider-grid-3">
-          {top3Providers.map((prov) => (
-            <article key={prov.name} className="card provider-card">
-              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                <span className="section-title mono" style={{ fontSize: 14 }}>
-                  {prov.name}
-                </span>
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: 12.5,
-                    color: "var(--text-sub)",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {prov.subtitle}
-                </span>
-              </div>
+      {/* Row 1: Compact Match Priority Strip + Mode Capsule */}
+      <section aria-label="规则匹配优先级" className="card rule-priority-bar">
+        <div className="rule-priority-flow">
+          <span className="rule-priority-label">匹配顺序</span>
+
+          {isOpenWrt && (
+            <>
               <button
                 type="button"
-                className="btn btn-icon provider-refresh-btn"
-                disabled={updatingProvider === prov.name}
-                onClick={() => onUpdateRuleProvider(prov.name)}
-                title={`更新规则集 ${prov.name}`}
-                aria-label={`更新 ${prov.name}`}
+                className="rule-priority-step clickable"
+                onClick={() => onGoDevices?.()}
+                title="点击前往管理 OpenWrt 局域网设备策略"
               >
-                <RefreshCw
-                  size={15}
-                  className={updatingProvider === prov.name ? "is-spinning" : ""}
-                />
-              </button>
-            </article>
-          ))}
-        </section>
-      )}
-
-      {/* Section 2: Subscription Source Selector — ONLY shown when Multi-Sub Mode is OFF */}
-      {!useClientRules && (
-        <section aria-label="订阅分组与规则来源" className="card sub-mode-bar">
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              gap: 12,
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span
-                style={{
-                  fontSize: 13,
-                  fontWeight: 500,
-                  color: "var(--text)",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                订阅来源：
-              </span>
-              <div style={{ width: 220 }}>
-                <SelectMenu
-                  ariaLabel="选择订阅来源"
-                  value={selectedSubId}
-                  onChange={setSelectedSubId}
-                  options={
-                    subscriptions.length > 0
-                      ? subscriptions.map((s) => ({ value: s.id, label: s.name }))
-                      : [{ value: "", label: "暂无订阅配置" }]
-                  }
-                />
-              </div>
-            </div>
-            <span style={{ fontSize: 13, color: "var(--text-sub)" }}>
-              未开启多合一模式时，采用所选订阅自带分组与规则，并自动置顶你的自定义规则
-            </span>
-          </div>
-
-          {onToggleClientRules ? (
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text)" }}>
-                开启多合一
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-label="开启多合一模式"
-                aria-checked={false}
-                className="switch sm"
-                onClick={() => onToggleClientRules(true)}
-              >
-                <span className="switch-thumb" />
-              </button>
-            </div>
-          ) : (
-            <button type="button" className="text-link" onClick={onGoSettings}>
-              前往设置开启多合一
-            </button>
-          )}
-        </section>
-      )}
-
-      {/* Section 3: Proxy Group Management (4-column grid + pointer-event drag sort) */}
-      <section
-        aria-label="客户端代理分组管理"
-        className="card card-pad"
-        style={{ display: "flex", flexDirection: "column", gap: 12 }}
-      >
-        <div className="section-head-row">
-          <div>
-            <h2 className="section-title">
-              代理分组管理
-              {useClientRules && proxyGroups.length > 0 && (
-                <span
-                  className="badge badge-neutral mono"
-                  style={{ marginLeft: 8, verticalAlign: "middle" }}
-                >
-                  {proxyGroups.length} 组
-                </span>
-              )}
-            </h2>
-            <p className="section-sub">
-              {useClientRules
-                ? "点击卡片编辑分组，按住左侧手柄拖拽或点击箭头自定义排序（同步生效至「代理」页）"
-                : "只读展示所选订阅自带的策略分组（前往设置开启多合一模式后可自定义管理与排序）"}
-            </p>
-          </div>
-
-          {useClientRules && (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={onApplyBuiltinRuleset}
-                title="一键应用内置 10 组策略分组与 MetaCubeX .mrs 分流规则"
-              >
-                <RotateCcw size={14} style={{ color: "var(--text-sub)" }} />
-                <span>恢复推荐内置规则</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={onCreateGroup}
-              >
-                <FolderPlus size={15} style={{ color: "var(--primary)" }} />
-                <span>新建分组</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {useClientRules ? (
-          proxyGroups.length === 0 ? (
-            <div
-              style={{
-                padding: "20px 12px",
-                textAlign: "center",
-                borderRadius: "var(--radius-sm)",
-                background: "var(--surface-low)",
-                border: "1px dashed var(--border)",
-                color: "var(--text-sub)",
-                fontSize: 13,
-              }}
-            >
-              当前未导入订阅，暂未生成策略分组。导入并启用订阅后将自动加载内置策略分组，也可点击右上角「新建分组」。
-            </div>
-          ) : (
-            <div className="group-mgmt-grid-4" ref={gridRef}>
-              {proxyGroups.map((g, idx) => {
-                const tag = groupTypeTag(g.groupType);
-                const enabledSubCount = subscriptions.filter((s) => s.enabled).length;
-                const isSelf = Boolean(drag?.active && drag.id === g.id);
-
-                    const groupTooltip = [
-                      `${g.name} (${tag.label} · ${g.groupType})`,
-                      g.comment || `合并 ${enabledSubCount} 个启用订阅`,
-                      g.filter ? `筛选正则：${g.filter}` : null,
-                      g.groupType !== "select" ? `测速间隔：${g.interval}s` : null,
-                    ]
-                      .filter(Boolean)
-                      .join("\n");
-
-                return (
-                  <div
-                    key={g.id}
-                    data-group-card-id={g.id}
-                    onClick={() => {
-                      if (!suppressClickRef.current) onEditGroup(g);
-                    }}
-                    className={`group-mini-card ${
-                      dragOverId === g.id ? "drag-over" : ""
-                    } ${isSelf ? "dragging" : ""}`}
-                    title={groupTooltip}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 4,
-                          minWidth: 0,
-                        }}
-                      >
-                        <span
-                          className="drag-handle"
-                          title="按住拖拽排序"
-                          onClick={(e) => e.stopPropagation()}
-                          onPointerDown={(e) => {
-                            if (e.button !== 0) return;
-                            e.stopPropagation();
-                            e.preventDefault();
-                            setDrag({
-                              id: g.id,
-                              name: g.name,
-                              startX: e.clientX,
-                              startY: e.clientY,
-                              x: e.clientX,
-                              y: e.clientY,
-                              active: false,
-                            });
-                          }}
-                        >
-                          <GripVertical size={13} />
-                        </span>
-                        <span
-                          className="section-title"
-                          style={{
-                            fontSize: 14,
-                            whiteSpace: "nowrap",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {g.name}
-                        </span>
-                      </div>
-                      <span className={tag.cls}>{tag.label}</span>
-                    </div>
-
-                    <span
-                      style={{
-                        fontSize: 12.5,
-                        color: "var(--text-sub)",
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {g.comment ||
-                        (g.groupType === "url-test"
-                          ? `每 ${g.interval}s 切换最低延迟`
-                          : `合并 ${enabledSubCount} 个启用订阅`)}
-                    </span>
-
-                    {proxyGroups.length > 1 && (
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          paddingTop: 2,
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span
-                          className="mono"
-                          style={{ fontSize: 10.5, color: "var(--text-muted)" }}
-                        >
-                          #{idx + 1}
-                        </span>
-                        <div style={{ display: "inline-flex", gap: 4 }}>
-                          <button
-                            type="button"
-                            className="sort-btn-mini"
-                            disabled={idx === 0}
-                            title="前移分组"
-                            onClick={() => moveGroup(g.id, -1)}
-                          >
-                            <ArrowLeft size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="sort-btn-mini"
-                            disabled={idx === proxyGroups.length - 1}
-                            title="后移分组"
-                            onClick={() => moveGroup(g.id, 1)}
-                          >
-                            <ArrowRight size={11} />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )
-        ) : (
-          <div className="group-mgmt-grid-4">
-            {!inspection || inspection.groups.length === 0 ? (
-              <div style={{ color: "var(--text-sub)", fontSize: 13 }}>
-                当前订阅暂未解析到自带策略分组（远程订阅将在内核首次拉取后缓存到本地）
-              </div>
-            ) : (
-              inspection.groups.map((ig) => (
-                <div
-                  key={ig.name}
-                  className="group-mini-card"
-                  style={{ cursor: "default" }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                    }}
-                  >
-                    <span
-                      className="section-title"
-                      style={{
-                        fontSize: 14,
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        minWidth: 0,
-                      }}
-                      title={ig.name}
-                    >
-                      {ig.name}
-                    </span>
-                    <span className="badge badge-neutral">{ig.groupType}</span>
-                  </div>
-                  <span style={{ fontSize: 12.5, color: "var(--text-sub)" }}>
-                    包含 {ig.count} 个节点 / 策略项
+                <MonitorSmartphone size={12} />
+                <span>① 局域网设备策略</span>
+                {activeDevicePolicyCount > 0 && (
+                  <span className="mono" style={{ opacity: 0.85 }}>
+                    ({activeDevicePolicyCount})
                   </span>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-      </section>
+                )}
+              </button>
+              <span className="rule-priority-arrow">→</span>
+            </>
+          )}
 
-      {/* Section 4: Separate Rule Type Filter Bar & Add Rule Trigger (Stitch 05_rules exact) */}
-      <section aria-label="规则类型筛选与新增" className="card home-toolbar">
-        <div role="tablist" aria-label="规则类型" className="seg-tabs">
-          {RULE_TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={ruleTab === t.id}
-              className={`seg-btn ${ruleTab === t.id ? "active-white" : ""}`}
-              onClick={() => setRuleTab(t.id)}
-            >
-              {t.label}
-              {t.id === "ALL"
-                ? ` (${
-                    useClientRules
-                      ? rules.length
-                      : (inspection?.totalRules ?? 0) + singleSubPinnedRules.length
-                  })`
-                : ""}
-            </button>
-          ))}
+          <button
+            type="button"
+            className={`rule-priority-step clickable ${subTab === "manual" ? "primary" : ""}`}
+            onClick={() => setSubTab("manual")}
+          >
+            <span>{isOpenWrt ? "②" : "①"} 我的手动规则</span>
+          </button>
+          <span className="rule-priority-arrow">→</span>
+
+          <button
+            type="button"
+            className={`rule-priority-step clickable ${subTab === "builtin" ? "primary" : ""}`}
+            onClick={() => setSubTab("builtin")}
+          >
+            <span>
+              {isOpenWrt ? "③" : "②"}{" "}
+              {useClientRules ? "内置场景规则" : "订阅自带规则"}
+            </span>
+          </button>
+          <span className="rule-priority-arrow">→</span>
+
+          <span className="rule-priority-step muted">
+            <span>
+              {isOpenWrt ? "④" : "③"} 兜底 ({defaultFallbackTarget})
+            </span>
+          </span>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {useClientRules && totalEffectiveRuleCount > rules.length && (
-            <span className="badge badge-primary mono">
-              实际生效 {totalEffectiveRuleCount.toLocaleString()} 条域名/IP
-            </span>
-          )}
-          {!useClientRules && singleSubPinnedRules.length > 0 && (
-            <span className="badge badge-primary mono">
-              置顶自定义 {singleSubPinnedRules.filter((r) => r.enabled).length} 条
-            </span>
-          )}
-          <button type="button" className="btn btn-primary" onClick={onCreateRule}>
-            <Plus size={15} />
-            <span>新增规则</span>
+        <div className="rule-priority-actions">
+          <button
+            type="button"
+            className="mode-status-pill"
+            onClick={onGoSubscriptions}
+            title="前往「订阅」页切换多合一合并 / 单订阅独占模式"
+          >
+            <span
+              className={`mode-status-dot ${useClientRules ? "multi" : "single"}`}
+            />
+            <span>{useClientRules ? "多合一模式" : "单订阅模式"}</span>
+            <ArrowRight size={12} style={{ opacity: 0.7 }} />
           </button>
         </div>
       </section>
 
-      {/* Section 5: Separate Rules Table Card (Stitch 05_rules exact) */}
-      <section aria-label="分流规则明细" className="card" style={{ overflow: "hidden" }}>
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th style={{ width: 150 }}>规则类型</th>
-                <th>匹配规则内容</th>
-                <th style={{ width: 190 }}>目标策略</th>
-                <th>备注 / 评论</th>
-                <th style={{ width: 120, textAlign: "right" }}>
-                  {useClientRules ? "启用 / 状态" : "来源"}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {useClientRules ? (
-                <>
-                  {filteredRules.map((r) => {
-                    const liveCnt =
-                      r.ruleType === "RULE-SET"
-                        ? providerMap.get(r.payload)?.ruleCount ?? 0
-                        : 0;
-                    const ruleTooltip = [
-                      `${r.ruleType},${r.payload},${r.action}${r.noResolve ? ",no-resolve" : ""}`,
-                      liveCnt > 0 ? `包含条目：${liveCnt.toLocaleString()} 条` : null,
-                      r.comment ? `备注：${r.comment}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join("\n");
-                    return (
-                    <tr
-                      key={r.id}
-                      className="clickable-row"
-                      style={{ opacity: r.enabled ? 1 : 0.52 }}
-                      onClick={() => onEditRule(r)}
-                      title={ruleTooltip}
-                    >
-                      <td>
-                        <span
-                          className={`tag-square mono ${
-                            r.ruleType === "RULE-SET"
-                              ? "badge-primary"
-                              : "badge-neutral"
-                          }`}
-                        >
-                          {r.ruleType}
-                        </span>
-                      </td>
-                      <td>
-                        <span
-                          className="mono"
-                          style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}
-                        >
-                          {r.payload}
-                        </span>
-                        {r.ruleType === "RULE-SET" &&
-                          (providerMap.get(r.payload)?.ruleCount ?? 0) > 0 && (
-                            <span
-                              className="tag-square badge-primary mono"
-                              style={{ marginLeft: 8, fontSize: 10.5 }}
-                            >
-                              {providerMap
-                                .get(r.payload)!
-                                .ruleCount.toLocaleString()}{" "}
-                              条
-                            </span>
-                          )}
-                        {r.noResolve && (
-                          <span
-                            className="tag-square badge-neutral mono"
-                            style={{ marginLeft: 8, fontSize: 10.5 }}
-                          >
-                            no-resolve
-                          </span>
-                        )}
-                      </td>
-                      <td>{renderTargetCell(r.action)}</td>
-                      <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
-                        {r.comment || "自定义分流规则"}
-                      </td>
-                      <td
-                        style={{ textAlign: "right" }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={r.enabled}
-                          className="switch sm"
-                          onClick={() => onToggleRule(r.id, !r.enabled)}
-                        >
-                          <span className="switch-thumb" />
-                        </button>
-                      </td>
-                    </tr>
-                    );
-                  })}
+      {/* Row 2: Tab Switcher Bar */}
+      <section aria-label="规则分类切换" className="card proxies-util-bar">
+        <div role="tablist" aria-label="规则分区" className="seg-tabs">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "manual"}
+            className={`seg-btn ${subTab === "manual" ? "active-blue" : ""}`}
+            onClick={() => setSubTab("manual")}
+          >
+            <Sparkles size={14} />
+            <span>我的规则 ({searchMatchedManualRules.length})</span>
+          </button>
 
-                  {ruleTab === "ALL" && (
-                    <tr>
-                      <td>
-                        <span className="tag-square badge-primary mono">MATCH</span>
-                      </td>
-                      <td>
-                        <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                          *
-                        </span>
-                      </td>
-                      <td>{renderTargetCell(defaultFallbackTarget)}</td>
-                      <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
-                        未命中任何规则时兜底策略
-                      </td>
-                      <td
-                        className="mono"
-                        style={{
-                          textAlign: "right",
-                          fontSize: 11,
-                          color: "var(--text-sub)",
-                        }}
-                      >
-                        兜底规则
-                      </td>
-                    </tr>
-                  )}
-                </>
-              ) : filteredSinglePinnedRules.length === 0 && inspectedRules.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={5}
-                    style={{
-                      textAlign: "center",
-                      padding: "28px 16px",
-                      color: "var(--text-sub)",
-                      fontSize: 13,
-                    }}
-                  >
-                    当前订阅未解析到匹配规则
-                  </td>
-                </tr>
-              ) : (
-                <>
-                  {filteredSinglePinnedRules.map((r) => (
-                    <tr
-                      key={`pinned-${r.id}`}
-                      className="clickable-row"
-                      style={{ opacity: r.enabled ? 1 : 0.52 }}
-                      onClick={() => onEditRule(r)}
-                      title={`${r.ruleType},${r.payload},${r.action}${r.noResolve ? ",no-resolve" : ""}`}
-                    >
-                      <td>
-                        <span className="tag-square badge-primary mono">
-                          {r.ruleType}
-                        </span>
-                      </td>
-                      <td>
-                        <span
-                          className="mono"
-                          style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}
-                        >
-                          {r.payload}
-                        </span>
-                        <span
-                          className="tag-square badge-primary"
-                          style={{ marginLeft: 8, fontSize: 10.5 }}
-                        >
-                          自定义置顶
-                        </span>
-                        {r.noResolve && (
-                          <span
-                            className="tag-square badge-neutral mono"
-                            style={{ marginLeft: 6, fontSize: 10.5 }}
-                          >
-                            no-resolve
-                          </span>
-                        )}
-                      </td>
-                      <td>{renderTargetCell(r.action)}</td>
-                      <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
-                        {r.comment || "自定义置顶规则（单订阅模式下依然优先）"}
-                      </td>
-                      <td
-                        style={{ textAlign: "right" }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={r.enabled}
-                          className="switch sm"
-                          onClick={() => onToggleRule(r.id, !r.enabled)}
-                        >
-                          <span className="switch-thumb" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                  {inspectedRules.map((ir, idx) => (
-                    <tr key={`${ir.ruleType}-${ir.payload}-${idx}`}>
-                      <td>
-                        <span
-                          className={`tag-square mono ${
-                            ir.ruleType === "MATCH" ? "badge-primary" : "badge-neutral"
-                          }`}
-                        >
-                          {ir.ruleType}
-                        </span>
-                      </td>
-                      <td className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
-                        {ir.payload}
-                      </td>
-                      <td>{renderTargetCell(ir.target)}</td>
-                      <td style={{ fontSize: 13, color: "var(--text-sub)" }}>
-                        订阅自带分流规则
-                      </td>
-                      <td
-                        className="mono"
-                        style={{
-                          textAlign: "right",
-                          fontSize: 11,
-                          color: "var(--text-sub)",
-                        }}
-                      >
-                        只读
-                      </td>
-                    </tr>
-                  ))}
-                </>
-              )}
-            </tbody>
-          </table>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "builtin"}
+            className={`seg-btn ${subTab === "builtin" ? "active-blue" : ""}`}
+            onClick={() => setSubTab("builtin")}
+          >
+            <ShieldCheck size={14} />
+            <span>
+              {useClientRules
+                ? `内置场景规则 (${filteredBuiltinCount})`
+                : `订阅自带规则 (${inspectedRules.length})`}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "providers"}
+            className={`seg-btn ${subTab === "providers" ? "active-blue" : ""}`}
+            onClick={() => setSubTab("providers")}
+          >
+            <Database size={14} />
+            <span>内置规则集 ({displayedProviders.length})</span>
+          </button>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {subTab === "manual" && (
+            <button type="button" className="btn btn-primary btn-sm" onClick={onCreateRule}>
+              <Plus size={14} />
+              <span>新增规则</span>
+            </button>
+          )}
+
+          {subTab === "builtin" && useClientRules && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onApplyBuiltinRuleset}
+              title="恢复客户端内置策略分组与推荐规则（保留你的手动规则）"
+            >
+              <RotateCcw size={13} />
+              <span>恢复推荐内置</span>
+            </button>
+          )}
+
+          {subTab === "builtin" && !useClientRules && (
+            <div style={{ width: 184 }}>
+              <SelectMenu
+                compact
+                ariaLabel="查看订阅自带规则"
+                value={selectedSubId}
+                onChange={setSelectedSubId}
+                options={
+                  subscriptions.length > 0
+                    ? subscriptions.map((s) => ({ value: s.id, label: s.name }))
+                    : [{ value: "", label: "暂无订阅" }]
+                }
+              />
+            </div>
+          )}
         </div>
       </section>
 
-      {drag?.active &&
-        createPortal(
-          <div
-            className="drag-ghost-pill"
-            style={{ left: drag.x + 14, top: drag.y - 18 }}
-          >
-            <GripVertical size={14} style={{ color: "var(--primary)" }} />
-            <span>{drag.name}</span>
-          </div>,
-          document.body
-        )}
+      {/* Tab 1: My Manual Rules */}
+      {subTab === "manual" && (
+        <section aria-label="我的手动规则" className="card rule-section-card">
+          <div className="rule-section-head">
+            <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h2 className="section-title">我的规则（手动添加）</h2>
+                <span className="badge badge-primary mono">
+                  {manualRules.filter((r) => r.enabled).length} / {manualRules.length} 条启用
+                </span>
+                <span className="badge badge-neutral" style={{ fontSize: 11 }}>
+                  多合一与单订阅均置顶生效
+                </span>
+              </div>
+              <p className="section-sub">
+                {isOpenWrt
+                  ? "手动新增的域名或 IP 规则始终优先于内置与订阅规则命中，也可在「连接」页一键按域名添加。"
+                  : "手动新增的域名、进程或 IP 规则始终优先命中；支持从「连接」页按域名/进程建规则，或从「内置规则集」单条迁入覆写。"}
+              </p>
+            </div>
+          </div>
+
+          {manualRules.length > 0 && (
+            <div className="rule-sub-toolbar">
+              <div role="tablist" aria-label="我的规则筛选" className="seg-tabs">
+                {visibleManualFilterTabs.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveManualFilter === t.id}
+                    className={`seg-btn compact ${effectiveManualFilter === t.id ? "active-white" : ""}`}
+                    onClick={() => setManualFilter(t.id)}
+                  >
+                    <span>
+                      {t.label} ({manualCategoryCounts[t.id] ?? 0})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {manualRules.length === 0 ? (
+            <div className="empty-state-box" style={{ padding: "36px 16px" }}>
+              <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text)" }}>
+                还没有手动添加的分流规则
+              </div>
+              <div style={{ fontSize: 12.5 }}>
+                {isOpenWrt
+                  ? "点击上方「新增规则」，或在「连接」页点击任意目标域名一键创建专属直连或代理规则。"
+                  : "点击上方「新增规则」，或在「连接」页点击任意目标域名 / 进程一键创建专属直连或代理规则。"}
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ marginTop: 4 }}
+                onClick={onCreateRule}
+              >
+                <Plus size={14} />
+                <span>新增第一条规则</span>
+              </button>
+            </div>
+          ) : filteredManualRules.length === 0 ? (
+            <div className="empty-state-box" style={{ padding: "28px 16px" }}>
+              <div style={{ fontSize: 13 }}>当前筛选条件下没有匹配的手动规则</div>
+            </div>
+          ) : (
+            <div className="rule-row-list">
+              {filteredManualRules.map((r) => {
+                const inactiveInSingle =
+                  !useClientRules &&
+                  (r.ruleType === "RULE-SET" ||
+                    (r.action !== "DIRECT" &&
+                      r.action !== "REJECT" &&
+                      !singleSubGroupNameSet.has(r.action)));
+
+                return (
+                  <div
+                    key={r.id}
+                    className={`rule-item-row ${r.enabled ? "" : "disabled"}`}
+                    onClick={() => onEditRule(r)}
+                  >
+                    <div className="rule-item-main">
+                      <div className="rule-item-primary">
+                        <span className="rule-item-payload mono">{r.payload}</span>
+                        <span className="tag-square badge-primary" style={{ fontSize: 10.5 }}>
+                          {ruleTypeZh(r.ruleType)}
+                        </span>
+                        <span className="rule-syntax-pill mono">{r.ruleType}</span>
+                        {r.noResolve && (
+                          <span className="rule-syntax-pill mono">no-resolve</span>
+                        )}
+                        {inactiveInSingle && (
+                          <span
+                            className="tag-square badge-warning"
+                            style={{ fontSize: 10 }}
+                            title="当前单订阅中不含该目标策略组，切回多合一模式或改为 DIRECT/订阅内分组后生效"
+                          >
+                            单订阅下未匹配目标组
+                          </span>
+                        )}
+                      </div>
+                      <div className="rule-item-desc">
+                        {r.comment || `按${ruleTypeZh(r.ruleType)}定向分流至 ${r.action}`}
+                      </div>
+                    </div>
+
+                    <div
+                      className="rule-item-right"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {renderTargetBadge(r.action)}
+                      <button
+                        type="button"
+                        className="win-btn"
+                        title="编辑规则"
+                        aria-label={`编辑 ${r.payload}`}
+                        onClick={() => onEditRule(r)}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                      {onDeleteRule && (
+                        <button
+                          type="button"
+                          className="win-btn close"
+                          title="删除规则"
+                          aria-label={`删除 ${r.payload}`}
+                          onClick={() => onDeleteRule(r)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={r.enabled}
+                        aria-label={`开关 ${r.payload}`}
+                        className="switch sm"
+                        onClick={() => onToggleRule(r.id, !r.enabled)}
+                      >
+                        <span className="switch-thumb" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Tab 2: Builtin Scene Rules (Multi-Sub) OR Subscription Native Rules (Single-Sub) */}
+      {subTab === "builtin" && (
+        <section aria-label="内置场景或订阅规则" className="card rule-section-card">
+          <div className="rule-section-head">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <h2 className="section-title">
+                {useClientRules ? "内置场景规则（多合一）" : "订阅自带规则（只读）"}
+              </h2>
+              {useClientRules ? (
+                <>
+                  <span className="badge badge-neutral mono">
+                    {builtinRules.filter((r) => r.enabled).length} / {builtinRules.length} 项启用
+                  </span>
+                  {totalEffectiveRuleCount > rules.length && (
+                    <span className="badge badge-primary mono">
+                      含 {totalEffectiveRuleCount.toLocaleString()} 条域名/IP
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="badge badge-neutral mono">
+                  共 {inspection?.totalRules ?? 0} 条
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="rule-builtin-body">
+            {useClientRules ? (
+              builtinSceneGroups.length === 0 ? (
+                <div className="empty-state-box" style={{ padding: "28px 16px" }}>
+                  <div style={{ fontSize: 13 }}>没有匹配的内置场景规则</div>
+                </div>
+              ) : (
+                builtinSceneGroups.map((group) => (
+                  <div key={group.key} className="rule-scene-block">
+                    <div className="rule-scene-header">
+                      <span className="rule-scene-title">{group.title}</span>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {group.items.filter((i) => i.enabled).length}/{group.items.length}
+                      </span>
+                    </div>
+                    <div className="rule-row-list">
+                      {group.items.map((r) => {
+                        const liveCnt =
+                          r.ruleType === "RULE-SET"
+                            ? providerMap.get(r.payload)?.ruleCount ?? 0
+                            : 0;
+                        return (
+                          <div
+                            key={r.id}
+                            className={`rule-item-row compact ${r.enabled ? "" : "disabled"}`}
+                            onClick={() => onEditRule(r)}
+                            title={`${r.ruleType},${r.payload},${r.action}${r.noResolve ? ",no-resolve" : ""}`}
+                          >
+                            <div className="rule-item-main">
+                              <div className="rule-item-primary">
+                                <span className="rule-item-title-zh">
+                                  {r.comment || r.payload}
+                                </span>
+                                {liveCnt > 0 && (
+                                  <span className="rule-syntax-pill mono">
+                                    {liveCnt.toLocaleString()} 条
+                                  </span>
+                                )}
+                              </div>
+                              <div className="rule-item-syntax-sub mono">
+                                <span>{ruleTypeZh(r.ruleType)}</span>
+                                <span>·</span>
+                                <span>
+                                  {r.ruleType},{r.payload}
+                                  {r.noResolve ? ",no-resolve" : ""}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div
+                              className="rule-item-right"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {canInspectRulesets && r.ruleType === "RULE-SET" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-xs"
+                                  title={`查看内置规则集 ${r.payload} 内的域名 / IP 明细`}
+                                  onClick={() => onInspectRuleset(r.payload, r.action)}
+                                >
+                                  <Eye size={12} />
+                                  <span>查看名单</span>
+                                </button>
+                              )}
+                              {renderTargetBadge(r.action)}
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={r.enabled}
+                                aria-label={`开关 ${r.comment || r.payload}`}
+                                className="switch sm"
+                                onClick={() => onToggleRule(r.id, !r.enabled)}
+                              >
+                                <span className="switch-thumb" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )
+            ) : inspectedRules.length === 0 ? (
+              <div className="empty-state-box" style={{ padding: "28px 16px" }}>
+                <div style={{ fontSize: 13 }}>当前订阅暂未解析到匹配规则</div>
+              </div>
+            ) : (
+              <div className="rule-row-list">
+                {inspectedRules.map((ir, idx) => (
+                  <div
+                    key={`${ir.ruleType}-${ir.payload}-${idx}`}
+                    className="rule-item-row compact readonly"
+                  >
+                    <div className="rule-item-main">
+                      <div className="rule-item-primary">
+                        <span className="rule-item-payload mono">{ir.payload}</span>
+                        <span className="rule-syntax-pill mono">{ir.ruleType}</span>
+                      </div>
+                    </div>
+                    <div className="rule-item-right">
+                      {renderTargetBadge(ir.target)}
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        只读
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {useClientRules && (
+              <div className="rule-fallback-row">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span className="tag-square badge-primary mono">MATCH</span>
+                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text)" }}>
+                    兜底策略：未命中以上任何规则时默认走
+                  </span>
+                </div>
+                {renderTargetBadge(defaultFallbackTarget)}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Tab 3: Builtin Rule Sets (Unified Terminology + Cross-Ruleset Reverse Lookup + Viewer) */}
+      {subTab === "providers" && (
+        <section aria-label="内置规则集" className="card rule-section-card">
+          <div className="rule-section-head">
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h2 className="section-title">内置规则集</h2>
+                <span className="badge badge-neutral mono">
+                  {q
+                    ? `匹配 ${displayedProviders.length} / ${allProvidersList.length} 份规则集`
+                    : `共 ${allProvidersList.length} 份规则集`}
+                </span>
+                {!useClientRules && (
+                  <span className="badge badge-warning">
+                    {canInspectRulesets
+                      ? "当前为单订阅模式 · 仍可反查并迁入「我的规则」"
+                      : "当前为单订阅模式 · 仅多合一模式下生效"}
+                  </span>
+                )}
+                <HelpTip
+                  title="内置规则集说明"
+                  summary="已内置于客户端，支持离线生效与在线同步更新；规则集是域名/IP 名单，『内置场景规则』负责引用这些名单并指定分流策略。"
+                  scenario={
+                    canInspectRulesets
+                      ? `点击任意规则集可按需检索十万级域名/IP 条目，也可在下方输入框跨全部 ${allProvidersList.length} 份规则集反查单个域名或 IP 的归属与策略。`
+                      : "OpenWrt 端为控制路由器内存占用，默认直接由 Mihomo 内核加载二进制规则集，界面提供同步更新与状态展示。"
+                  }
+                  recommend={
+                    canInspectRulesets
+                      ? "如需修改个别网站或 IP 的分流，直接点击条目右侧「迁入我的规则」覆写即可，无需改写只读规则集。"
+                      : "如需覆写个别域名或 IP 的分流，直接在「我的规则」页手动新增高优先级规则即可。"
+                  }
+                />
+              </div>
+              <p className="section-sub">
+                {canInspectRulesets
+                  ? "已内置于客户端，支持离线生效与在线同步更新；规则集是域名/IP 名单，点击任意卡片可查阅检索并一键迁入「我的规则」覆写。"
+                  : "已内置于客户端，支持离线生效与在线同步更新；OpenWrt 端为节省路由器内存，仅提供状态展示与在线同步。"}
+              </p>
+            </div>
+          </div>
+
+          <div className="rule-manage-body">
+            {/* Cross-All-Rulesets Reverse Lookup (Desktop Only) */}
+            {canInspectRulesets && (
+            <div className="ruleset-global-search-box">
+              <div className="ruleset-global-search-row">
+                <label className="ruleset-search-box" style={{ flex: 1 }}>
+                  <Search size={14} className="ruleset-search-icon" />
+                  <input
+                    type="text"
+                    className="ruleset-search-input mono"
+                    placeholder={`跨全部 ${allProvidersList.length} 份内置规则集反查域名或 IP（如 api.openai.com、baidu.com、114.114.114.114）...`}
+                    value={lookupInput}
+                    onChange={(e) => setLookupInput(e.target.value)}
+                  />
+                  {lookupInput && (
+                    <button
+                      type="button"
+                      className="topbar-search-clear"
+                      aria-label="清空跨规则集反查"
+                      onClick={() => setLookupInput("")}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </label>
+                {lookupLoading && (
+                  <span className="badge badge-neutral">
+                    <Loader2 size={12} className="is-spinning" />
+                    <span>检索中...</span>
+                  </span>
+                )}
+              </div>
+
+              {lookupError && (
+                <div className="form-error-banner" role="alert">
+                  {lookupError}
+                </div>
+              )}
+
+              {lookupDebounced && !lookupLoading && !lookupError && (
+                <div className="ruleset-global-results">
+                  {lookupResults.length === 0 ? (
+                    <div className="ruleset-global-empty">
+                      全部 {allProvidersList.length} 份内置规则集中均未找到匹配「{lookupDebounced}」的条目（将按兜底策略{" "}
+                      <strong>{defaultFallbackTarget}</strong> 处理）。
+                    </div>
+                  ) : (
+                    lookupResults.map((hit) => {
+                      const hitLabel = BUILTIN_PROVIDER_LABELS[hit.name] || hit.name;
+                      return (
+                        <div key={hit.name} className="ruleset-global-hit">
+                          <div className="ruleset-global-hit-head">
+                            <div className="ruleset-global-hit-title">
+                              <span style={{ fontWeight: 600, fontSize: 13, color: "var(--text)" }}>
+                                {hitLabel}
+                              </span>
+                              <span className="rule-syntax-pill mono">{hit.name}</span>
+                              <span className="badge badge-neutral mono">
+                                命中 {hit.matchedCount.toLocaleString()} 条
+                              </span>
+                              {hit.action ? (
+                                renderTargetBadge(hit.action)
+                              ) : (
+                                <span className="badge badge-neutral">未绑定场景规则</span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-xs"
+                              onClick={() =>
+                                onInspectRuleset(hit.name, hit.action, lookupDebounced)
+                              }
+                            >
+                              <Eye size={12} />
+                              <span>查看全部 ({hit.matchedCount})</span>
+                            </button>
+                          </div>
+
+                          <div className="ruleset-global-samples">
+                            {hit.sampleEntries.map((entry) => {
+                              const draft = convertRulesetEntryToRuleDraft(
+                                entry,
+                                hit.behavior,
+                                hit.name,
+                                hit.action,
+                                defaultFallbackTarget
+                              );
+                              const existing = findExistingManualRule(
+                                manualRules,
+                                draft.ruleType,
+                                draft.payload
+                              );
+                              return (
+                                <div key={`${hit.name}-${entry}`} className="ruleset-sample-chip">
+                                  <span className="mono" style={{ fontSize: 12 }}>
+                                    {entry}
+                                  </span>
+                                  {existing ? (
+                                    <button
+                                      type="button"
+                                      className={`ruleset-sample-act ${existing.enabled ? "done" : "muted"}`}
+                                      title={
+                                        existing.enabled
+                                          ? `已在我的规则中（${existing.action}），点击编辑`
+                                          : `已在我的规则中但当前已停用（${existing.action}），点击编辑`
+                                      }
+                                      onClick={() => onEditRule(existing)}
+                                    >
+                                      {existing.enabled && <CheckCircle2 size={11} />}
+                                      <span>
+                                        {existing.enabled
+                                          ? `已有（${existing.action}）`
+                                          : `已停用（${existing.action}）`}
+                                      </span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="ruleset-sample-act"
+                                      title="迁入我的规则并覆写策略"
+                                      onClick={() => onMigrateRulesetEntry(draft)}
+                                    >
+                                      <ArrowUpRight size={11} />
+                                      <span>迁入</span>
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+            )}
+
+            {/* Builtin Rule Set Cards Grid */}
+            {displayedProviders.length === 0 ? (
+              <div className="empty-state-box" style={{ padding: "24px 16px" }}>
+                <div style={{ fontSize: 13 }}>没有匹配的内置规则集</div>
+                {canInspectRulesets && q && (
+                  <button
+                    type="button"
+                    className="btn btn-tint btn-sm"
+                    style={{ marginTop: 6 }}
+                    onClick={() => setLookupInput(searchQuery.trim())}
+                  >
+                    <Search size={13} />
+                    <span>跨内置规则集反查「{searchQuery.trim()}」</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="rule-provider-strip">
+                {displayedProviders.map((item) => {
+                  const behaviorTag =
+                    item.live?.behavior === "ipcidr" ||
+                    (!item.live?.behavior && item.name.includes("ip"))
+                      ? "IP 网段"
+                      : "域名";
+                  return (
+                    <div
+                      key={item.name}
+                      className={`rule-provider-pill ${canInspectRulesets ? "clickable" : ""}`}
+                      role={canInspectRulesets ? "button" : undefined}
+                      tabIndex={canInspectRulesets ? 0 : undefined}
+                      onClick={
+                        canInspectRulesets
+                          ? () => onInspectRuleset(item.name, item.action)
+                          : undefined
+                      }
+                      onKeyDown={
+                        canInspectRulesets
+                          ? (e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onInspectRuleset(item.name, item.action);
+                              }
+                            }
+                          : undefined
+                      }
+                      title={
+                        canInspectRulesets
+                          ? `点击查看与搜索内置规则集 ${item.name} 的全部条目`
+                          : item.name
+                      }
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <span
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: 600,
+                              color: "var(--text)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {item.label}
+                          </span>
+                          <span className="rule-syntax-pill mono" style={{ flexShrink: 0 }}>
+                            {behaviorTag}
+                          </span>
+                        </div>
+                        <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                          {item.live && item.live.ruleCount > 0
+                            ? `${item.live.ruleCount.toLocaleString()} 条 · ${formatProviderTime(item.live.updatedAt)}`
+                            : `${item.name} · ${formatProviderTime(item.live?.updatedAt)}`}
+                        </span>
+                      </div>
+
+                      <div
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {canInspectRulesets && (
+                          <button
+                            type="button"
+                            className="win-btn"
+                            title={`查看 ${item.label} 明细`}
+                            aria-label={`查看 ${item.name}`}
+                            onClick={() => onInspectRuleset(item.name, item.action)}
+                          >
+                            <Eye size={13} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="win-btn"
+                          disabled={updatingProvider === item.name}
+                          title={`在线同步更新内置规则集 ${item.name}`}
+                          aria-label={`更新 ${item.name}`}
+                          onClick={() => onUpdateRuleProvider(item.name)}
+                        >
+                          <RefreshCw
+                            size={13}
+                            className={updatingProvider === item.name ? "is-spinning" : ""}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

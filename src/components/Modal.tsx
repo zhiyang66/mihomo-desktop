@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { X } from "lucide-react";
 
 interface ModalProps {
@@ -35,11 +35,18 @@ export function Modal({
   footer,
   children,
 }: ModalProps) {
+  const backdropRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      const modals = document.querySelectorAll('[aria-modal="true"]');
+      if (modals.length > 0 && modals[modals.length - 1] !== backdropRef.current) {
+        return;
+      }
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -49,6 +56,7 @@ export function Modal({
 
   return (
     <div
+      ref={backdropRef}
       className="modal-backdrop"
       role={hideHeader ? "alertdialog" : "dialog"}
       aria-modal="true"

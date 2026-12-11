@@ -1,5 +1,6 @@
 /* Mio Design System — light & dark tokens */
 :root {
+  color-scheme: light;
   --font-display: "Alata", "Instrument Sans", "PingFang SC", "Noto Sans CJK SC",
     "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-sans: "Instrument Sans", "PingFang SC", "Noto Sans CJK SC",
@@ -9,9 +10,14 @@
 
   /* Light Palette (exact Stitch tailwind.config.js) */
   --bg: #f4f6fa;
+  --app-wallpaper: none;
+  --surface-blur: none;
+  --surface-solid: #ffffff;
   --surface-bright: #ffffff;
   --surface-card: #ffffff;
   --surface-low: #f8f9fc;
+  --surface-sidebar: var(--surface-low);
+  --surface-topbar: var(--surface-bright);
   --surface-container: #eef1f7;
   --surface-high: #e6e9f2;
   --surface-highest: #dce0ec;
@@ -29,6 +35,9 @@
   --on-primary-container: #fdfbff;
   --primary-tint: #edf0ff;
   --on-primary-tint: #004397;
+  --primary-ring: rgba(29, 111, 232, 0.18);
+  --primary-border: rgba(29, 111, 232, 0.34);
+  --scrollbar-hover: rgba(0, 87, 192, 0.62);
 
   --success: #059669;
   --success-bg: #d1fae5;
@@ -72,11 +81,18 @@
   --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:root[data-theme-mode="dark"] {
+  color-scheme: dark;
   --bg: #10131a;
+  --app-wallpaper: none;
+  --surface-blur: none;
+  --surface-solid: #181c26;
   --surface-bright: #191b23;
   --surface-card: #161922;
   --surface-low: #191b23;
+  --surface-sidebar: var(--surface-low);
+  --surface-topbar: var(--surface-bright);
   --surface-container: #1d1f27;
   --surface-high: #272a32;
   --surface-highest: #32353d;
@@ -94,6 +110,9 @@
   --on-primary-container: #fdfbff;
   --primary-tint: #1e293b;
   --on-primary-tint: #aec6ff;
+  --primary-ring: rgba(174, 198, 255, 0.24);
+  --primary-border: rgba(174, 198, 255, 0.36);
+  --scrollbar-hover: rgba(174, 198, 255, 0.55);
 
   --success: #10b981;
   --success-bg: rgba(16, 185, 129, 0.16);
@@ -122,6 +141,129 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-hover: 0 8px 20px -4px rgba(0, 0, 0, 0.45);
   --shadow-modal: 0 24px 56px -12px rgba(0, 0, 0, 0.65);
+}
+
+/* Minimalist Light Theme: Misty Blue Horizon */
+:root[data-theme="mist"] {
+  --bg: #eef4fc;
+  --app-wallpaper: linear-gradient(180deg, rgba(248, 251, 255, 0.16), rgba(242, 247, 255, 0.22)),
+    url("../assets/themes/mist.webp");
+  --surface-blur: blur(12px);
+  --surface-solid: #ffffff;
+  --surface-bright: rgba(255, 255, 255, 0.76);
+  --surface-card: rgba(255, 255, 255, 0.8);
+  --surface-low: rgba(246, 250, 255, 0.74);
+  --surface-sidebar: rgba(246, 250, 255, 0.2);
+  --surface-topbar: rgba(255, 255, 255, 0.16);
+  --surface-container: rgba(232, 240, 252, 0.76);
+  --surface-high: rgba(221, 232, 248, 0.84);
+  --surface-highest: rgba(205, 220, 244, 0.9);
+  --border: rgba(186, 204, 232, 0.62);
+  --border-strong: rgba(148, 174, 214, 0.72);
+  --primary: #0057c0;
+  --primary-container: #1d6fe8;
+  --primary-tint: rgba(29, 111, 232, 0.12);
+  --on-primary-tint: #004397;
+  --primary-ring: rgba(29, 111, 232, 0.2);
+  --primary-border: rgba(29, 111, 232, 0.34);
+  --scrollbar-hover: rgba(0, 87, 192, 0.58);
+}
+
+/* Minimalist Light Theme: Warm Paper Geometry */
+:root[data-theme="sakura"] {
+  --bg: #fdf8f5;
+  --app-wallpaper: linear-gradient(180deg, rgba(255, 252, 250, 0.16), rgba(252, 245, 242, 0.22)),
+    url("../assets/themes/sakura.webp");
+  --surface-blur: blur(12px);
+  --surface-solid: #fffdfd;
+  --surface-bright: rgba(255, 252, 251, 0.78);
+  --surface-card: rgba(255, 253, 252, 0.82);
+  --surface-low: rgba(253, 247, 244, 0.74);
+  --surface-sidebar: rgba(253, 247, 244, 0.2);
+  --surface-topbar: rgba(255, 252, 250, 0.16);
+  --surface-container: rgba(247, 236, 232, 0.76);
+  --surface-high: rgba(242, 225, 220, 0.84);
+  --surface-highest: rgba(235, 212, 208, 0.9);
+  --border: rgba(228, 203, 196, 0.68);
+  --border-strong: rgba(206, 173, 165, 0.78);
+  --primary: #be185d;
+  --on-primary: #ffffff;
+  --primary-container: #db2777;
+  --on-primary-container: #fff7fa;
+  --primary-tint: rgba(219, 39, 119, 0.11);
+  --on-primary-tint: #9d174d;
+  --primary-ring: rgba(219, 39, 119, 0.2);
+  --primary-border: rgba(219, 39, 119, 0.34);
+  --scrollbar-hover: rgba(190, 24, 93, 0.55);
+  --download: #db2777;
+  --map-canvas-bg: linear-gradient(180deg, #fff9f7 0%, #faeee9 100%);
+  --map-glow-center: rgba(219, 39, 119, 0.08);
+  --map-land-fill: #f2e2dc;
+  --map-land-hover: #ead2ca;
+  --map-land-stroke: #d9b8ae;
+}
+
+/* Minimalist Dark Theme: Northern Curtain */
+:root[data-theme="aurora"] {
+  --bg: #0a121e;
+  --app-wallpaper: linear-gradient(180deg, rgba(10, 18, 30, 0.18), rgba(10, 18, 30, 0.24)),
+    url("../assets/themes/aurora.webp");
+  --surface-blur: blur(14px);
+  --surface-solid: #111c2e;
+  --surface-bright: rgba(12, 21, 35, 0.74);
+  --surface-card: rgba(14, 24, 40, 0.72);
+  --surface-low: rgba(10, 18, 31, 0.7);
+  --surface-sidebar: rgba(10, 18, 31, 0.2);
+  --surface-topbar: rgba(10, 18, 31, 0.16);
+  --surface-container: rgba(21, 34, 55, 0.76);
+  --surface-high: rgba(30, 46, 72, 0.82);
+  --surface-highest: rgba(44, 64, 96, 0.86);
+  --border: rgba(125, 162, 196, 0.22);
+  --border-strong: rgba(148, 189, 222, 0.34);
+  --primary: #5eead4;
+  --on-primary: #042f2e;
+  --primary-container: #0f766e;
+  --on-primary-container: #f0fdfa;
+  --primary-tint: rgba(20, 184, 166, 0.18);
+  --on-primary-tint: #99f6e4;
+  --primary-ring: rgba(94, 234, 212, 0.24);
+  --primary-border: rgba(94, 234, 212, 0.38);
+  --scrollbar-hover: rgba(94, 234, 212, 0.52);
+  --download: #38bdf8;
+}
+
+/* Minimalist Dark Theme: Midnight Contours */
+:root[data-theme="midnight"] {
+  --bg: #0e0d19;
+  --app-wallpaper: linear-gradient(180deg, rgba(14, 13, 25, 0.14), rgba(14, 13, 25, 0.2)),
+    url("../assets/themes/midnight.webp");
+  --surface-blur: blur(14px);
+  --surface-solid: #171529;
+  --surface-bright: rgba(17, 15, 31, 0.74);
+  --surface-card: rgba(21, 19, 38, 0.72);
+  --surface-low: rgba(15, 14, 29, 0.7);
+  --surface-sidebar: rgba(14, 13, 25, 0.2);
+  --surface-topbar: rgba(14, 13, 25, 0.16);
+  --surface-container: rgba(31, 27, 54, 0.76);
+  --surface-high: rgba(44, 38, 74, 0.82);
+  --surface-highest: rgba(58, 51, 94, 0.86);
+  --border: rgba(167, 139, 250, 0.22);
+  --border-strong: rgba(196, 181, 253, 0.34);
+  --primary: #c4b5fd;
+  --on-primary: #2e1065;
+  --primary-container: #7c3aed;
+  --on-primary-container: #f5f3ff;
+  --primary-tint: rgba(139, 92, 246, 0.2);
+  --on-primary-tint: #ddd6fe;
+  --primary-ring: rgba(196, 181, 253, 0.26);
+  --primary-border: rgba(196, 181, 253, 0.4);
+  --scrollbar-hover: rgba(196, 181, 253, 0.55);
+  --download: #a78bfa;
+  --map-canvas-bg: linear-gradient(180deg, #100e1e 0%, #17142b 100%);
+  --map-glow-center: rgba(167, 139, 250, 0.16);
+  --map-land-fill: #211d3a;
+  --map-land-hover: #2d2750;
+  --map-land-stroke: #3f3669;
 }
 
 *,
@@ -168,7 +310,7 @@ code,
   scrollbar-color: rgba(114, 119, 133, 0.45) rgba(220, 224, 236, 0.45);
 }
 
-:root[data-theme="dark"] * {
+:root[data-theme-mode="dark"] * {
   scrollbar-color: rgba(140, 144, 160, 0.35) rgba(29, 31, 39, 0.5);
 }
 
@@ -182,7 +324,7 @@ code,
   border-radius: 9999px;
 }
 
-:root[data-theme="dark"] ::-webkit-scrollbar-track {
+:root[data-theme-mode="dark"] ::-webkit-scrollbar-track {
   background: rgba(29, 31, 39, 0.5);
 }
 
@@ -194,13 +336,7 @@ code,
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 87, 192, 0.65);
-  border: 2px solid transparent;
-  background-clip: content-box;
-}
-
-:root[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
-  background: rgba(174, 198, 255, 0.55);
+  background: var(--scrollbar-hover);
   border: 2px solid transparent;
   background-clip: content-box;
 }

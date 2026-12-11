@@ -1,6 +1,11 @@
 pub mod config_gen;
 pub mod mihomo;
 pub mod models;
+#[cfg(feature = "desktop-tools")]
+pub mod mrs;
+pub mod service;
 pub mod store;
 pub mod sub_fetch;
+#[cfg(feature = "desktop-tools")]
+pub mod sysproc;
 pub mod updater;

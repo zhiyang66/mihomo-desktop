@@ -11,7 +11,8 @@ const RULE_TYPE_OPTIONS = [
   { value: "RULE-SET", label: "内置规则集 (RULE-SET)" },
   { value: "GEOSITE", label: "站点集合 (GEOSITE)" },
   { value: "GEOIP", label: "IP 归属地 (GEOIP)" },
-  { value: "IP-CIDR", label: "IP 网段 (IP-CIDR)" },
+  { value: "IP-CIDR", label: "IPv4 网段 (IP-CIDR)" },
+  { value: "IP-CIDR6", label: "IPv6 网段 (IP-CIDR6)" },
   { value: "PROCESS-NAME", label: "进程名称 (PROCESS-NAME)" },
 ];
 
@@ -48,11 +49,24 @@ interface RuleModalProps {
   initial: CustomRule | null;
   proxyGroups: CustomProxyGroup[];
   allowRuleSet?: boolean;
+  allowProcessRule?: boolean;
   extraTargetNames?: string[];
   onClose: () => void;
   onSave: (rule: CustomRule) => Promise<void>;
   onRequestDelete?: (rule: CustomRule) => void;
 }
+
+const RULE_PAYLOAD_PLACEHOLDERS: Record<CustomRule["ruleType"], string> = {
+  "DOMAIN-SUFFIX": "例如：claude.ai 或 cloudonward.net",
+  "DOMAIN-KEYWORD": "例如：openai 或 google",
+  DOMAIN: "例如：api.github.com",
+  "RULE-SET": "",
+  GEOSITE: "例如：cn 或 google",
+  GEOIP: "例如：CN 或 US",
+  "IP-CIDR": "例如：10.0.0.0/8 或 1.1.1.1/32",
+  "IP-CIDR6": "例如：2408:8000::/20 或 fc00::/7",
+  "PROCESS-NAME": "例如：Antigravity、chrome.exe、WeChat 或 curl",
+};
 
 const EMPTY_RULE: CustomRule = {
   id: "",
@@ -69,6 +83,7 @@ export function RuleModal({
   initial,
   proxyGroups,
   allowRuleSet = true,
+  allowProcessRule = true,
   extraTargetNames,
   onClose,
   onSave,
@@ -80,11 +95,33 @@ export function RuleModal({
 
   const ruleTypeOptions = useMemo(
     () =>
-      allowRuleSet
-        ? RULE_TYPE_OPTIONS
-        : RULE_TYPE_OPTIONS.filter((o) => o.value !== "RULE-SET"),
-    [allowRuleSet]
+      RULE_TYPE_OPTIONS.filter((o) => {
+        if (!allowRuleSet && o.value === "RULE-SET" && draft.ruleType !== "RULE-SET") {
+          return false;
+        }
+        if (
+          !allowProcessRule &&
+          o.value === "PROCESS-NAME" &&
+          draft.ruleType !== "PROCESS-NAME"
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [allowRuleSet, allowProcessRule, draft.ruleType]
   );
+
+  const rulesetOptions = useMemo(() => {
+    const base = BUILTIN_RULESET_NAMES.map((n) => ({ value: n, label: n }));
+    if (
+      draft.ruleType === "RULE-SET" &&
+      draft.payload &&
+      !BUILTIN_RULESET_NAMES.includes(draft.payload)
+    ) {
+      return [{ value: draft.payload, label: draft.payload }, ...base];
+    }
+    return base;
+  }, [draft.ruleType, draft.payload]);
 
   const targetOptions = useMemo(() => {
     const names = extraTargetNames
@@ -188,12 +225,13 @@ export function RuleModal({
                     : draft.ruleType === "RULE-SET"
                       ? ""
                       : draft.payload;
-                const autoNoResolve =
-                  nextType === "IP-CIDR" || nextType === "GEOIP"
-                    ? true
-                    : draft.ruleType === "IP-CIDR" || draft.ruleType === "GEOIP"
-                      ? false
-                      : draft.noResolve;
+                const isIpRule = (t: string) =>
+                  t === "IP-CIDR" || t === "IP-CIDR6" || t === "GEOIP";
+                const autoNoResolve = isIpRule(nextType)
+                  ? true
+                  : isIpRule(draft.ruleType)
+                    ? false
+                    : draft.noResolve;
                 setDraft({
                   ...draft,
                   ruleType: nextType,
@@ -220,19 +258,17 @@ export function RuleModal({
           {draft.ruleType === "RULE-SET" ? (
             <SelectMenu
               ariaLabel="选择内置规则集"
-              value={
-                BUILTIN_RULESET_NAMES.includes(draft.payload)
-                  ? draft.payload
-                  : BUILTIN_RULESET_NAMES[0]
-              }
-              options={BUILTIN_RULESET_NAMES.map((n) => ({ value: n, label: n }))}
+              value={draft.payload || BUILTIN_RULESET_NAMES[0]}
+              options={rulesetOptions}
               onChange={(val) => setDraft({ ...draft, payload: val })}
             />
           ) : (
             <input
               type="text"
               className="input mono"
-              placeholder="例如：claude.ai 或 10.0.0.0/8"
+              placeholder={
+                RULE_PAYLOAD_PLACEHOLDERS[draft.ruleType] || "例如：claude.ai 或 10.0.0.0/8"
+              }
               value={draft.payload}
               onChange={(e) => setDraft({ ...draft, payload: e.target.value })}
               autoFocus
@@ -252,37 +288,41 @@ export function RuleModal({
           />
         </div>
 
-        {/* Stitch 08_modal_rule exact: inset no-resolve toggle card */}
-        <div
-          style={{
-            padding: 12,
-            borderRadius: "var(--radius-sm)",
-            background: "var(--surface-low)",
-            border: "1px solid var(--border)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>
-              跳过 DNS 解析 (no-resolve)
-            </span>
-            <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
-              仅对 IP 类规则生效，避免提前触发本地 DNS 查询
-            </span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={draft.noResolve}
-            className="switch sm"
-            onClick={() => setDraft({ ...draft, noResolve: !draft.noResolve })}
+        {(draft.ruleType === "IP-CIDR" ||
+          draft.ruleType === "IP-CIDR6" ||
+          draft.ruleType === "GEOIP" ||
+          draft.ruleType === "RULE-SET") && (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: "var(--radius-sm)",
+              background: "var(--surface-low)",
+              border: "1px solid var(--border)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
           >
-            <span className="switch-thumb" />
-          </button>
-        </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>
+                跳过 DNS 解析 (no-resolve)
+              </span>
+              <span style={{ fontSize: 11, color: "var(--text-sub)" }}>
+                仅对 IP 类规则生效，避免提前触发本地 DNS 查询
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={draft.noResolve}
+              className="switch sm"
+              onClick={() => setDraft({ ...draft, noResolve: !draft.noResolve })}
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+        )}
       </form>
     </Modal>
   );
