@@ -138,7 +138,7 @@ export async function initRuntime(): Promise<RuntimeInfo> {
     currentRuntimeMode = "desktop";
     currentRuntimeInfo = {
       runtime: "desktop",
-      version: "1.1.1",
+      version: "1.1.2",
       arch: "desktop",
       authRequired: false,
       authenticated: true,
@@ -175,7 +175,7 @@ export async function initRuntime(): Promise<RuntimeInfo> {
   currentRuntimeMode = "preview";
   currentRuntimeInfo = {
     runtime: "preview",
-    version: "1.1.1",
+    version: "1.1.2",
     arch: "preview",
     authRequired: false,
     authenticated: true,
@@ -463,7 +463,7 @@ let previewState: AppStateSnapshot = {
   core: {
     running: true,
     version: "v1.19.34",
-    appVersion: "1.1.1",
+    appVersion: "1.1.2",
     binaryPath: "src-tauri/binaries/mihomo-x86_64-unknown-linux-gnu",
     configPath: "~/.config/kaze/runtime/config.yaml",
     dataDir: "~/.config/kaze",
@@ -1647,25 +1647,26 @@ export const api = {
     if (isTauri()) return invoke("check_app_update");
     if (isOpenWrt()) return owrtFetch<AppUpdateInfo>("/api/updates/app");
     return {
-      currentVersion: "1.1.1",
-      latestVersion: "1.1.1",
+      currentVersion: "1.1.2",
+      latestVersion: "1.1.2",
       hasUpdate: false,
-      releaseName: "Mio v1.1.1",
+      releaseName: "Mio v1.1.2",
       releaseNotes: [
-        "### 新增与优化",
-        "- **OpenWrt 透明代理稳定性与防冲突保护**：自动检测 OpenClash / PassWall / HomeProxy 等冲突代理，避免双向回环与内存爆满；按内存自动注入 Go `GOMEMLIMIT`。",
-        "- **OpenWrt LuCI 右侧直嵌面板与专属运行日志**：点击 LuCI `服务 → Mio` 直接在右侧展示完整单行顶栏界面，新增双源运行日志与诊断条。",
-        "- **定时自动检测更新与限流兜底**：默认每小时后台静默检测，顶栏常驻新版本提示；遇 GitHub API 403/429 限流自动跨区切节点，全限流时自动直连获取。",
-        "- **桌面端低占用优化**：移除 60fps 无限动画与模糊层，窗口最小化/隐藏至托盘时自动暂停轮询。",
+        "### 界面质感、动效与世界地图全面升级",
+        "- **全站去描边极简重构**：移除全站 300 余处生硬边框，升级 6 套主题色阶浮起层次，顶栏精简为当前页标题，左下角升级为独立内核状态卡并展示 Mio 应用版本号。",
+        "- **设置页五分类 Tab 重排**：拆分为「常规与外观 / 代理与入口 / 虚拟网卡 / 高级与调试 / 更新与维护」，彻底告别长列表拥挤与多层叠框。",
+        "- **全站 Q 弹物理动效与 Tab 滑动胶囊**：侧边栏、分段 Tab 与 LuCI 顶栏均具备平滑弹簧位移动效，开关支持果冻弹性拉伸。",
+        "- **高端世界地图拓扑雷达**：新增 6 套主题制图材质、本机大圆航线弧光与流光脉冲、毛玻璃「全球/亚太/欧洲/美洲」弹性缩放、四角毛玻璃遥测 HUD 与智能防遮挡浮卡。",
+        "- **OpenWrt LuCI 右侧自动铺满与一键网页全屏**：自适应填满右侧视口高度与宽度，支持无刷新跨端口网页全屏（含 Esc 退出）。",
       ].join("\n"),
       publishedAt: new Date().toISOString(),
       htmlUrl: "https://github.com/zhiyang66/mio/releases",
-      assetName: "Mio_1.1.1_amd64.deb",
+      assetName: "Mio_1.1.2_amd64.deb",
       assetSize: 26_800_000,
       downloadUrl:
-        "https://github.com/zhiyang66/mio/releases/download/v1.1.1/Mio_1.1.1_amd64.deb",
+        "https://github.com/zhiyang66/mio/releases/download/v1.1.2/Mio_1.1.2_amd64.deb",
       repoUrl: "https://github.com/zhiyang66/mio",
-      message: "当前已是最新版本 v1.1.1",
+      message: "当前已是最新版本 v1.1.2",
     };
   },
   async downloadAppUpdate(
