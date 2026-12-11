@@ -216,7 +216,7 @@ export function ImportLocalModal({
           </div>
         </div>
 
-        <label
+        <div
           style={{
             display: "flex",
             alignItems: "center",
@@ -224,10 +224,10 @@ export function ImportLocalModal({
             gap: 12,
             padding: 12,
             borderRadius: "var(--radius-sm)",
-            background: "var(--surface-low)",
-            border: "1px solid var(--border)",
+            background: "var(--surface-tile)",
             cursor: "pointer",
           }}
+          onClick={() => setEnableNow((v) => !v)}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>
@@ -237,13 +237,20 @@ export function ImportLocalModal({
               多合一开启时将自动加入节点池；单订阅模式则直接切换为当前配置
             </span>
           </div>
-          <input
-            type="checkbox"
-            checked={enableNow}
-            onChange={(e) => setEnableNow(e.target.checked)}
-            style={{ width: 16, height: 16, accentColor: "var(--primary)" }}
-          />
-        </label>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enableNow}
+            aria-label="导入后立即启用"
+            className="switch sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              setEnableNow((v) => !v);
+            }}
+          >
+            <span className="switch-thumb" />
+          </button>
+        </div>
       </form>
     </Modal>
   );

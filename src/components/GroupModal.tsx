@@ -408,8 +408,7 @@ export function GroupModal({
             style={{
               padding: 12,
               borderRadius: "var(--radius-sm)",
-              background: "var(--surface-low)",
-              border: "1px solid var(--border)",
+              background: "var(--surface-tile)",
             }}
           >
             <div className="field" style={{ gridColumn: "span 2" }}>
@@ -701,8 +700,7 @@ export function GroupModal({
                   style={{
                     padding: "9px 12px",
                     borderRadius: "var(--radius-sm)",
-                    background: "var(--surface-low)",
-                    border: "1px solid var(--border)",
+                    background: "var(--surface-tile)",
                     fontSize: 12,
                     color: "var(--text-sub)",
                   }}
@@ -724,11 +722,11 @@ export function GroupModal({
                           padding: "8px 12px",
                           borderRadius: "var(--radius-sm)",
                           border: `1px solid ${
-                            checked ? "var(--primary-container)" : "var(--border)"
+                            checked ? "var(--primary-border)" : "transparent"
                           }`,
                           background: checked
                             ? "var(--primary-tint)"
-                            : "var(--surface-low)",
+                            : "var(--surface-tile)",
                           cursor: "pointer",
                           fontSize: 13,
                         }}

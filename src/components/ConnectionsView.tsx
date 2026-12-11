@@ -784,7 +784,7 @@ export function ConnectionsView({
               <ArrowDown size={15} />
               <span>{formatRate(traffic.down, true)}</span>
             </span>
-            <span style={{ color: "var(--border)" }}>·</span>
+            <span style={{ color: "var(--text-muted)", opacity: 0.45 }}>·</span>
             <span
               style={{
                 color: "var(--upload)",
@@ -1033,8 +1033,8 @@ export function ConnectionsView({
                   <th>运行中的应用 / 进程</th>
                   <th style={{ width: 126 }}>活跃连接</th>
                   <th style={{ width: 148 }}>主要出站</th>
-                  <th style={{ width: 96 }}>实时速率</th>
-                  <th style={{ width: 100 }}>流量 / 内存</th>
+                  <th style={{ width: 96, textAlign: "right" }}>实时速率</th>
+                  <th style={{ width: 108, textAlign: "right" }}>流量 / 内存</th>
                   <th style={{ textAlign: "right", width: 124 }}>操作</th>
                 </tr>
               </thead>
@@ -1212,9 +1212,12 @@ export function ConnectionsView({
                           )}
                         </td>
 
-                        <td className="mono" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
+                        <td
+                          className="mono"
+                          style={{ fontSize: 11, whiteSpace: "nowrap", textAlign: "right" }}
+                        >
                           {group.connections.length > 0 ? (
-                            <div style={{ display: "flex", flexDirection: "column" }}>
+                            <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
                               <span style={{ color: "var(--download)" }}>
                                 ↓ {formatRate(group.downRate, true)}
                               </span>
@@ -1229,9 +1232,14 @@ export function ConnectionsView({
 
                         <td
                           className="mono"
-                          style={{ fontSize: 11.5, color: "var(--text)", whiteSpace: "nowrap" }}
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text)",
+                            whiteSpace: "nowrap",
+                            textAlign: "right",
+                          }}
                         >
-                          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2 }}>
                             <span>
                               {group.totalBytes > 0 ? formatBytes(group.totalBytes) : "0 B"}
                             </span>
@@ -1314,9 +1322,9 @@ export function ConnectionsView({
                   <th>协议</th>
                   <th>匹配规则</th>
                   <th>节点 / 出站链路</th>
-                  <th>实时速率</th>
-                  <th>流量</th>
-                  <th>时长</th>
+                  {effectiveTab !== "closed" && <th style={{ textAlign: "right" }}>实时速率</th>}
+                  <th style={{ textAlign: "right" }}>流量</th>
+                  <th style={{ textAlign: "right" }}>时长</th>
                   <th style={{ textAlign: "right" }}>操作</th>
                 </tr>
               </thead>
@@ -1324,7 +1332,7 @@ export function ConnectionsView({
                 {rows.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={8}
+                      colSpan={effectiveTab === "closed" ? 7 : 8}
                       style={{
                         textAlign: "center",
                         padding: "40px 16px",
@@ -1425,20 +1433,36 @@ export function ConnectionsView({
                           </div>
                         </td>
 
-                        <td className="mono" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
-                          <div style={{ display: "flex", flexDirection: "column" }}>
-                            <span style={{ color: "var(--download)" }}>
-                              ↓ {formatRate(r.down, true)}
-                            </span>
-                            <span style={{ color: "var(--upload)" }}>
-                              ↑ {formatRate(r.up, true)}
-                            </span>
-                          </div>
-                        </td>
+                        {effectiveTab !== "closed" && (
+                          <td
+                            className="mono"
+                            style={{ fontSize: 11, whiteSpace: "nowrap", textAlign: "right" }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                alignItems: "flex-end",
+                              }}
+                            >
+                              <span style={{ color: "var(--download)" }}>
+                                ↓ {formatRate(r.down, true)}
+                              </span>
+                              <span style={{ color: "var(--upload)" }}>
+                                ↑ {formatRate(r.up, true)}
+                              </span>
+                            </div>
+                          </td>
+                        )}
 
                         <td
                           className="mono"
-                          style={{ fontSize: 11, color: "var(--text)", whiteSpace: "nowrap" }}
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text)",
+                            whiteSpace: "nowrap",
+                            textAlign: "right",
+                          }}
                         >
                           {formatBytes(c.download + c.upload)}
                         </td>
@@ -1449,6 +1473,7 @@ export function ConnectionsView({
                             fontSize: 11,
                             color: "var(--text-sub)",
                             whiteSpace: "nowrap",
+                            textAlign: "right",
                           }}
                         >
                           {formatDuration(
@@ -1676,9 +1701,9 @@ export function ConnectionsView({
                     <th>协议</th>
                     <th>匹配规则</th>
                     <th>节点 / 出站</th>
-                    <th>实时速率</th>
-                    <th>流量</th>
-                    <th>时长</th>
+                    <th style={{ textAlign: "right" }}>实时速率</th>
+                    <th style={{ textAlign: "right" }}>流量</th>
+                    <th style={{ textAlign: "right" }}>时长</th>
                     <th style={{ textAlign: "right" }}>操作</th>
                   </tr>
                 </thead>
@@ -1747,8 +1772,17 @@ export function ConnectionsView({
                             )}
                           </div>
                         </td>
-                        <td className="mono" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
-                          <div style={{ display: "flex", flexDirection: "column" }}>
+                        <td
+                          className="mono"
+                          style={{ fontSize: 11, whiteSpace: "nowrap", textAlign: "right" }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              alignItems: "flex-end",
+                            }}
+                          >
                             <span style={{ color: "var(--download)" }}>
                               ↓ {formatRate(r.down, true)}
                             </span>
@@ -1759,7 +1793,12 @@ export function ConnectionsView({
                         </td>
                         <td
                           className="mono"
-                          style={{ fontSize: 11, color: "var(--text)", whiteSpace: "nowrap" }}
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text)",
+                            whiteSpace: "nowrap",
+                            textAlign: "right",
+                          }}
                         >
                           {formatBytes(c.download + c.upload)}
                         </td>
@@ -1769,6 +1808,7 @@ export function ConnectionsView({
                             fontSize: 11,
                             color: "var(--text-sub)",
                             whiteSpace: "nowrap",
+                            textAlign: "right",
                           }}
                         >
                           {formatDuration(c.start)}

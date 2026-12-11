@@ -272,7 +272,7 @@ export function DevicesView({
                               onChange={(val) => void handleQuickActionChange(dev, val)}
                             />
                           </div>
-                          {dev.manual && dev.policyId && (
+                          {dev.manual && dev.policyId ? (
                             <button
                               type="button"
                               className="win-btn close"
@@ -294,7 +294,12 @@ export function DevicesView({
                             >
                               <Trash2 size={13} />
                             </button>
-                          )}
+                          ) : devices.some((d) => d.manual && d.policyId) ? (
+                            <span
+                              style={{ width: 32, height: 32, flexShrink: 0 }}
+                              aria-hidden="true"
+                            />
+                          ) : null}
                         </div>
                       </td>
                     </tr>

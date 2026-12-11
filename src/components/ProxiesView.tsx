@@ -788,7 +788,7 @@ export function ProxiesView({
                   />
 
                   <span
-                    style={{ color: "var(--border)", flexShrink: 0 }}
+                    style={{ color: "var(--text-muted)", opacity: 0.45, flexShrink: 0 }}
                     aria-hidden="true"
                   >
                     ·

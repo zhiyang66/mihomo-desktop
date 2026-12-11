@@ -315,7 +315,6 @@ export function HomeView({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
-            borderColor: "var(--primary-border)",
             background: "var(--primary-tint)",
           }}
         >
@@ -356,7 +355,6 @@ export function HomeView({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
-            borderColor: "rgba(220, 38, 38, 0.35)",
             background: "var(--error-bg)",
           }}
         >

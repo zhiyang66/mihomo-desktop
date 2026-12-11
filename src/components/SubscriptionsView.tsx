@@ -498,7 +498,7 @@ export function SubscriptionsView({
 
                 {/* Card Footer Actions */}
                 <footer className="sub-card-foot">
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                     {sub.kind === "http" && (
                       <button
                         type="button"
@@ -540,8 +540,7 @@ export function SubscriptionsView({
 
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
-                      style={{ color: "var(--error-fg)" }}
+                      className="btn btn-outline-danger btn-sm"
                       onClick={() => onRequestDelete(sub)}
                     >
                       <Trash2 size={14} />

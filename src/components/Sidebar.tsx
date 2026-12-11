@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Cpu,
   Globe,
   Home,
   Link2,
@@ -12,7 +13,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { formatUptime } from "../lib/format";
+import { formatCoreVersion, formatMemory, formatUptime } from "../lib/format";
 import type { NavTab, RuntimeMode } from "../types";
 import mioLogo from "../assets/mio-logo.png";
 
@@ -25,10 +26,11 @@ interface SidebarProps {
   hasAppUpdate?: boolean;
   latestAppVersion?: string | null;
   onOpenUpdateModal?: () => void;
-  subLabel: string;
   running: boolean;
-  trafficRemainingText?: string | null;
-  trafficRemainingPercent?: number | null;
+  hasBinary: boolean;
+  lastError?: string | null;
+  version?: string | null;
+  memoryBytes: number;
   startedAt?: number | null;
   windowVisible?: boolean;
   platform: DesktopPlatform;
@@ -84,11 +86,12 @@ export function Sidebar({
   activeConnCount,
   hasAppUpdate = false,
   latestAppVersion,
-  onOpenUpdateModal,
-  subLabel,
+  onOpenUpdateModal: _onOpenUpdateModal,
   running,
-  trafficRemainingText,
-  trafficRemainingPercent,
+  hasBinary,
+  lastError,
+  version,
+  memoryBytes,
   startedAt,
   windowVisible = true,
   platform,
@@ -98,14 +101,26 @@ export function Sidebar({
   onClose,
   onStartDrag,
 }: SidebarProps) {
-  const hasTrafficBar =
-    typeof trafficRemainingPercent === "number" &&
-    Number.isFinite(trafficRemainingPercent);
-  const clampedRemain = hasTrafficBar
-    ? Math.max(0, Math.min(100, Math.round(trafficRemainingPercent)))
-    : 0;
-  const barTone =
-    clampedRemain <= 5 ? "danger" : clampedRemain <= 20 ? "warn" : "";
+  const [bootTimedOut, setBootTimedOut] = useState(false);
+
+  useEffect(() => {
+    if (running || !hasBinary || lastError) {
+      setBootTimedOut(false);
+      return;
+    }
+    const id = window.setTimeout(() => setBootTimedOut(true), 8000);
+    return () => window.clearTimeout(id);
+  }, [running, hasBinary, lastError]);
+
+  const statusLabel = running
+    ? "已连接"
+    : !hasBinary
+      ? "未安装内核"
+      : lastError
+        ? "内核异常"
+        : bootTimedOut
+          ? "内核未运行"
+          : "内核启动中";
 
   return (
     <aside className="sidebar">
@@ -180,21 +195,11 @@ export function Sidebar({
                   />
                   <span>{label}</span>
                 </span>
-                {id === "connections" && (
+                {id === "connections" && activeConnCount > 0 && (
                   <span className="nav-pill-count">{activeConnCount}</span>
                 )}
                 {id === "settings" && hasAppUpdate && (
-                  <span
-                    className="badge badge-primary"
-                    style={{ padding: "1px 6px", fontSize: 10 }}
-                    title="点击查看新版本更新"
-                    onClick={(e) => {
-                      if (onOpenUpdateModal) {
-                        e.stopPropagation();
-                        onOpenUpdateModal();
-                      }
-                    }}
-                  >
+                  <span className="nav-update-pill">
                     {latestAppVersion
                       ? `v${latestAppVersion.replace(/^v/i, "")}`
                       : "新版本"}
@@ -206,47 +211,35 @@ export function Sidebar({
         </nav>
       </div>
 
-      {/* Slim Sidebar Footer Card (Real Traffic Quota Only) */}
+      {/* Bottom-Left Core Status Card */}
       <div
-        className="sidebar-foot clickable"
-        role="button"
-        tabIndex={0}
-        title="点击前往「订阅」管理配置"
-        onClick={() => onSelectTab("subscriptions")}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onSelectTab("subscriptions");
-          }
-        }}
+        className="sidebar-foot"
+        title={
+          !running && lastError
+            ? lastError
+            : `Mihomo ${formatCoreVersion(version)} · RAM ${formatMemory(memoryBytes)}`
+        }
       >
         <div className="summary-row">
-          <span className="summary-title" title={subLabel}>
-            {subLabel}
-          </span>
-          {trafficRemainingText ? (
-            <span className="summary-meta mono">{trafficRemainingText}</span>
-          ) : (
-            <span className="summary-meta">
-              {running ? "运行中" : "未启动"}
+          <span className="sidebar-status-main">
+            <span
+              className={`status-dot ${running ? "" : "offline"}`}
+              role="status"
+              aria-label={statusLabel}
+            />
+            <span className={`sidebar-status-text ${running ? "" : "offline"}`}>
+              {statusLabel}
             </span>
-          )}
+          </span>
+          <span className="sidebar-core-ver mono">{formatCoreVersion(version)}</span>
         </div>
 
-        {hasTrafficBar && (
-          <div className="progress-track">
-            <div
-              className={`progress-fill ${barTone}`}
-              style={{ width: `${Math.max(2, clampedRemain)}%` }}
-            />
-          </div>
-        )}
-
-        <div className="summary-row" style={{ paddingTop: hasTrafficBar ? 4 : 2 }}>
+        <div className="summary-row sidebar-core-meta-row">
+          <span className="sidebar-core-ram mono">
+            <Cpu size={11} />
+            <span>{formatMemory(memoryBytes)}</span>
+          </span>
           <SidebarUptime startedAt={startedAt} windowVisible={windowVisible} />
-          {hasTrafficBar && (
-            <span className="summary-meta mono">余量 {clampedRemain}%</span>
-          )}
         </div>
       </div>
     </aside>

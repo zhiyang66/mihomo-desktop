@@ -2,12 +2,12 @@
    Mio Shared UI Components — Cards, Buttons, Badges, Switches, Tables, Tips
    ========================================================================== */
 
-/* ---------- Stitch Cards ---------- */
+/* ---------- Borderless Elevated Cards ---------- */
 .card {
   background: var(--surface-card);
-  border: 1px solid var(--border);
+  border: none;
   border-radius: var(--radius-md);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-card);
 }
 
 .card-pad {
@@ -54,12 +54,12 @@
 }
 
 .btn-secondary {
-  background: var(--surface-card);
-  border-color: var(--border);
+  background: var(--surface-container);
+  border-color: transparent;
   color: var(--text);
 }
 .btn-secondary:hover:not(:disabled) {
-  background: var(--surface-low);
+  background: var(--surface-high);
 }
 
 .btn-tint {
@@ -90,8 +90,8 @@
 }
 
 .btn-outline-danger {
-  background: var(--surface-card);
-  border-color: var(--border);
+  background: var(--surface-container);
+  border-color: transparent;
   color: var(--text-sub);
 }
 .btn-outline-danger:hover:not(:disabled) {
@@ -128,6 +128,16 @@
   width: 32px;
   height: 32px;
   padding: 0;
+}
+
+.btn-icon.btn-sm {
+  width: 30px;
+  height: 30px;
+}
+
+.btn-icon.btn-xs {
+  width: 26px;
+  height: 26px;
 }
 
 .text-link {
@@ -235,7 +245,7 @@
 }
 .badge-white-outline {
   background: var(--surface-card);
-  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
   color: var(--on-primary-tint);
 }
 
@@ -310,15 +320,14 @@
   transform: translateX(16px);
 }
 
-/* ---------- Segmented Tabs (Stitch exact: Blue active OR White active) ---------- */
+/* ---------- Segmented Tabs (Borderless Tonal Track) ---------- */
 .seg-tabs {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px;
+  padding: 3px;
   border-radius: var(--radius-sm);
   background: var(--surface-container);
-  border: 1px solid var(--border);
 }
 
 .seg-btn {
@@ -341,8 +350,9 @@
 }
 
 .seg-btn.compact {
-  padding: 3px 9px;
-  font-size: 11px;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
   line-height: 16px;
   gap: 4px;
 }
@@ -356,14 +366,12 @@
 .conn-noise-btn svg,
 .mode-status-pill svg,
 .rule-priority-step svg,
-.topbar-ram-pill svg,
 .topbar-openwrt-pill svg,
 .health-region-active-chip svg,
 .group-filter-label svg,
 .nav-btn-left svg,
 .win-btn svg,
 .kpi-copy-btn svg,
-.setting-sub-reveal-bar svg,
 .group-accordion-toggle svg,
 .conn-inactive-banner-left svg,
 .rate-inline svg,
@@ -505,8 +513,8 @@
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--text-sub);
-  padding-top: 4px;
-  border-top: 1px dashed var(--border);
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
 }
 
 .setting-help-meta-label {
@@ -528,7 +536,8 @@
 }
 
 .table-scroll.tall {
-  max-height: calc(100vh - 280px);
+  min-height: 240px;
+  max-height: calc(100vh - 296px);
 }
 
 .data-table {
@@ -543,11 +552,11 @@
   z-index: 2;
   background: var(--surface-solid, var(--surface-low));
   color: var(--text-sub);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   line-height: 18px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--divider);
   white-space: nowrap;
 }
 
@@ -563,7 +572,7 @@
 
 .data-table tbody td {
   padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--divider);
   color: var(--text);
   vertical-align: middle;
 }
@@ -573,7 +582,7 @@
 }
 
 .data-table tbody tr:hover td {
-  background: var(--surface-low);
+  background: var(--surface-hover);
 }
 
 .data-table tbody tr.clickable-row {
@@ -583,32 +592,42 @@
 
 /* ---------- Inputs & Portal Dropdown ---------- */
 .input {
-  height: 36px;
+  height: 34px;
   padding: 0 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-low);
+  border: 1px solid transparent;
+  background: var(--surface-container);
   color: var(--text);
   font-size: 13px;
   outline: none;
   transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
 
+.input:hover:not(:focus):not(:disabled) {
+  background: var(--surface-high);
+}
+
 .input.bg-white {
   background: var(--surface-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.input.bg-white:hover:not(:focus):not(:disabled) {
+  background: var(--surface-card);
+  border-color: var(--border);
 }
 
 .input:focus {
   background: var(--surface-card);
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-ring);
+  border-color: var(--primary-border);
+  box-shadow: 0 0 0 3px var(--primary-ring);
 }
 
 .textarea {
   padding: 8px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-low);
+  border: 1px solid transparent;
+  background: var(--surface-container);
   color: var(--text);
   font-size: 13px;
   outline: none;
@@ -616,10 +635,14 @@
   transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
 
+.textarea:hover:not(:focus):not(:disabled) {
+  background: var(--surface-high);
+}
+
 .textarea:focus {
   background: var(--surface-card);
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-ring);
+  border-color: var(--primary-border);
+  box-shadow: 0 0 0 3px var(--primary-ring);
 }
 
 .dropdown {
@@ -636,8 +659,8 @@
   justify-content: space-between;
   gap: 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-low);
+  border: 1px solid transparent;
+  background: var(--surface-container);
   color: var(--text);
   font-size: 13px;
   font-weight: 400;
@@ -647,7 +670,7 @@
 }
 
 .dropdown-trigger:hover:not(:disabled) {
-  background: var(--surface-card);
+  background: var(--surface-high);
 }
 .dropdown-trigger:disabled,
 .input:disabled,
@@ -661,13 +684,27 @@
 .switch:focus-visible,
 .node-card:focus-visible,
 .win-btn:focus-visible,
+.mac-dot:focus-visible,
 .dropdown-trigger:focus-visible,
+.dropdown-item:focus-visible,
 .theme-option-card:focus-visible,
 .rule-provider-pill:focus-visible,
 .rule-priority-step:focus-visible,
 .embed-tab-btn:focus-visible,
 .topbar-update-pill:focus-visible,
-.logs-filter-pill:focus-visible {
+.topbar-search-clear:focus-visible,
+.logs-filter-pill:focus-visible,
+.group-accordion-toggle:focus-visible,
+.health-region-pill:focus-visible,
+.health-region-active-chip:focus-visible,
+.conn-noise-btn:focus-visible,
+.conn-quick-item:focus-visible,
+.mode-status-pill:focus-visible,
+.setting-chip-del:focus-visible,
+.ruleset-sample-act:focus-visible,
+.text-link:focus-visible,
+.dropzone:focus-visible,
+.kpi-copy-btn:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
@@ -676,7 +713,6 @@
   border-radius: var(--radius-sm);
   background: var(--error-bg);
   color: var(--error-fg);
-  border: 1px solid rgba(220, 38, 38, 0.28);
   font-size: 12px;
   line-height: 17px;
   word-break: break-word;
@@ -689,8 +725,8 @@
 }
 .dropdown-trigger.open {
   background: var(--surface-card);
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-ring);
+  border-color: var(--primary-border);
+  box-shadow: 0 0 0 3px var(--primary-ring);
 }
 
 .dropdown-value {
@@ -786,7 +822,7 @@
   border-radius: var(--radius);
   background: var(--surface-solid, var(--surface-card));
   color: var(--text);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   font-size: 13px;
   font-weight: 500;
   line-height: 19px;

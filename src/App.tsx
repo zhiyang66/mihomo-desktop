@@ -20,7 +20,6 @@ import {
   setUnauthorizedListener,
   UnauthorizedError,
 } from "./lib/api";
-import { formatBytes } from "./lib/format";
 import { isDarkTheme, normalizeTheme } from "./lib/themes";
 import { useCorePolling } from "./hooks/useCorePolling";
 import { useDelayTest } from "./hooks/useDelayTest";
@@ -1061,56 +1060,6 @@ export function App() {
     return out;
   }, [proxies.allNodes, proxies.groups]);
 
-  // Compute real sidebar subscription quota progress (only when traffic quota exists)
-  const sidebarTraffic = useMemo(() => {
-    if (!state) {
-      return { remainingText: null as string | null, remainingPercent: null as number | null };
-    }
-    const { settings, subscriptions } = state.config;
-    const enabledSubs = subscriptions.filter((s) => s.enabled);
-    const activeSingleSub =
-      subscriptions.find((s) => s.id === settings.activeSingleSubId) ||
-      enabledSubs[0] ||
-      subscriptions[0];
-    const activeSubs = settings.useClientRules
-      ? enabledSubs
-      : activeSingleSub
-        ? [activeSingleSub]
-        : [];
-
-    let totalQuota = 0;
-    let usedQuota = 0;
-    let remainingOnlySum = 0;
-    let hasRemainingOnly = false;
-
-    for (const sub of activeSubs) {
-      const info = proxies.subscriptionInfos?.[sub.id] ?? sub.trafficInfo;
-      if (!info) continue;
-      if (info.total > 0) {
-        totalQuota += info.total;
-        usedQuota += Math.max(0, info.upload + info.download);
-      } else if (typeof info.remainingBytes === "number" && info.remainingBytes >= 0) {
-        hasRemainingOnly = true;
-        remainingOnlySum += info.remainingBytes;
-      }
-    }
-
-    if (totalQuota > 0) {
-      const remaining = Math.max(0, totalQuota - usedQuota);
-      return {
-        remainingText: `剩 ${formatBytes(remaining)}`,
-        remainingPercent: (remaining / totalQuota) * 100,
-      };
-    }
-    if (hasRemainingOnly) {
-      return {
-        remainingText: `剩 ${formatBytes(remainingOnlySum)}`,
-        remainingPercent: null,
-      };
-    }
-    return { remainingText: null, remainingPercent: null };
-  }, [state, proxies.subscriptionInfos]);
-
   if (runtimeReady && runtimeMode === "openwrt" && authRequired && !authenticated) {
     return (
       <div className="openwrt-login-shell">
@@ -1179,6 +1128,10 @@ export function App() {
           display: "grid",
           placeItems: "center",
           padding: 24,
+          backgroundColor: "var(--bg)",
+          backgroundImage: "var(--app-wallpaper)",
+          backgroundSize: "cover",
+          backgroundPosition: "center",
           color: "var(--text-sub)",
           fontSize: 13,
         }}
@@ -1221,21 +1174,6 @@ export function App() {
   const { settings, subscriptions, proxyGroups, rules } = state.config;
   const platform = detectPlatform(state.core.tunPermission.platform);
 
-  const enabledSubs = subscriptions.filter((s) => s.enabled);
-  const activeSingleSub =
-    subscriptions.find((s) => s.id === settings.activeSingleSubId) ||
-    enabledSubs[0] ||
-    subscriptions[0];
-
-  const subLabel =
-    subscriptions.length === 0
-      ? "未导入订阅"
-      : settings.useClientRules
-        ? enabledSubs.length > 1
-          ? `已启用 ${enabledSubs.length} 个订阅`
-          : enabledSubs[0]?.name || "未启用订阅"
-        : activeSingleSub?.name || "单订阅模式";
-
   const requestRestartCoreDialog = () =>
     setDangerDialog({
       title: "确认重启 Mihomo 内核？",
@@ -1261,10 +1199,11 @@ export function App() {
           hasAppUpdate={Boolean(appUpdate?.hasUpdate)}
           latestAppVersion={appUpdate?.hasUpdate ? appUpdate.latestVersion : null}
           onOpenUpdateModal={() => setUpdateModalOpen(true)}
-          subLabel={subLabel}
           running={state.core.running}
-          trafficRemainingText={sidebarTraffic.remainingText}
-          trafficRemainingPercent={sidebarTraffic.remainingPercent}
+          hasBinary={Boolean(state.core.binaryPath)}
+          lastError={state.core.lastError}
+          version={state.core.version}
+          memoryBytes={connections.memory}
           startedAt={state.core.startedAt}
           windowVisible={windowVisible}
           platform={platform}

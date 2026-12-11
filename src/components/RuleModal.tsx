@@ -296,8 +296,7 @@ export function RuleModal({
             style={{
               padding: 12,
               borderRadius: "var(--radius-sm)",
-              background: "var(--surface-low)",
-              border: "1px solid var(--border)",
+              background: "var(--surface-tile)",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",

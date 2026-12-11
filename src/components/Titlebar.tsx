@@ -3,12 +3,13 @@ import { createPortal } from "react-dom";
 import {
   ArrowUpCircle,
   Check,
-  Cpu,
   ExternalLink,
   Globe,
   Home,
   Link2,
   LogOut,
+  Maximize2,
+  Minimize2,
   Minus,
   MonitorSmartphone,
   Palette,
@@ -29,11 +30,22 @@ import mioLogo from "../assets/mio-logo.png";
 
 export { formatCoreVersion };
 
+const PAGE_TITLES: Record<NavTab, string> = {
+  home: "首页概览",
+  proxies: "代理节点",
+  subscriptions: "订阅管理",
+  connections: "活动连接",
+  devices: "设备分流",
+  rules: "分流规则",
+  logs: "运行日志",
+  settings: "偏好设置",
+};
+
 const SEARCH_PLACEHOLDERS: Record<NavTab, string> = {
   home: "搜索快捷节点...",
-  proxies: "搜索策略组、节点、地区或协议...",
+  proxies: "搜索分组、节点或地区...",
   subscriptions: "搜索订阅名称或链接...",
-  connections: "搜索主机、进程、规则或节点...",
+  connections: "搜索主机、进程或规则...",
   devices: "搜索设备备注、主机名或 IP...",
   rules: "搜索规则、域名或进程...",
   logs: "搜索日志...",
@@ -110,6 +122,7 @@ export function Titlebar({
   const showSearch = activeTab !== "settings";
   const [bootTimedOut, setBootTimedOut] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [embedFullscreen, setEmbedFullscreen] = useState(false);
   const [themeMenuPos, setThemeMenuPos] = useState<{ top: number; left: number }>({
     top: 52,
     left: 0,
@@ -118,6 +131,82 @@ export function Titlebar({
   const themeBtnRef = useRef<HTMLButtonElement>(null);
   const themePopoverRef = useRef<HTMLDivElement>(null);
   const embedTabsRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!isLuciEmbed) return;
+    const inIframe = window.parent && window.parent !== window;
+
+    const onMessage = (ev: MessageEvent) => {
+      if (!inIframe || ev.source !== window.parent) return;
+      const data = ev.data;
+      if (data && typeof data === "object" && data.type === "mio:fullscreen-state") {
+        setEmbedFullscreen(Boolean(data.fullscreen));
+      }
+    };
+
+    const onNativeFsChange = () => {
+      if (!inIframe) {
+        setEmbedFullscreen(Boolean(document.fullscreenElement));
+      }
+    };
+
+    window.addEventListener("message", onMessage);
+    document.addEventListener("fullscreenchange", onNativeFsChange);
+    if (inIframe) {
+      try {
+        window.parent.postMessage({ type: "mio:query-fullscreen" }, "*");
+      } catch {
+        // Ignore cross-origin postMessage rejection
+      }
+    }
+    return () => {
+      window.removeEventListener("message", onMessage);
+      document.removeEventListener("fullscreenchange", onNativeFsChange);
+    };
+  }, [isLuciEmbed]);
+
+  const toggleEmbedFullscreen = (explicit?: boolean) => {
+    const inIframe = window.parent && window.parent !== window;
+    if (inIframe) {
+      try {
+        window.parent.postMessage(
+          typeof explicit === "boolean"
+            ? { type: "mio:set-fullscreen", fullscreen: explicit }
+            : { type: "mio:toggle-fullscreen" },
+          "*"
+        );
+      } catch {
+        // Ignore postMessage error
+      }
+      return;
+    }
+    const wantFs = typeof explicit === "boolean" ? explicit : !document.fullscreenElement;
+    if (wantFs) {
+      void document.documentElement.requestFullscreen?.().catch(() => {});
+    } else if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (!isLuciEmbed || !embedFullscreen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      toggleEmbedFullscreen(false);
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [isLuciEmbed, embedFullscreen]);
 
   useEffect(() => {
     if (!isLuciEmbed) return;
@@ -320,27 +409,7 @@ export function Titlebar({
           </div>
         ) : (
           <div className="topbar-left">
-            <div
-              style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}
-              title={!running && lastError ? lastError : undefined}
-            >
-              <span
-                className={`status-dot ${running ? "" : "offline"}`}
-                role="status"
-                aria-label={statusLabel}
-              />
-              <span className={`status-text ${running ? "" : "offline"}`}>
-                {statusLabel}
-              </span>
-            </div>
-            <span className="topbar-sep" aria-hidden="true">
-              |
-            </span>
-            <span className="topbar-ver">内核 {formatCoreVersion(version)}</span>
-            <span className="topbar-ram-pill">
-              <Cpu size={13} />
-              <span>RAM {formatMemory(memoryBytes)}</span>
-            </span>
+            <h1 className="topbar-page-title">{PAGE_TITLES[activeTab]}</h1>
             {runtimeMode === "openwrt" && (
               <span className="topbar-openwrt-pill" title="运行在 OpenWrt 路由器 Web 管理模式">
                 <Router size={12} />
@@ -402,7 +471,7 @@ export function Titlebar({
             title={appUpdate?.message || `发现新版本 ${latestVerLabel}，点击查看更新`}
           >
             <ArrowUpCircle size={13} />
-            <span className="topbar-update-prefix">新版本 </span>
+            <span className="topbar-update-prefix">新版本</span>
             <span>{latestVerLabel}</span>
           </button>
         )}
@@ -421,21 +490,32 @@ export function Titlebar({
         </button>
 
         {isLuciEmbed && (
-          <button
-            type="button"
-            className="win-btn"
-            onClick={() => {
-              if (typeof window !== "undefined") {
-                const next = new URL(window.location.href);
-                next.searchParams.delete("embed");
-                window.open(next.toString(), "_blank", "noopener,noreferrer");
-              }
-            }}
-            title="在独立标签页全屏打开 Mio"
-            aria-label="在独立标签页打开"
-          >
-            <ExternalLink size={15} />
-          </button>
+          <>
+            <button
+              type="button"
+              className={`win-btn ${embedFullscreen ? "active" : ""}`}
+              onClick={() => toggleEmbedFullscreen()}
+              title={embedFullscreen ? "退出网页全屏 (Esc)" : "网页全屏"}
+              aria-label={embedFullscreen ? "退出网页全屏" : "网页全屏"}
+            >
+              {embedFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  const next = new URL(window.location.href);
+                  next.searchParams.delete("embed");
+                  window.open(next.toString(), "_blank", "noopener,noreferrer");
+                }
+              }}
+              title="在独立标签页打开 Mio"
+              aria-label="在独立标签页打开"
+            >
+              <ExternalLink size={15} />
+            </button>
+          </>
         )}
 
         {runtimeMode === "openwrt" && authRequired && onLogout && (
@@ -450,7 +530,7 @@ export function Titlebar({
           </button>
         )}
 
-        {platform !== "macos" && runtimeMode !== "openwrt" && (
+        {!isLuciEmbed && platform !== "macos" && runtimeMode !== "openwrt" && (
           <div className="win-controls" role="group" aria-label="窗口控制">
             <button
               type="button"

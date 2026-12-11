@@ -638,7 +638,7 @@ export function LogsView({
             {!autoScroll && isScrollable && (
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-secondary btn-xs"
                 onClick={scrollToBottom}
               >
                 <ArrowDownToLine size={12} />
